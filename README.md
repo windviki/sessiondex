@@ -46,7 +46,7 @@ sessiondex is an **index layer, not a data lake**:
 | agent | storage | format notes |
 |---|---|---|
 | claude | `~/.claude/projects/**.jsonl` | per-session JSONL + subagent transcripts |
-| zcode | `~/.zcode/cli/db/db.sqlite` | `session`/`message`/`part` SQLite |
+| zcode | `~/.zcode/cli/db/db.sqlite` | `session`/`message`/`part` SQLite (same DB and schema in ZCode 3.15 and 3.16+; 3.16 keeps writing sessions there) |
 | kimi | `~/.kimi-code/sessions/**/wire.jsonl` | event stream, per-agent wires |
 | dsh | `~/.dsh/sessions/**/session.v4.jsonl.zstd` | zstd-compressed envelopes |
 | qoder | `~/.qoder-cn/projects/**.jsonl` | Claude-style JSONL |

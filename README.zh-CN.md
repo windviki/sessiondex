@@ -43,7 +43,7 @@ sessiondex 是**索引层，不是数据湖**：
 | agent | 存储位置 | 格式要点 |
 |---|---|---|
 | claude | `~/.claude/projects/**.jsonl` | 每会话一个 JSONL + 子 agent 转录 |
-| zcode | `~/.zcode/cli/db/db.sqlite` | session/message/part 三表 SQLite |
+| zcode | `~/.zcode/cli/db/db.sqlite` | session/message/part 三表 SQLite（ZCode 3.15 与 3.16+ 用同一个库、同一套 schema，3.16 仍把会话写在这里） |
 | kimi | `~/.kimi-code/sessions/**/wire.jsonl` | 事件流，每 agent 一条 wire |
 | dsh | `~/.dsh/sessions/**/session.v4.jsonl.zstd` | zstd 压缩的信封记录 |
 | qoder | `~/.qoder-cn/projects/**.jsonl` | Claude 风格 JSONL |
