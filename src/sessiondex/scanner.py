@@ -45,18 +45,32 @@ def _scan_provider(
 ) -> dict:
     stat = {"sessions": 0, "sources_scanned": 0, "sources_skipped": 0,
             "messages": 0, "errors": 0}
+    # One source file can serve MANY sessions (the SQLite providers scan the
+    # whole database in a single pass), so the record's own session id — not the
+    # session whose turn triggered the scan — decides which row it lands on.
+    bound_rows: set[int] = set()
     try:
         sessions = provider.discover()
     except Exception as exc:  # noqa: BLE001 - keep scanning other providers
         progress(f"[{provider.name}] discover failed: {exc}")
         stat["errors"] += 1
         return stat
+    handled_sources: set[str] = set()
+    last_refreshed = -1
     for meta in sessions:
         session_key = f"{provider.name}:{meta.session_id}"
         srow = idx.upsert_session(meta)
         stat["sessions"] += 1
         touched = False
         for src in meta.sources or ([meta.file_path] if meta.file_path else []):
+            # ONE source can serve every session of an agent (the SQLite
+            # providers read a whole database in a single pass). Handling it once
+            # per run is what makes that pass O(db) instead of O(sessions × db) —
+            # a --full scan used to delete + rescan the entire database for EACH
+            # session, so a 1500-session ZCode DB never finished.
+            if src in handled_sources:
+                stat["sources_skipped"] += 1
+                continue
             try:
                 size, mtime_ns = provider.source_fingerprint(src)
             except OSError:
@@ -69,6 +83,7 @@ def _scan_provider(
                 and int(prev["mtime_ns"]) == mtime_ns
             ):
                 stat["sources_skipped"] += 1
+                handled_sources.add(src)
                 continue
             resume = (
                 prev is not None
@@ -83,11 +98,12 @@ def _scan_provider(
                     src,
                     meta,
                     state,
-                    lambda rec, _srow=srow: _emit(idx, rec, _srow, stat),
+                    lambda rec, _srow=srow: _emit(idx, rec, _srow, stat, bound_rows),
                 )
                 idx.set_source(src, provider.name, session_key, size, mtime_ns, new_state)
                 stat["sources_scanned"] += 1
                 touched = True
+                handled_sources.add(src)
             except Exception as exc:  # noqa: BLE001
                 progress(f"[{provider.name}] scan {src} failed: {exc}")
                 stat["errors"] += 1
@@ -100,11 +116,23 @@ def _scan_provider(
                 idx.upsert_session(meta)  # repair rows left empty by past errors
         idx.refresh_session_stats(srow)
         idx.fill_session_title(srow)
+        last_refreshed = srow
+    # stats for every row that actually received messages (a single-pass source
+    # can bind records to sessions that are not the one whose turn ran this scan)
+    for row_id in bound_rows:
+        if row_id == last_refreshed:
+            continue
+        idx.refresh_session_stats(row_id)
+        idx.fill_session_title(row_id)
     return stat
 
 
-def _emit(idx: Index, rec: MessageRecord, srow: int, stat: dict) -> None:
-    idx.upsert_message(rec, srow)
+def _emit(
+    idx: Index, rec: MessageRecord, srow: int, stat: dict, bound_rows: set[int]
+) -> None:
+    target = idx.ensure_session_row(rec.agent, rec.session_id, fallback=srow)
+    idx.upsert_message(rec, target)
+    bound_rows.add(target)
     stat["messages"] += 1
 
 

@@ -42,6 +42,27 @@ def test_keyword_ascii_across_agents(idx):
         assert "<mark>" in item["snippet"]
 
 
+def test_sqlite_scan_binds_messages_to_their_own_session(idx, built):
+    """Regression: one scan pass over a SQLite database used to dump every
+    message onto the single session whose turn triggered the scan (a 84k-message
+    ZCode database collapsed into one conversation), leaving the rest at zero."""
+    rows = idx.conn.execute(
+        "SELECT session_id, msg_count FROM sessions WHERE agent='zcode'"
+    ).fetchall()
+    counts = {r["session_id"]: r["msg_count"] for r in rows}
+    main_id = built["zcode"]["session_id"]
+    assert counts[main_id] == 2, counts          # only its own two rows
+    assert sum(counts.values()) == 3, counts     # 2 main + 1 subagent
+    assert max(counts.values()) == 2
+
+    hits = _q(idx, "zqxsub")
+    assert hits["total"] == 1
+    hit = hits["items"][0]
+    assert hit["agent"] == "zcode"
+    assert hit["session"]["session_id"] != main_id
+    assert hit["session"]["subagent"] is True
+
+
 def test_keyword_cjk(idx):
     hits = _q(idx, "启动速度")
     assert hits["total"] >= 1
@@ -82,9 +103,9 @@ def test_filter_tool_with_query(idx):
 
 def test_filter_subagent(idx):
     subs = _q(idx, None, subagent=True)
-    # claude subagent transcript + kimi subagent stream
-    assert subs["total"] == 2
-    assert {h["agent"] for h in subs["items"]} == {"claude", "kimi"}
+    # claude subagent transcript + kimi subagent stream + zcode subagent row
+    assert subs["total"] == 3
+    assert {h["agent"] for h in subs["items"]} == {"claude", "kimi", "zcode"}
     subs_kimi = _q(idx, "ch011", agents=["kimi"])
     assert subs_kimi["items"][0]["subagent"] is True
     mains = _q(idx, None, subagent=False, agents=["kimi"])
@@ -247,3 +268,30 @@ def test_claude_session_meta_enriched(idx, built):
     # plus the subagent transcript record
     assert row["msg_count"] == 5
     assert row["title"].startswith("帮我优化")  # first user message as title
+
+
+def test_full_scan_handles_each_source_once(cfg, built):
+    """A --full scan must reset a source once, not once per session.
+
+    The SQLite providers read one database for ALL of their sessions; before
+    this guard a full scan deleted + rescanned the whole database for every
+    session, so a 1500-session ZCode DB could never finish a rebuild.
+    """
+    index = Index(cfg.index_path)
+    calls: list[str] = []
+    real = index.delete_messages_for_src
+
+    def counting(src: str) -> None:
+        calls.append(src)
+        real(src)
+
+    index.delete_messages_for_src = counting          # type: ignore[method-assign]
+    scan(index, cfg=cfg, providers=build_providers(cfg), full=True)
+
+    assert len(calls) == len(set(calls)), calls          # no source twice
+    assert calls.count(str(built["zcode"]["db"])) == 1
+    rows = index.conn.execute(
+        "SELECT session_id, msg_count FROM sessions WHERE agent='zcode'"
+    ).fetchall()
+    counts = {r["session_id"]: r["msg_count"] for r in rows}
+    assert counts[built["zcode"]["session_id"]] == 2, counts

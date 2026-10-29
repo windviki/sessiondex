@@ -123,19 +123,25 @@ def test_zcode_parse(providers, built):
     provider = providers["zcode"]
     sessions = provider.discover()
     main = next(s for s in sessions if not s.subagent)
+    sub = next(s for s in sessions if s.subagent)
     assert main.cwd == "/home/user/zcode-work"
     assert main.title == "数据库会话标题"
     out = []
     provider.scan_source(str(Path(built["zcode"]["db"])), main, None, out.append)
-    assert [m.role for m in out] == ["user", "assistant"]
+    # one pass reads the whole database: the subagent's message is emitted too,
+    # and each record carries its OWN session id — the scanner binds rows by
+    # that id, never by the session whose turn happened to trigger the scan
+    assert [m.role for m in out] == ["user", "assistant", "user"]
     assert "构建失败" in out[0].text
     assert out[1].reasoning == "查看 CI 日志"
     assert out[1].tools[0].name == "Read"
     assert "ci.log" in out[1].tools[0].input_summary
     assert out[1].locator["kind"] == "sqlite"
     assert out[1].locator["db"] == built["zcode"]["db"]
-    # subagent session detected via sess_subagent prefix
-    assert any(s.subagent for s in sessions)
+    assert out[0].session_id == main.session_id
+    assert out[2].session_id == sub.session_id
+    assert sub.subagent is True
+    assert out[2].subagent is True
 
     raw = provider.read_raw(out[0].locator)
     assert raw["message"]["session_id"] == main.session_id

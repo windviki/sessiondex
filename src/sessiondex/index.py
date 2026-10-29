@@ -193,6 +193,44 @@ class Index:
         ).fetchone()
         return dict(row) if row else None
 
+    def ensure_session_row(
+        self, agent: str, session_id: str, fallback: int | None = None
+    ) -> int:
+        """Row id for (agent, session_id), creating a placeholder when needed.
+
+        A single-pass source (the SQLite providers read a whole database at once)
+        emits records for sessions the scanner may not have visited yet, so the
+        row is created here and filled in — title, cwd, sources — when that
+        session's own meta is processed later in the same run.
+        """
+        if not session_id:
+            return int(fallback or 0)
+        cache = getattr(self, "_session_row_cache", None)
+        if cache is None:
+            cache = self._session_row_cache = {}
+        key = (agent, session_id)
+        if key in cache:
+            return cache[key]
+        row = self.conn.execute(
+            "SELECT id FROM sessions WHERE agent=? AND session_id=?",
+            (agent, session_id),
+        ).fetchone()
+        if row:
+            cache[key] = int(row["id"])
+            return int(row["id"])
+        self.conn.execute(
+            "INSERT INTO sessions(agent, session_id) VALUES(?,?)"
+            " ON CONFLICT(agent, session_id) DO NOTHING",
+            (agent, session_id),
+        )
+        row = self.conn.execute(
+            "SELECT id FROM sessions WHERE agent=? AND session_id=?",
+            (agent, session_id),
+        ).fetchone()
+        resolved = int(row["id"]) if row else int(fallback or 0)
+        cache[key] = resolved
+        return resolved
+
     def refresh_session_stats(self, session_rowid: int) -> None:
         row = self.conn.execute(
             """

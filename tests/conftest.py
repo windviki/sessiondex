@@ -469,6 +469,25 @@ def _build_sqlite_agent(
             f" VALUES(?,?,?,?,?{', ' + extra_col_val if extra_col_name else ''})",
             (sub_sess_id, cwd, "", T0, T0 + 9500),
         )
+        # the subagent gets its own message: one scan pass reads the whole
+        # database, so this is what proves records are bound to their own row
+        sub_msg = msg_id + "-sub"
+        conn.execute(
+            "INSERT INTO message(id, session_id, data, time_created) VALUES(?,?,?,?)",
+            (
+                sub_msg,
+                sub_sess_id,
+                orjson.dumps(
+                    {"role": "user", "time": {"created": T0 + 1000},
+                     "path": {"cwd": cwd}}
+                ).decode(),
+                T0 + 1000,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO part(message_id, data) VALUES(?,?)",
+            (sub_msg, orjson.dumps({"type": "text", "text": "子代理专用标记 zqxsub"}).decode()),
+        )
     conn.commit()
     conn.close()
     return {"session_id": sess_id, "db": str(db_path)}
