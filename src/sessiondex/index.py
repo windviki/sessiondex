@@ -111,8 +111,14 @@ class Index:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.executescript(SCHEMA)
+        # Schema migration must run before SCHEMA: CREATE INDEX on a column
+        # added by a newer version would fail against an older table.
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        self.conn.commit()
         self.rebuilt_on_open = self._check_schema_version()
+        self.conn.executescript(SCHEMA)
         self.conn.commit()
 
     def _check_schema_version(self) -> bool:
@@ -120,9 +126,12 @@ class Index:
         version = self.get_meta("schema_version", "0")
         if version == str(SCHEMA_VERSION):
             return False
-        had_content = (
-            self.conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] > 0
-        )
+        try:
+            had_content = (
+                self.conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] > 0
+            )
+        except sqlite3.OperationalError:
+            had_content = False
         if version != "0" or had_content:
             # an index written by an older sessiondex: not readable with the
             # current schema — reset and let the next scan repopulate it
