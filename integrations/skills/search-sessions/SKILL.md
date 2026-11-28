@@ -80,6 +80,7 @@ datetimes. `--from` starts at 00:00 of that day; `--to` ends at 23:59:59.
 |---|---|
 | "跑过命令的 / 执行了 shell / 跑了测试" | `--tool Bash` (dsh uses lowercase `bash`) |
 | "改过代码 / 编辑过文件的会话" | `--tool Edit,Write` |
+| "某个模型跑的会话" | `--model GLM-5.3`（可重复；`sessiondex models --cwd …` 看分布） |
 | "读过 xx 文件的" | `--tool Read` + keyword = filename |
 | "不确定工具名" | run `sessiondex tools [--agent NAME]` first, pick from the list |
 
