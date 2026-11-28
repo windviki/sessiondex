@@ -118,6 +118,22 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         with idx_lock:
             return search_mod.list_tools(idx, agent)
 
+    @app.get("/api/models")
+    def models(
+        agent: Optional[str] = None,
+        cwd: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+    ) -> list[dict]:
+        with idx_lock:
+            return search_mod.list_models(
+                idx,
+                agents=[a for a in (agent or "").split(",") if a] or None,
+                cwd=cwd,
+                ts_from=_parse_date_or_422(date_from),
+                ts_to=_parse_date_or_422(date_to, end=True),
+            )
+
     @app.get("/api/search")
     def search(
         q: Optional[str] = None,
@@ -126,6 +142,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         tool: Optional[str] = Query(None, description="comma-separated tool names"),
+        model: Optional[str] = Query(None, description="comma-separated model ids"),
         cwd: Optional[str] = None,
         session: Optional[str] = None,
         subagent: Optional[bool] = None,
@@ -145,6 +162,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                 ts_from=_parse_date_or_422(date_from),
                 ts_to=_parse_date_or_422(date_to, end=True),
                 tools=[t for t in (tool or "").split(",") if t] or None,
+                models=[m for m in (model or "").split(",") if m] or None,
                 cwd=cwd, session_id=session, subagent=subagent,
                 order=order,
                 prefer=[p for p in (prefer or "").split(",") if p] or None,
@@ -159,6 +177,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         date_to: Optional[str] = None,
         cwd: Optional[str] = None,
         session: Optional[str] = None,
+        model: Optional[str] = Query(None, description="comma-separated model ids"),
         subagent: Optional[bool] = None,
         prefer: Optional[str] = Query(None, description="user or assistant"),
         limit: int = Query(50, ge=1, le=500),
@@ -171,6 +190,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                 ts_from=_parse_date_or_422(date_from),
                 ts_to=_parse_date_or_422(date_to, end=True),
                 cwd=cwd, session_id=session, subagent=subagent,
+                models=[m for m in (model or "").split(",") if m] or None,
                 prefer=[p for p in (prefer or "").split(",") if p] or None,
                 limit=limit, offset=offset,
             )

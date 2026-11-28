@@ -77,6 +77,21 @@ def test_multi_term_and_semantics(idx):
     assert hits["items"][0]["agent"] == "claude"
 
 
+def test_model_indexed_and_filterable(idx):
+    hits = _q(idx, "ch011", models=["claude-test-1"])
+    assert hits["total"] >= 1
+    assert all(h["model"] == "claude-test-1" for h in hits["items"])
+    assert _q(idx, "ch011", models=["no-such-model"])["total"] == 0
+
+    models = search_mod.list_models(idx)
+    names = {m["model"] for m in models}
+    assert {"claude-test-1", "kimi-code/k9", "deepseek-test-1",
+            "GLM-test-1"} <= names
+    sessions = search_mod.search_sessions(idx, models=["GLM-test-1"])
+    assert sessions["total"] >= 1
+    assert any("GLM-test-1" in s.get("models", []) for s in sessions["items"])
+
+
 def test_filter_agent(idx):
     hits = _q(idx, "ch011", agents=["zcode"])
     assert {h["agent"] for h in hits["items"]} == {"zcode"}

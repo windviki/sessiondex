@@ -71,6 +71,7 @@ class Filters:
         cwd: str | None = None,
         session_id: str | None = None,
         subagent: bool | None = None,
+        models: list[str] | None = None,
     ):
         self.agents = [a.strip().lower() for a in agents or [] if a.strip()]
         self.roles = [r.strip().lower() for r in roles or [] if r.strip()]
@@ -80,6 +81,7 @@ class Filters:
         self.cwd = (cwd or "").strip() or None
         self.session_id = (session_id or "").strip() or None
         self.subagent = subagent
+        self.models = [m.strip() for m in models or [] if m.strip()]
 
     def sql(self, msg_alias: str = "m", sess_alias: str = "s") -> tuple[str, list]:
         where: list[str] = []
@@ -113,6 +115,11 @@ class Filters:
         if self.subagent is not None:
             where.append(f"{msg_alias}.subagent = ?")
             params.append(int(self.subagent))
+        if self.models:
+            where.append(
+                f"{msg_alias}.model IN ({','.join('?' * len(self.models))})"
+            )
+            params.extend(self.models)
         return (" AND ".join(where), params) if where else ("1=1", params)
 
 
@@ -192,6 +199,7 @@ def _msg_row(row: Any, query: str | None) -> dict:
         "id": d["id"],
         "agent": d["agent"],
         "role": d["role"],
+        "model": d.get("model") or "",
         "ts": _iso(d.get("ts_ms")),
         "ts_ms": d.get("ts_ms"),
         "subagent": bool(d.get("subagent")),
@@ -234,6 +242,7 @@ def search_messages(
     cwd: str | None = None,
     session_id: str | None = None,
     subagent: bool | None = None,
+    models: list[str] | None = None,
     order: str = "bm25",
     prefer: list[str] | None = None,
     limit: int = 50,
@@ -246,7 +255,8 @@ def search_messages(
     preferred roles to the top of the result list ("search everything, but
     rank these first").
     """
-    f = Filters(agents, roles, ts_from, ts_to, tools, cwd, session_id, subagent)
+    f = Filters(agents, roles, ts_from, ts_to, tools, cwd, session_id, subagent,
+                models)
     where, params = f.sql()
     match = tokenize.fts_query(q) if q and q.strip() else None
     join = (
@@ -299,6 +309,7 @@ def search_sessions(
     cwd: str | None = None,
     session_id: str | None = None,
     subagent: bool | None = None,
+    models: list[str] | None = None,
     prefer: list[str] | None = None,
     limit: int = 50,
     offset: int = 0,
@@ -314,7 +325,7 @@ def search_sessions(
     msg_result = search_messages(
         idx, q,
         agents=agents, ts_from=ts_from, ts_to=ts_to, cwd=cwd,
-        session_id=session_id, subagent=subagent,
+        session_id=session_id, subagent=subagent, models=models,
         order="bm25" if q else "ts", prefer=prefer, limit=2000,
     )
     groups: dict[tuple[str, str], dict] = {}
@@ -358,9 +369,60 @@ def search_sessions(
                 "last_ts": _iso(row.get("last_ts") or g["latest"]),
                 "msg_count": row.get("msg_count", g["matched"]),
                 "matched_messages": g["matched"],
+                "models": [
+                    m for m in str(row.get("models") or "").split(",") if m
+                ],
             }
         )
     return {"total": total, "items": items}
+
+
+def list_models(
+    idx: Index,
+    *,
+    agents: list[str] | None = None,
+    cwd: str | None = None,
+    ts_from: int | None = None,
+    ts_to: int | None = None,
+) -> list[dict]:
+    """Distinct models in the index, with message/session counts and span."""
+    where = ["m.model <> ''"]
+    params: list = []
+    agents = [a.strip().lower() for a in agents or [] if a.strip()]
+    if agents:
+        where.append(f"m.agent IN ({','.join('?' * len(agents))})")
+        params.extend(agents)
+    if cwd:
+        glob = cwd if any(c in cwd for c in "*?[") else cwd + "*"
+        where.append("s.cwd GLOB ?")
+        params.append(glob)
+    if ts_from is not None:
+        where.append("m.ts_ms >= ?")
+        params.append(ts_from)
+    if ts_to is not None:
+        where.append("m.ts_ms <= ?")
+        params.append(ts_to)
+    rows = idx.conn.execute(
+        f"""
+        SELECT m.model AS model, COUNT(*) AS messages,
+               COUNT(DISTINCT m.session_rowid) AS sessions,
+               MIN(m.ts_ms) AS first_ts, MAX(m.ts_ms) AS last_ts
+        FROM messages m JOIN sessions s ON s.id = m.session_rowid
+        WHERE {' AND '.join(where)}
+        GROUP BY m.model ORDER BY messages DESC, model
+        """,
+        params,
+    ).fetchall()
+    return [
+        {
+            "model": r["model"],
+            "messages": r["messages"],
+            "sessions": r["sessions"],
+            "first_ts": _iso(r["first_ts"]),
+            "last_ts": _iso(r["last_ts"]),
+        }
+        for r in rows
+    ]
 
 
 def list_agents(idx: Index) -> list[dict]:

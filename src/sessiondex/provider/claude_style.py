@@ -107,6 +107,7 @@ def parse_claude_line(
         subagent=bool(rec.get("isSidechain")) or session.subagent,
         cwd=str(rec.get("cwd") or session.cwd),
         tool_results=tool_results,
+        model=str(msg.get("model") or rec.get("model") or ""),
     )
     if for_index and not record.text and not record.reasoning and not record.tools:
         return None, uses, results  # carrier records still carry results

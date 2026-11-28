@@ -90,6 +90,7 @@ def search(
     ),
     date_to: Optional[str] = typer.Option(None, "--to"),
     tool: Optional[list[str]] = typer.Option(None, "--tool", "-t"),
+    model: Optional[list[str]] = typer.Option(None, "--model", "-m", help="model id (repeatable)"),
     cwd: Optional[str] = typer.Option(None, "--cwd", help="working dir glob/prefix"),
     session: Optional[str] = typer.Option(None, "--session", help="session id"),
     subagent: Optional[bool] = typer.Option(None, "--subagent/--main-only"),
@@ -110,6 +111,7 @@ def search(
         roles=[role] if role else None,
         ts_from=ts_from, ts_to=ts_to,
         tools=list(tool) if tool else None,
+        models=list(model) if model else None,
         cwd=cwd, session_id=session, subagent=subagent,
         order=order,
         prefer=[p for p in (prefer or "").split(",") if p] or None,
@@ -122,6 +124,7 @@ def search(
     table.add_column("ts", style="dim")
     table.add_column("agent")
     table.add_column("role")
+    table.add_column("model", max_width=20, overflow="ellipsis")
     table.add_column("session", style="cyan", max_width=30)
     table.add_column("snippet", max_width=80, overflow="ellipsis")
     for item in result["items"]:
@@ -129,6 +132,7 @@ def search(
             (item["ts"] or "")[:19],
             item["agent"],
             "[blue]user[/blue]" if item["role"] == "user" else "[green]agent[/green]",
+            item.get("model") or "-",
             (item["session"]["session_id"] or "")[-30:],
             _MARK.sub("", item["snippet"]).replace("\n", " "),
         )
@@ -142,6 +146,7 @@ def sessions_cmd(
     date_from: Optional[str] = typer.Option(None, "--from"),
     date_to: Optional[str] = typer.Option(None, "--to"),
     cwd: Optional[str] = typer.Option(None, "--cwd"),
+    model: Optional[list[str]] = typer.Option(None, "--model", "-m"),
     subagent: Optional[bool] = typer.Option(None, "--subagent/--main-only"),
     prefer: Optional[str] = typer.Option(
         None, "--prefer", "-p", help="rank these roles first (user|assistant)"
@@ -155,6 +160,7 @@ def sessions_cmd(
     result = search_mod.search_sessions(
         idx, q, agents=list(agent) if agent else None,
         ts_from=ts_from, ts_to=ts_to, cwd=cwd, subagent=subagent,
+        models=list(model) if model else None,
         prefer=[p for p in (prefer or "").split(",") if p] or None,
         limit=limit,
     )
@@ -166,12 +172,14 @@ def sessions_cmd(
     table.add_column("session", style="cyan", max_width=36)
     table.add_column("last activity", style="dim")
     table.add_column("msgs", justify="right")
+    table.add_column("model", max_width=22, overflow="ellipsis")
     table.add_column("cwd", max_width=32, overflow="ellipsis")
     table.add_column("title", max_width=40, overflow="ellipsis")
     for s in result["items"]:
         table.add_row(
             s["agent"], s["session_id"][-36:], (s["last_ts"] or "")[:19],
-            str(s["matched_messages"]), s["cwd"], _MARK.sub("", s["title"] or ""),
+            str(s["matched_messages"]), ", ".join(s.get("models") or []) or "-",
+            s["cwd"], _MARK.sub("", s["title"] or ""),
         )
     console.print(table)
 
@@ -206,7 +214,9 @@ def show(
     )
     for m in result["messages"]:
         who = "[blue]user[/blue]" if m["role"] == "user" else "[green]agent[/green]"
-        head = f"{who} {(m['ts'] or '')[:19]} #{m['locator'].get('line', m['locator'].get('message_id', ''))}"
+        head = (f"{who} {(m['ts'] or '')[:19]} "
+                f"[magenta]{m.get('model') or '-'}[/magenta] "
+                f"#{m['locator'].get('line', m['locator'].get('message_id', ''))}")
         console.rule(head)
         text = m["text"] or (m["reasoning"][:400] + ("…" if len(m["reasoning"]) > 400 else ""))
         console.print(text or "[dim](tool call)[/dim]")
@@ -238,6 +248,36 @@ def status(as_json: bool = typer.Option(False, "--json")) -> None:
     console.print(table)
     console.print(f"path: {st['index_path']}  size: {st['index_size_bytes']/1e6:.1f}MB"
                   f"  last scan: {st['last_scan'] or '-'}")
+
+
+@app.command()
+def models(
+    agent: Optional[list[str]] = typer.Option(None, "--agent", "-a"),
+    cwd: Optional[str] = typer.Option(None, "--cwd"),
+    date_from: Optional[str] = typer.Option(None, "--from"),
+    date_to: Optional[str] = typer.Option(None, "--to"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """List models recorded in the index with message/session counts."""
+    idx = _open_index()
+    ts_from, ts_to = _parse_dates(date_from, date_to)
+    rows = search_mod.list_models(
+        idx, agents=list(agent) if agent else None, cwd=cwd,
+        ts_from=ts_from, ts_to=ts_to,
+    )
+    if as_json:
+        console.print_json(json.dumps({"items": rows}, ensure_ascii=False))
+        return
+    table = Table(title="models")
+    table.add_column("model", style="cyan")
+    table.add_column("messages", justify="right")
+    table.add_column("sessions", justify="right")
+    table.add_column("first", style="dim")
+    table.add_column("last", style="dim")
+    for r in rows:
+        table.add_row(r["model"], str(r["messages"]), str(r["sessions"]),
+                      (r["first_ts"] or "")[:19], (r["last_ts"] or "")[:19])
+    console.print(table)
 
 
 @app.command()

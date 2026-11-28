@@ -34,7 +34,7 @@ from .model import MessageRecord, SessionMeta
 
 #: bump on incompatible index-format changes; an older index is wiped on
 #: open (it is fully rebuildable from the agent storage in minutes)
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(
@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS sessions(
   first_ts INTEGER NOT NULL DEFAULT 0,
   last_ts INTEGER NOT NULL DEFAULT 0,
   msg_count INTEGER NOT NULL DEFAULT 0,
+  models TEXT NOT NULL DEFAULT '',
   UNIQUE(agent, session_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, last_ts);
@@ -76,6 +77,7 @@ CREATE TABLE IF NOT EXISTS messages(
   subagent INTEGER NOT NULL DEFAULT 0,
   tools TEXT NOT NULL DEFAULT '[]',
   locator TEXT NOT NULL DEFAULT '{}',
+  model TEXT NOT NULL DEFAULT '',
   snippet TEXT NOT NULL DEFAULT '',
   text TEXT NOT NULL DEFAULT '',
   reasoning TEXT NOT NULL DEFAULT ''
@@ -83,6 +85,7 @@ CREATE TABLE IF NOT EXISTS messages(
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_rowid);
 CREATE INDEX IF NOT EXISTS idx_messages_agent_ts ON messages(agent, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts_ms);
+CREATE INDEX IF NOT EXISTS idx_messages_model ON messages(model);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   text, reasoning, tools, outputs,
   content='', contentless_delete=1,
@@ -235,15 +238,17 @@ class Index:
         row = self.conn.execute(
             """
             SELECT COUNT(*) AS n, COALESCE(MIN(ts_ms),0) AS first_ts,
-                   COALESCE(MAX(ts_ms),0) AS last_ts
+                   COALESCE(MAX(ts_ms),0) AS last_ts,
+                   COALESCE(GROUP_CONCAT(DISTINCT NULLIF(model,'')), '') AS models
             FROM messages WHERE session_rowid=?
             """,
             (session_rowid,),
         ).fetchone()
         if row["n"]:
             self.conn.execute(
-                "UPDATE sessions SET msg_count=?, first_ts=?, last_ts=? WHERE id=?",
-                (row["n"], row["first_ts"], row["last_ts"], session_rowid),
+                "UPDATE sessions SET msg_count=?, first_ts=?, last_ts=?, models=? WHERE id=?",
+                (row["n"], row["first_ts"], row["last_ts"], row["models"],
+                 session_rowid),
             )
         else:
             # no indexable messages: keep discovered timestamps (e.g. kimi
@@ -307,8 +312,8 @@ class Index:
                 """
                 INSERT INTO messages(agent, session_rowid, src, msg_key, role, ts_ms,
                                      subagent, tools, locator, snippet, text,
-                                     reasoning)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                                     reasoning, model)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     rec.agent,
@@ -323,6 +328,7 @@ class Index:
                     snippet,
                     text,
                     reasoning,
+                    rec.model,
                 ),
             )
             mid = int(cur.lastrowid)

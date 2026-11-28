@@ -52,6 +52,9 @@ class MessageRecord:
     locator: dict[str, Any] = field(default_factory=dict)
     subagent: bool = False
     cwd: str = ""
+    #: model that produced this message, when the agent format records it
+    #: (e.g. "GLM-5.3", "deepseek-flash", "claude-opus-4-...").
+    model: str = ""
     #: reader-only previews of tool results; never stored in the index
     tool_results: list[dict[str, Any]] = field(default_factory=list)
 
@@ -75,6 +78,7 @@ class MessageRecord:
             "locator": self.locator,
             "subagent": self.subagent,
             "cwd": self.cwd,
+            "model": self.model,
         }
 
 

@@ -47,6 +47,7 @@ def test_claude_parse(providers, built):
     assert "ch011" in out[0].text
     assert out[0].cwd == "/home/user/proj"
     assert out[1].reasoning.startswith("先查看")
+    assert out[1].model == "claude-test-1"
     assert out[1].tools[0].name == "Bash"
     assert "ch011.log" in out[1].tools[0].input_summary
     assert out[1].locator["line"] == 2
@@ -81,6 +82,7 @@ def test_kimi_parse(providers, built):
     assert [m.role for m in out] == ["user", "assistant"]
     assert "vBookmarks" in out[0].text
     assert out[1].reasoning == "需要读取数据库"
+    assert out[1].model == "kimi-code/k9"
     # tool.call attached to the last assistant message
     assert out[1].tools[0].name == "Bash"
     assert "sqlite3" in out[1].tools[0].input_summary
@@ -107,9 +109,10 @@ def test_dsh_parse(providers, built):
     assert out[0].cwd == "/home/user/dsh-proj"
     assert "deploy" in out[0].text
     assert out[1].reasoning == "先读脚本"
+    assert out[1].model == "deepseek-test-1"
     assert out[1].tools[0].name == "bash"
     assert "deploy.sh" in out[1].tools[0].input_summary
-    assert out[1].locator["line"] == 3
+    assert out[1].locator["line"] == 4
 
     recs = list(provider.iter_messages(meta))
     assistant = next(r for r in recs if r.tools)
@@ -134,6 +137,7 @@ def test_zcode_parse(providers, built):
     assert [m.role for m in out] == ["user", "assistant", "user"]
     assert "构建失败" in out[0].text
     assert out[1].reasoning == "查看 CI 日志"
+    assert out[1].model == "GLM-test-1"
     assert out[1].tools[0].name == "Read"
     assert "ci.log" in out[1].tools[0].input_summary
     assert out[1].locator["kind"] == "sqlite"

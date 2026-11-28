@@ -9,6 +9,8 @@ Kimi Code、dsh（DeepSeek）、Qoder、OpenCode 六家会话，一个索引统�
 # 「搜索 zcode 今天含有 ch011 的会话」
 sessiondex search "ch011" --agent zcode --from today
 sessiondex sessions "ch011" --agent zcode --from today   # 会话级结果
+sessiondex sessions --model GLM-5.3 --cwd "/home/coder/writing/recabyss*"
+sessiondex models --cwd "/home/coder/writing/recabyss*"  # 模型分布与时间跨度
 sessiondex show zcode <session_id> --around <msg_id>     # 回读完整原文
 ```
 
@@ -75,6 +77,7 @@ sessiondex serve      # 可选：REST + MCP 服务 http://127.0.0.1:8765
 | 某类消息优先（不过滤，排前面） | `--prefer user` | `prefer=user` |
 | 日期 | `--from today --to yesterday` | `date_from=today&date_to=-7d` |
 | 工具调用类型 | `--tool Bash` | `tool=Bash,Read` |
+| 模型 | `--model GLM-5.3`（可重复） | `model=GLM-5.3,deepseek-flash` |
 | 会话工作目录 | `--cwd "/src/project*"` | `cwd=/src/project*` |
 | 精确会话 | `--session <id>` | `session=<id>` |
 | 仅子会话 / 仅主会话 | `--subagent / --main-only` | `subagent=true/false` |
@@ -86,8 +89,11 @@ sessiondex serve      # 可选：REST + MCP 服务 http://127.0.0.1:8765
 
 ## 三种调用方式
 
-- **CLI** —— `scan` / `search` / `sessions` / `show` / `status` / `agents` /
-  `tools` / `serve` / `mcp`（列表/检索命令都支持 `--json`）。
+- **CLI** —— `scan` / `search` / `sessions` / `models` / `show` / `status` /
+  `agents` / `tools` / `serve` / `mcp`（列表/检索命令都支持 `--json`）。
+  模型从各 agent 原始记录解析：zcode/opencode 的 `modelId`、dsh 的
+  `source.model`、kimi 的 `llm.request.modelAlias`、claude/qoder 的
+  `message.model`；索引新增 `messages.model` 与 `sessions.models`。
 - **REST API** —— FastAPI，默认 `127.0.0.1:8765`（绑定地址与 token 可配），
   `/docs` 有交互式文档。端点见 [docs/api.md](docs/api.md)。
 - **MCP server** —— stdio（`sessiondex mcp`，零常驻）或 streamable-HTTP

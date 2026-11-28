@@ -55,6 +55,7 @@ def _parse_events(
     last_assistant: dict[str, MessageRecord] = {}
     last_call: dict[str, ToolCall] = {}
     raw_by_line: dict[int, dict] = {}
+    current_model: dict[str, str] = {}
 
     def flush() -> Iterator[MessageRecord | tuple[MessageRecord, dict]]:
         for rec in pending:
@@ -74,6 +75,12 @@ def _parse_events(
         rtype = rec.get("type")
         ts = int(rec.get("time") or 0)
         agent_id = str(rec.get("agentId") or "main")
+
+        if rtype in ("profile.bind", "llm.request"):
+            alias = rec.get("modelAlias") or rec.get("model") or ""
+            if isinstance(alias, str) and alias:
+                current_model[agent_id] = alias
+            continue
 
         if rtype == "agent.message.appended":
             envelope = rec.get("message") or {}
@@ -105,6 +112,7 @@ def _parse_events(
                 locator={"kind": "jsonl", "path": path, "line": line_no},
                 subagent=subagent,
                 cwd=session.cwd,
+                model=current_model.get(agent_id, ""),
             )
             pending.append(record)
             if include_raw:

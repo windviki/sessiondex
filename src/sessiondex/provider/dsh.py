@@ -73,6 +73,7 @@ def _parse_dsh_lines(
     include_raw: bool,
 ) -> Iterator[MessageRecord | tuple[MessageRecord, dict]]:
     last_call: dict[str, ToolCall] = {}
+    current_model = ""
     for line_no, raw in lines:
         try:
             rec = orjson.loads(raw)
@@ -88,18 +89,29 @@ def _parse_dsh_lines(
             if rec.get("origin") == "subagent":
                 session.subagent = True
             continue
+        if rtype == "request/header":
+            header = (rec.get("data") or {}).get("header") or {}
+            config = header.get("config") or {}
+            if isinstance(config, dict):
+                current_model = str(config.get("model") or current_model)
+            continue
 
         data = rec.get("data") or {}
         if not isinstance(data, dict):
             continue
         role: str | None = None
         blocks: Any = None
+        model_name = ""
         if rtype == "user/message":
             role, blocks = "user", data.get("content")
         elif rtype == "assistant/message":
             msg = data.get("message") or {}
             role = msg.get("role")
             blocks = msg.get("content")
+            source = msg.get("source") or {}
+            if isinstance(source, dict):
+                model_name = str(source.get("model") or "")
+            model_name = model_name or current_model
         elif rtype == "tool/result":
             from .. import model
 
@@ -160,6 +172,7 @@ def _parse_dsh_lines(
             locator={"kind": "jsonl_zst", "path": path, "line": line_no},
             subagent=session.subagent,
             cwd=session.cwd,
+            model=model_name,
         )
         if for_index and not record.text and not record.reasoning and not record.tools:
             continue

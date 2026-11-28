@@ -77,6 +77,7 @@ def build_claude(root: Path) -> dict:
                 "cwd": "/home/user/proj",
                 "message": {
                     "role": "assistant",
+                    "model": "claude-test-1",
                     "content": [
                         {"type": "thinking", "thinking": "先查看 ch011 的配置"},
                         {"type": "text", "text": "我先看看启动日志"},
@@ -118,6 +119,7 @@ def build_claude(root: Path) -> dict:
                 "cwd": "/home/user/proj",
                 "message": {
                     "role": "assistant",
+                    "model": "claude-test-1",
                     "content": [
                         {"type": "text", "text": "搜索输出标记"},
                         {
@@ -254,6 +256,14 @@ def build_kimi(root: Path) -> dict:
             },
         },
         {
+            "type": "llm.request",
+            "agentId": "main",
+            "provider": "openai",
+            "model": "kimi-test-1",
+            "modelAlias": "kimi-code/k9",
+            "time": T0 + 1500,
+        },
+        {
             "type": "agent.message.appended",
             "agentId": "main",
             "time": T0 + 2000,
@@ -325,6 +335,14 @@ def build_dsh(root: Path) -> dict:
             "origin": "main",
         },
         {
+            "type": "request/header",
+            "seq": 0,
+            "time": T0 + 400,
+            "data": {"header": {"config": {
+                "provider": "deepseek-official", "model": "deepseek-test-1"
+            }}},
+        },
+        {
             "type": "user/message",
             "seq": 1,
             "time": T0 + 500,
@@ -339,6 +357,8 @@ def build_dsh(root: Path) -> dict:
                 "step": 1,
                 "message": {
                     "role": "assistant",
+                    "source": {"kind": "model", "provider": "deepseek-official",
+                               "model": "deepseek-test-1"},
                     "content": [
                         {"type": "reasoning", "text": "先读脚本"},
                         {"type": "text", "text": "读取 deploy.sh 中"},
@@ -426,7 +446,7 @@ def _build_sqlite_agent(
             sess_id,
             orjson.dumps(
                 {"role": "assistant", "time": {"created": T0 + 900},
-                 "path": {"cwd": cwd}}
+                 "path": {"cwd": cwd}, "modelId": "GLM-test-1"}
             ).decode(),
             T0 + 900,
         ),

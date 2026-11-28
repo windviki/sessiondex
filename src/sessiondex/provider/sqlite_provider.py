@@ -179,6 +179,17 @@ class SqliteProvider(Provider):
         path = data.get("path")
         if isinstance(path, dict):
             cwd = str(path.get("cwd") or "")
+        model_name = str(data.get("modelId") or data.get("modelID") or "")
+        if not model_name:
+            model_name = str(data.get("model") or "") if isinstance(data.get("model"), str) else ""
+        if not model_name:
+            selection = data.get("modelSelection")
+            if isinstance(selection, dict):
+                model_name = str(selection.get("modelId") or selection.get("modelID") or "")
+        if not model_name:
+            model_obj = data.get("model")
+            if isinstance(model_obj, dict):
+                model_name = str(model_obj.get("modelID") or model_obj.get("modelId") or "")
         snapshot = data.get("contextSnapshot")
         if not cwd and isinstance(snapshot, dict):
             env = snapshot.get("envInfo")
@@ -238,6 +249,7 @@ class SqliteProvider(Provider):
             },
             subagent=bool(sinfo.get("subagent")),
             cwd=cwd,
+            model=model_name,
         )
         if for_index and not record.text and not record.reasoning and not record.tools:
             return None

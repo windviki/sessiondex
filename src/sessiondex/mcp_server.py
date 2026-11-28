@@ -55,6 +55,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         tool: Optional[str] = None,
+        model: Optional[str] = None,
         cwd: Optional[str] = None,
         session_id: Optional[str] = None,
         subagent: Optional[bool] = None,
@@ -69,6 +70,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
         role: "user" or "assistant" (filters OUT the other role).
         date_from/date_to: "today", "yesterday", "-7d", "YYYY-MM-DD" or ISO datetime.
         tool: comma-separated tool names (e.g. Bash, Read, Edit).
+        model: comma-separated model ids (e.g. GLM-5.3, deepseek-flash).
         cwd: session working directory glob/prefix.
         session_id: exact session id from a previous result.
         subagent: include/exclude subagent messages.
@@ -104,12 +106,13 @@ def build_mcp(cfg: Config | None = None) -> Any:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         cwd: Optional[str] = None,
+        model: Optional[str] = None,
         subagent: Optional[bool] = None,
         prefer: Optional[str] = None,
         limit: int = 20,
     ) -> str:
         """List sessions (one row per conversation) matching filters; q matches
-        any message full-text. prefer: "user"/"assistant" ranks sessions whose
+        any message full-text. model: comma-separated model ids. prefer: "user"/"assistant" ranks sessions whose
         preferred-role messages matched first (no filtering)."""
         idx = _idx()
         ts_from, ts_to = _dates(date_from, date_to)
@@ -118,6 +121,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
                 idx, q,
                 agents=[a for a in (agent or "").split(",") if a] or None,
                 ts_from=ts_from, ts_to=ts_to, cwd=cwd, subagent=subagent,
+                models=[m for m in (model or "").split(",") if m] or None,
                 prefer=[p for p in (prefer or "").split(",") if p] or None,
                 limit=max(1, min(limit, 100)),
             )
