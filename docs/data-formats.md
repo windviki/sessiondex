@@ -105,7 +105,11 @@ with `text` / `reasoning` / `tool` (`data.tool` is the tool name,
 - `transcript.jsonl` is the same stream with long fields clipped and `args`
   flattened to strings; it only stands in when the full file is missing.
 - `conversations/<uuid>.db` (protobuf step payloads) and the byte-chunked
-  copies under `logs/chunks/` are not read.
+  copies under `logs/chunks/` are not read. The database is still what tells
+  a live conversation from a deleted one: `agy conversations clean` removes
+  it and the summaries row but leaves `brain/<uuid>/` (transcript included)
+  on disk, so a transcript without a database is skipped whenever the
+  summaries database is readable and does not list it.
 
 ## Read-only access notes for SQLite agents
 

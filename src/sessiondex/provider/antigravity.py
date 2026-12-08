@@ -25,6 +25,12 @@ Every conversation owns a directory, subagents (``invoke_subagent``)
 included, so each one is a session. The summaries database supplies the
 title, the workspace and the parent link; without it a conversation still
 indexes, only untitled and not flagged as a subagent.
+
+``agy conversations clean`` removes a conversation's database and its
+summaries row but leaves its ``brain/`` directory behind, so a transcript
+alone does not mean the conversation still exists: without a database, a
+conversation is only indexed while the summaries database is unreadable or
+lists it.
 """
 from __future__ import annotations
 
@@ -245,17 +251,18 @@ class AntigravityProvider(Provider):
     def _logs_dir(self, conv_dir: Path) -> Path:
         return conv_dir / ".system_generated" / "logs"
 
-    def _summaries(self) -> dict[str, dict]:
-        """Per-conversation title / workspace / parent link. The summaries
-        database belongs to a running CLI, so it is opened read-only and any
-        failure (locked, missing, a newer schema) just yields no metadata."""
+    def _summaries(self) -> dict[str, dict] | None:
+        """Per-conversation title / workspace / parent link, or None when the
+        database cannot be read. It belongs to a running CLI, so it is opened
+        read-only and any failure (locked, missing, a newer schema) just
+        yields no metadata."""
         db = self.root / "conversation_summaries.db"
         if not db.is_file():
-            return {}
+            return None
         try:
             conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
         except sqlite3.Error:
-            return {}
+            return None
         try:
             conn.execute("PRAGMA busy_timeout=3000")
             rows = conn.execute(
@@ -263,7 +270,7 @@ class AntigravityProvider(Provider):
                 " FROM conversation_summaries"
             ).fetchall()
         except sqlite3.Error:
-            return {}
+            return None
         finally:
             conn.close()
         return {
@@ -274,6 +281,14 @@ class AntigravityProvider(Provider):
             }
             for row in rows
         }
+
+    def _exists(self, conv_id: str, summaries: dict[str, dict] | None) -> bool:
+        """Whether the CLI still lists the conversation. The database it
+        streams steps from is the certain sign; the summaries list is the
+        fallback for a conversation whose database has not been created yet."""
+        if (self.root / "conversations" / f"{conv_id}.db").is_file():
+            return True
+        return summaries is None or conv_id in summaries
 
     def _annotation_title(self, conv_id: str) -> str:
         try:
@@ -295,7 +310,7 @@ class AntigravityProvider(Provider):
         summaries = self._summaries()
         out: list[SessionMeta] = []
         for conv_dir in sorted(brain.iterdir()):
-            if not conv_dir.is_dir():
+            if not conv_dir.is_dir() or not self._exists(conv_dir.name, summaries):
                 continue
             logs = self._logs_dir(conv_dir)
             # the clipped transcript only stands in when the full one is absent
@@ -309,7 +324,7 @@ class AntigravityProvider(Provider):
             )
             if source is None:
                 continue
-            info = summaries.get(conv_dir.name, {})
+            info = (summaries or {}).get(conv_dir.name, {})
             out.append(
                 SessionMeta(
                     agent=self.name,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import orjson
@@ -92,6 +93,41 @@ def test_clipped_transcript_stands_in_when_full_is_missing(provider, built):
     out = []
     provider.scan_source(str(clipped), meta, None, out.append)
     assert "AGYOUT7e2a" in out[1].tools[1].output
+
+
+def test_deleted_conversation_is_not_indexed(provider, built):
+    """`agy conversations clean` drops the database and the summaries row but
+    leaves brain/<id>/ with the transcript on disk."""
+    agy = built["antigravity"]
+    base = Path(agy["db"]).parent
+    summaries = base / "conversation_summaries.db"
+    # the judge was deleted: no database, not listed any more, transcript kept
+    (base / "conversations" / f"{agy['judge_id']}.db").unlink()
+    summaries.unlink()
+    conn = sqlite3.connect(summaries)
+    conn.execute(
+        "CREATE TABLE conversation_summaries (conversation_id text, title text,"
+        " workspace_uris text, parent_conversation_id text)"
+    )
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?,?,?,?)",
+        (agy["session_id"], "Coverage Review",
+         orjson.dumps(["file:///home/user/agy-proj"]).decode(), ""),
+    )
+    conn.commit()
+    conn.close()
+    assert Path(agy["sub"]).is_file()
+
+    assert [m.session_id for m in provider.discover()] == [agy["session_id"]]
+
+    # a conversation the CLI lists but has not written a database for yet
+    (base / "conversations" / f"{agy['session_id']}.db").unlink()
+    assert [m.session_id for m in provider.discover()] == [agy["session_id"]]
+
+    # with the summaries unreadable there is no way to tell a deleted
+    # conversation from a fresh one: keep indexing rather than lose sessions
+    summaries.write_bytes(b"not a database")
+    assert len(provider.discover()) == 2
 
 
 def test_no_storage(tmp_path):
