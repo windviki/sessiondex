@@ -35,6 +35,7 @@ def _config(tmp_path: Path) -> Config:
             "dsh": root / "dsh",
             "qoder": root / "qoder",
             "opencode": root / "opencode" / "opencode.db",
+            "antigravity": root / "antigravity",
         },
     )
 
@@ -546,6 +547,96 @@ def build_opencode(root: Path) -> dict:
     )
 
 
+# -- Antigravity -----------------------------------------------------------------
+
+
+def build_antigravity(root: Path) -> dict:
+    """One conversation plus the judge subagent it spawned (``invoke_subagent``)."""
+    sid = "99999999-aaaa-4bbb-8ccc-000000000001"
+    judge = "99999999-aaaa-4bbb-8ccc-000000000002"
+    base = root / "antigravity"
+
+    def step(index: int, source: str, kind: str, at: str, **fields) -> dict:
+        return {"step_index": index, "source": source, "type": kind, "status": "DONE",
+                "created_at": at, **fields}
+
+    def transcript(conv: str) -> Path:
+        return base / "brain" / conv / ".system_generated" / "logs" / "transcript_full.jsonl"
+
+    main = transcript(sid)
+    _write_lines(
+        main,
+        [
+            step(0, "USER_EXPLICIT", "USER_INPUT", "2026-10-23T09:00:00Z", content=(
+                "<USER_REQUEST>\n统计 agycover 模块的测试覆盖率\n</USER_REQUEST>\n"
+                "<ADDITIONAL_METADATA>\nThe current local time is: 2026-10-23T09:00:00Z.\n"
+                "</ADDITIONAL_METADATA>")),
+            step(1, "SYSTEM_SDK", "SYSTEM_MESSAGE", "2026-10-23T09:00:01Z", content=(
+                "<SYSTEM_MESSAGE>\n[agentbus] You are 'brisk-otter' [antigravity] ...\n"
+                "</SYSTEM_MESSAGE>")),
+            step(2, "MODEL", "PLANNER_RESPONSE", "2026-10-23T09:00:02Z",
+                 model="gemini-test-high", input_tokens=10, cache_read_tokens=0,
+                 output_tokens=5, thinking="先看覆盖率报告",
+                 tool_calls=[
+                     {"name": "read_file", "args": {"Path": "/home/user/agy-proj/coverage.txt"}},
+                     # the clipped transcript carries args as a JSON-encoded string
+                     {"name": "run_command", "args": orjson.dumps(
+                         {"CommandLine": "pytest agycover --cov", "WaitMsBeforeAsync": 5000}
+                     ).decode()},
+                 ]),
+            step(3, "MODEL", "GENERIC", "2026-10-23T09:00:03Z",
+                 content="Showing lines 1-12 of 12\n覆盖率 AGYNEAR4b1c 为 61%"),
+            step(4, "MODEL", "GENERIC", "2026-10-23T09:00:04Z",
+                 content="Command exited with code 0.\n\nCommand output:\nAGYOUT7e2a passed"),
+            step(5, "MODEL", "PLANNER_RESPONSE", "2026-10-23T09:00:05Z",
+                 model="gemini-test-high", input_tokens=20, cache_read_tokens=10,
+                 output_tokens=9, content="覆盖率 61%，建议补 AGYFINAL9d3f 用例。"),
+        ],
+    )
+    sub = transcript(judge)
+    _write_lines(
+        sub,
+        [
+            step(0, "SYSTEM_SDK", "SYSTEM_MESSAGE", "2026-10-23T09:05:00Z", content=(
+                "<SYSTEM_MESSAGE>\n[agentbus] You are 'calm-heron' [antigravity] ...\n"
+                "</SYSTEM_MESSAGE>")),
+            step(1, "SYSTEM", "SYSTEM_MESSAGE", "2026-10-23T09:05:01Z", content=(
+                "The following is a <SYSTEM_MESSAGE> not actually sent by the user. ...\n\n"
+                "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-10-23T09:05:00Z sender="
+                f"{sid} priority=MESSAGE_PRIORITY_HIGH content=评审包："
+                "/home/user/agy-proj/packet.md；只写报告文件。\n</SYSTEM_MESSAGE>")),
+            step(2, "MODEL", "PLANNER_RESPONSE", "2026-10-23T09:05:02Z",
+                 model="gemini-test-high", input_tokens=30, cache_read_tokens=0,
+                 output_tokens=4, thinking="Read the packet",
+                 tool_calls=[{"name": "read_file",
+                              "args": {"Path": "/home/user/agy-proj/packet.md"}}]),
+            step(3, "MODEL", "GENERIC", "2026-10-23T09:05:03Z", content="AGYJUDGE5d0a packet body"),
+        ],
+    )
+    annotations = base / "annotations"
+    annotations.mkdir(parents=True, exist_ok=True)
+    (annotations / f"{sid}.pbtxt").write_text('title:"Coverage Review (annotation)"\n')
+    db = base / "conversation_summaries.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE conversation_summaries (conversation_id text, title text,"
+        " workspace_uris text, parent_conversation_id text)"
+    )
+    conn.executemany(
+        "INSERT INTO conversation_summaries VALUES (?,?,?,?)",
+        [
+            (sid, "Coverage Review",
+             orjson.dumps(["file:///home/user/agy-proj"]).decode(), ""),
+            (judge, "",
+             orjson.dumps(["file:///home/user/agy-proj"]).decode(), sid),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    return {"session_id": sid, "judge_id": judge, "main": str(main), "sub": str(sub),
+            "db": str(db)}
+
+
 # -- pytest fixtures ------------------------------------------------------------------
 
 
@@ -558,6 +649,7 @@ def agents_root(tmp_path: Path) -> Path:
     build_dsh(root)
     build_zcode(root)
     build_opencode(root)
+    build_antigravity(root)
     return root
 
 
@@ -576,4 +668,5 @@ def built(tmp_path: Path) -> dict:
         "dsh": build_dsh(root),
         "zcode": build_zcode(root),
         "opencode": build_opencode(root),
+        "antigravity": build_antigravity(root),
     }

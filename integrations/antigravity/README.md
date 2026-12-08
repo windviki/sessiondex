@@ -6,6 +6,11 @@ This directory packages a native Antigravity plugin bundle (`plugin/`):
 - `mcp_config.json` — stdio MCP server exposing `sessiondex mcp` tools (`search_sessions`, `list_sessions`, `get_session_messages`, `list_agents`, `list_tools`, `refresh_index`)
 - `skills/search-sessions/SKILL.md` — natural-language → parameter mapping skill
 
+From sessiondex 0.3.0 the index also covers Antigravity's own conversations
+(`~/.gemini/antigravity-cli`), so the tools search `agy` sessions as
+`agent=antigravity` alongside the other agents; conversations spawned by
+`invoke_subagent` (judges) are indexed as subagent sessions.
+
 ## Prerequisites
 
 Make sure the `sessiondex` CLI is on `PATH` (for example via a symlink):

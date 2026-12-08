@@ -105,7 +105,10 @@ install `integrations/skills/search-sessions/SKILL.md` into
 ## Antigravity (`agy`)
 
 Antigravity supports native plugins that bundle both the stdio MCP server and
-the `search-sessions` skill (see [antigravity/README.md](antigravity/README.md)):
+the `search-sessions` skill (see [antigravity/README.md](antigravity/README.md)).
+sessiondex 0.3.0+ also indexes Antigravity's own conversations, so the tools
+cover `agy` sessions too (`agent=antigravity`; its `judge` subagents come up
+under `subagent=true`):
 
 ```bash
 agy plugin install integrations/antigravity/plugin

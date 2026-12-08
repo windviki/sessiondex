@@ -73,7 +73,7 @@ def test_mcp_search_and_read(scanned):
 
     agents = json.loads(_call(mcp, "list_agents", {}))
     assert {a["agent"] for a in agents} == {
-        "claude", "zcode", "kimi", "dsh", "qoder", "opencode"
+        "claude", "zcode", "kimi", "dsh", "qoder", "opencode", "antigravity"
     }
 
     tools = json.loads(_call(mcp, "list_tools", {"agent": "qoder"}))
@@ -84,6 +84,28 @@ def test_mcp_search_and_read(scanned):
 
     refreshed = json.loads(_call(mcp, "refresh_index", {}))
     assert "agents" in refreshed
+
+
+def test_mcp_antigravity(scanned, built):
+    """The tools cover agy's own conversations, judges included."""
+    mcp = build_mcp(scanned)
+    agents = {a["agent"] for a in json.loads(_call(mcp, "list_agents", {}))}
+    assert "antigravity" in agents
+
+    result = json.loads(_call(mcp, "list_sessions",
+                              {"q": "评审包", "agent": "antigravity"}))
+    assert result["total"] == 1
+    assert result["items"][0]["subagent"] is True
+    judge_id = result["items"][0]["session_id"]
+
+    detail = json.loads(_call(mcp, "get_session_messages",
+                              {"agent": "antigravity", "session_id": judge_id}))
+    assert detail["total"] == 2
+    assert detail["messages"][0]["role"] == "user"  # the delegated task
+    assert "AGYJUDGE5d0a" in detail["messages"][1]["tools"][0]["result_preview"]
+
+    tools = json.loads(_call(mcp, "list_tools", {"agent": "antigravity"}))
+    assert {t["tool"] for t in tools} == {"read_file", "run_command"}
 
 
 def test_mcp_today_filter(scanned):
@@ -132,3 +154,20 @@ def test_cli_scan_and_search(scanned, built, monkeypatch):
 
     r = runner.invoke(cli_app, ["version"])
     assert __version__ in r.output
+
+
+def test_cli_antigravity(scanned, built, monkeypatch):
+    for k, v in _env_for(scanned).items():
+        monkeypatch.setenv(k, v)
+    r = runner.invoke(cli_app, ["tools", "--agent", "antigravity"])
+    assert r.exit_code == 0 and "run_command" in r.output
+
+    r = runner.invoke(cli_app, ["sessions", "agycover", "--agent", "antigravity", "--json"])
+    assert r.exit_code == 0, r.output
+    body = json.loads(r.stdout)
+    assert body["total"] == 1 and body["items"][0]["title"] == "Coverage Review"
+
+    sid = built["antigravity"]["session_id"]
+    r = runner.invoke(cli_app, ["show", "antigravity", sid, "--json"])
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["total"] == 3

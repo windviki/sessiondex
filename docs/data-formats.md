@@ -81,9 +81,38 @@ epoch-ms `time_created`/`time_updated`; `message.data.role`; `part.data`
 with `text` / `reasoning` / `tool` (`data.tool` is the tool name,
 `state.input/output` the payload).
 
+## Antigravity CLI (`agy`) — `~/.gemini/antigravity-cli/`
+
+- One directory per conversation under `brain/<conversation-uuid>/`, so
+  every `invoke_subagent` child (e.g. a `judge`) is a session of its own.
+  `conversation_summaries.db` (table `conversation_summaries`) maps each id
+  to its `title`, `workspace_uris` (JSON list of `file://` URIs) and
+  `parent_conversation_id` (non-empty ⇒ subagent); `annotations/<uuid>.pbtxt`
+  holds a `title:"…"` fallback.
+- `brain/<uuid>/.system_generated/logs/transcript_full.jsonl` — one JSON
+  step per line, told apart by `source` / `type`; timestamps are ISO 8601:
+  - `USER_EXPLICIT` / `USER_INPUT` → `content` wraps the prompt in
+    `<USER_REQUEST>…</USER_REQUEST>` and appends CLI metadata (current
+    time, skill bodies, setting changes), which is not indexed.
+  - `MODEL` / `PLANNER_RESPONSE` → `model`, `thinking`, `tool_calls[]`
+    (`name`; `args` is a JSON object **or** a JSON-encoded string) and
+    `content` on a final answer.
+  - `MODEL` / `GENERIC` → one tool output per line (`content`, or `error`
+    on a failed step), in the order of the `tool_calls` right before it.
+  - `SYSTEM` / `SYSTEM_MESSAGE` → messages passed between agents; in a
+    subagent conversation the `[Message] … sender=<parent> … content=…` one
+    is the delegated task and is indexed as that conversation's user turn.
+- `transcript.jsonl` is the same stream with long fields clipped and `args`
+  flattened to strings; it only stands in when the full file is missing.
+- `conversations/<uuid>.db` (protobuf step payloads) and the byte-chunked
+  copies under `logs/chunks/` are not read.
+
 ## Read-only access notes for SQLite agents
 
-Both databases are opened with `file:…?mode=ro`. A read-only open can fail
+ZCode / OpenCode databases are opened with `file:…?mode=ro`. A read-only open can fail
 when the WAL needs recovery and no writer is alive; sessiondex then copies
 db + `-wal` into its cache dir and recovers the snapshot there. The agent's
-own database is never written to.
+own database is never written to. Antigravity's summaries database is
+only consulted for titles, workspaces and parent links: it is opened
+`mode=ro`, and a locked or unreadable file leaves the transcripts
+indexable without that metadata.

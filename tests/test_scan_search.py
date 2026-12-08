@@ -27,7 +27,8 @@ def test_scan_indexes_all_agents(idx):
     stats = idx.stats()
     assert stats["sessions"] >= 7
     by_agent = {a["agent"]: a for a in stats["agents"]}
-    assert set(by_agent) == {"claude", "zcode", "kimi", "dsh", "qoder", "opencode"}
+    assert set(by_agent) == {"claude", "zcode", "kimi", "dsh", "qoder", "opencode",
+                            "antigravity"}
     assert all(a["messages"] > 0 for a in by_agent.values())
 
 
@@ -119,8 +120,9 @@ def test_filter_tool_with_query(idx):
 def test_filter_subagent(idx):
     subs = _q(idx, None, subagent=True)
     # claude subagent transcript + kimi subagent stream + zcode subagent row
-    assert subs["total"] == 3
-    assert {h["agent"] for h in subs["items"]} == {"claude", "kimi", "zcode"}
+    # + the two messages of the antigravity judge conversation
+    assert subs["total"] == 5
+    assert {h["agent"] for h in subs["items"]} == {"claude", "kimi", "zcode", "antigravity"}
     subs_kimi = _q(idx, "ch011", agents=["kimi"])
     assert subs_kimi["items"][0]["subagent"] is True
     mains = _q(idx, None, subagent=False, agents=["kimi"])
@@ -200,7 +202,7 @@ def test_sessions_level_search(idx):
 def test_list_agents_and_tools(idx):
     agents = search_mod.list_agents(idx)
     assert {a["agent"] for a in agents} == {
-        "claude", "zcode", "kimi", "dsh", "qoder", "opencode"
+        "claude", "zcode", "kimi", "dsh", "qoder", "opencode", "antigravity"
     }
     tools = {t["tool"]: t["count"] for t in search_mod.list_tools(idx)}
     assert tools["Bash"] >= 2  # claude + kimi

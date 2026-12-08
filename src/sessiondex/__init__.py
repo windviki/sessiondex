@@ -5,6 +5,6 @@ message text (truncated) plus pointers back to the original files/databases,
 and reads full content on demand from the source of truth.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
-AGENTS = ("claude", "zcode", "kimi", "dsh", "qoder", "opencode")
+AGENTS = ("claude", "zcode", "kimi", "dsh", "qoder", "opencode", "antigravity")

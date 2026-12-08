@@ -24,7 +24,7 @@ def test_health(client):
     assert r.status_code == 200
     body = r.json()
     assert body["sessions"] >= 7
-    assert len(body["agents"]) == 6
+    assert len(body["agents"]) == 7
 
 
 def test_search_endpoint_combinations(client):
@@ -99,7 +99,7 @@ def test_messages_read_endpoint(client):
 
 
 def test_agents_and_tools(client):
-    assert len(client.get("/api/agents").json()) == 6
+    assert len(client.get("/api/agents").json()) == 7
     tools = client.get("/api/tools", params={"agent": "kimi"}).json()
     assert {t["tool"] for t in tools} == {"Bash"}
 

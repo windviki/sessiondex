@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..config import Config, default_provider_paths
+from .antigravity import AntigravityProvider
 from .base import Provider
 from .claude import ClaudeProvider
 from .dsh import DshProvider
@@ -19,6 +20,7 @@ PROVIDER_CLASSES: dict[str, type[Provider]] = {
     "dsh": DshProvider,
     "qoder": QoderProvider,
     "opencode": OpencodeProvider,
+    "antigravity": AntigravityProvider,
 }
 
 

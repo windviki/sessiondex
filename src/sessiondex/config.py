@@ -48,6 +48,7 @@ def default_provider_paths() -> dict[str, Path]:
         "dsh": home / ".dsh",
         "qoder": home / ".qoder-cn",
         "opencode": home / ".local" / "share" / "opencode" / "opencode.db",
+        "antigravity": home / ".gemini" / "antigravity-cli",
     }
     if override:  # tests / multi-machine setups: SESSIONDEX_PROVIDERS_DIR=<root>
         root = Path(override)
@@ -58,6 +59,7 @@ def default_provider_paths() -> dict[str, Path]:
             "dsh": root / "dsh",
             "qoder": root / "qoder",
             "opencode": root / "opencode" / "opencode.db",
+            "antigravity": root / "antigravity",
         }
     resolved: dict[str, Path] = {}
     env_names = {
@@ -67,6 +69,7 @@ def default_provider_paths() -> dict[str, Path]:
         "dsh": "SESSIONDEX_DSH_DIR",
         "qoder": "SESSIONDEX_QODER_DIR",
         "opencode": "SESSIONDEX_OPENCODE_DB",
+        "antigravity": "SESSIONDEX_ANTIGRAVITY_DIR",
     }
     for agent, path in paths.items():
         env_val = os.environ.get(env_names[agent])

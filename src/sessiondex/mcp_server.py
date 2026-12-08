@@ -34,7 +34,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
         version=__version__,
         instructions=(
             "Search and read local AI coding-agent session histories "
-            "(claude/zcode/kimi/dsh/qoder/opencode). Search first, then read."
+            "(claude/zcode/kimi/dsh/qoder/opencode/antigravity). Search first, then read."
         ),
     )
 
@@ -66,7 +66,8 @@ def build_mcp(cfg: Config | None = None) -> Any:
         """Search indexed messages across local AI-agent session histories.
 
         q: keywords (CJK supported), multiple terms ANDed; empty = filter only.
-        agent: comma-separated names: claude, zcode, kimi, dsh, qoder, opencode.
+        agent: comma-separated names: claude, zcode, kimi, dsh, qoder, opencode,
+            antigravity (the agy CLI).
         role: "user" or "assistant" (filters OUT the other role).
         date_from/date_to: "today", "yesterday", "-7d", "YYYY-MM-DD" or ISO datetime.
         tool: comma-separated tool names (e.g. Bash, Read, Edit).

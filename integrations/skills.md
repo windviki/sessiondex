@@ -2,7 +2,7 @@
 
 The same skill file (`integrations/skills/search-sessions/SKILL.md`) works
 everywhere — it is a directory bundle with `name`/`description` frontmatter,
-the convention all six agents understand. Install it into each agent's
+the convention all seven agents understand. Install it into each agent's
 user-scope skill directory:
 
 | agent | skill directory | note |

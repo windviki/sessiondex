@@ -46,7 +46,7 @@ Message-level search.
 | param | type | notes |
 |---|---|---|
 | `q` | string | keywords, CJK ok, ANDed; omit for pure filtering |
-| `agent` | csv | claude, zcode, kimi, dsh, qoder, opencode |
+| `agent` | csv | claude, zcode, kimi, dsh, qoder, opencode, antigravity |
 | `role` | enum | `user` \| `assistant` — **filters out** the other role |
 | `date_from` / `date_to` | date | see conventions |
 | `tool` | csv | tool names, e.g. `Bash,Read` |

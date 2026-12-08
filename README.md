@@ -3,8 +3,8 @@
 [中文文档](README.zh-CN.md)
 
 **A local full-text index & search service over your AI coding-agent session
-histories** — Claude Code, ZCode, Kimi Code, dsh (DeepSeek), Qoder and
-OpenCode, all in one queryable index.
+histories** — Claude Code, ZCode, Kimi Code, dsh (DeepSeek), Qoder,
+OpenCode and Antigravity (`agy`), all in one queryable index.
 
 ```bash
 # "find my zcode sessions from today that mention ch011"
@@ -15,7 +15,7 @@ sessiondex show zcode <session_id> --around <msg_id>     # full original message
 
 ## Why
 
-Every CLI agent keeps its own session transcripts on disk, in six different
+Every CLI agent keeps its own session transcripts on disk, in seven different
 formats (JSONL, event streams, zstd-compressed JSONL, SQLite…). When you want
 to find *that conversation from last Tuesday*, the only options are grepping
 hundreds of megabytes by hand or scrolling a picker UI. sessiondex builds a
@@ -51,6 +51,7 @@ sessiondex is an **index layer, not a data lake**:
 | dsh | `~/.dsh/sessions/**/session.v4.jsonl.zstd` | zstd-compressed envelopes |
 | qoder | `~/.qoder-cn/projects/**.jsonl` | Claude-style JSONL |
 | opencode | `~/.local/share/opencode/opencode.db` | `session`/`message`/`part` SQLite |
+| antigravity | `~/.gemini/antigravity-cli/brain/**/transcript_full.jsonl` | per-conversation step JSONL; `judge` subagents are conversations of their own |
 
 All locations are overridable (`SESSIONDEX_<AGENT>_DIR`, …) — see
 [docs/data-formats.md](docs/data-formats.md) for the reverse-engineered
@@ -101,12 +102,12 @@ original record.
 - **MCP server** — stdio (`sessiondex mcp`) or streamable-HTTP (`/mcp` while
   serving). Tools: `search_sessions`, `list_sessions`,
   `get_session_messages`, `list_agents`, `list_tools`, `refresh_index`.
-  Registration snippets for all six agents live in
+  Registration snippets for all seven agents live in
   [integrations/mcp.md](integrations/mcp.md).
 - **Agent skill & plugins** — a natural-language → parameter mapping guide
   ([integrations/skills/search-sessions/SKILL.md](integrations/skills/search-sessions/SKILL.md))
   installable into every agent's skill directory (zcode, claude, kimi,
-  opencode, dsh, qoder — matrix in
+  opencode, dsh, qoder, antigravity — matrix in
   [integrations/skills.md](integrations/skills.md)), plus a native Antigravity
   (`agy`) plugin bundle in
   [integrations/antigravity/plugin](integrations/antigravity/README.md).
@@ -134,7 +135,7 @@ More depth in [docs/architecture.md](docs/architecture.md).
 
 ```bash
 uv pip install -e '.[dev]'
-pytest               # 60+ tests, fully synthetic fixtures for all 6 formats
+pytest               # 80+ tests, fully synthetic fixtures for all 7 formats
 ```
 
 The test suite builds miniature fake session stores for every agent format —

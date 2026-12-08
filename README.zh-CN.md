@@ -3,7 +3,8 @@
 [English](README.md)
 
 **本地 AI 编程 Agent 会话历史的全文索引与检索服务** —— Claude Code、ZCode、
-Kimi Code、dsh（DeepSeek）、Qoder、OpenCode 六家会话，一个索引统一检索。
+Kimi Code、dsh（DeepSeek）、Qoder、OpenCode、Antigravity（`agy`）七家会话，
+一个索引统一检索。
 
 ```bash
 # 「搜索 zcode 今天含有 ch011 的会话」
@@ -17,7 +18,7 @@ sessiondex show zcode <session_id> --around <msg_id>     # 回读完整原文
 ## 解决什么问题
 
 每个 CLI agent 都用自己的格式在本地落盘会话记录（JSONL、事件流、zstd 压缩
-JSONL、SQLite……共六种）。想找「上周二那次对话」，只能手工 grep 几百 MB 的
+JSONL、SQLite……共七种）。想找「上周二那次对话」，只能手工 grep 几百 MB 的
 文件，或在选择器里翻半天。sessiondex 在这些存储之上建一层**紧凑、增量、中文
 友好的全文索引**，并通过 CLI、REST API 和 MCP 工具暴露出来 —— 任何 agent 都
 能直接调用，而不必自己去扫目录。
@@ -50,8 +51,9 @@ sessiondex 是**索引层，不是数据湖**：
 | dsh | `~/.dsh/sessions/**/session.v4.jsonl.zstd` | zstd 压缩的信封记录 |
 | qoder | `~/.qoder-cn/projects/**.jsonl` | Claude 风格 JSONL |
 | opencode | `~/.local/share/opencode/opencode.db` | session/message/part 三表 SQLite |
+| antigravity | `~/.gemini/antigravity-cli/brain/**/transcript_full.jsonl` | 每会话一个步骤 JSONL；`judge` 子 agent 是独立会话 |
 
-所有路径可用环境变量覆盖（`SESSIONDEX_<AGENT>_DIR` 等）。六种格式的字段级
+所有路径可用环境变量覆盖（`SESSIONDEX_<AGENT>_DIR` 等）。七种格式的字段级
 逆向结论见 [docs/data-formats.md](docs/data-formats.md)。
 
 ## 快速开始
@@ -93,16 +95,16 @@ sessiondex serve      # 可选：REST + MCP 服务 http://127.0.0.1:8765
   `agents` / `tools` / `serve` / `mcp`（列表/检索命令都支持 `--json`）。
   模型从各 agent 原始记录解析：zcode/opencode 的 `modelId`、dsh 的
   `source.model`、kimi 的 `llm.request.modelAlias`、claude/qoder 的
-  `message.model`；索引新增 `messages.model` 与 `sessions.models`。
+  `message.model`、antigravity 的 `model`；索引新增 `messages.model` 与 `sessions.models`。
 - **REST API** —— FastAPI，默认 `127.0.0.1:8765`（绑定地址与 token 可配），
   `/docs` 有交互式文档。端点见 [docs/api.md](docs/api.md)。
 - **MCP server** —— stdio（`sessiondex mcp`，零常驻）或 streamable-HTTP
-  （`serve` 时挂载在 `/mcp`）。六个 agent 的注册片段见
+  （`serve` 时挂载在 `/mcp`）。七个 agent 的注册片段见
   [integrations/mcp.md](integrations/mcp.md)。
 - **Agent skill 与插件** —— 自然语言→参数映射指南
   （[integrations/skills/search-sessions/SKILL.md](integrations/skills/search-sessions/SKILL.md)），
-  可装进全部六个 agent 的 skill 目录（zcode / claude / kimi / opencode /
-  dsh / qoder，安装矩阵见 [integrations/skills.md](integrations/skills.md)），
+  可装进全部七个 agent 的 skill 目录（zcode / claude / kimi / opencode /
+  dsh / qoder / antigravity，安装矩阵见 [integrations/skills.md](integrations/skills.md)），
   并提供原生 Antigravity（`agy`）插件包
   （[integrations/antigravity/plugin](integrations/antigravity/README.md)），
   装好后 agent 会主动调用而不是自己扫目录。
@@ -127,7 +129,7 @@ sessiondex serve      # 可选：REST + MCP 服务 http://127.0.0.1:8765
 
 ```bash
 uv pip install -e '.[dev]'
-pytest               # 50+ 测试，六种格式全部用合成 fixture
+pytest               # 80+ 测试，七种格式全部用合成 fixture
 ```
 
 测试为每种 agent 格式构造微型假会话库 —— 不需要也不会提交任何真实会话数据。

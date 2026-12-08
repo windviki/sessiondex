@@ -10,7 +10,8 @@
  ~/.kimi-code/… ───► │    kimi         │         messages_fts      │
  ~/.dsh/...     ───► │    dsh          │         sources           │
  ~/.qoder-cn/…  ───► │    qoder        │                            │
- ~/.local/...   ───► │    opencode     ▼                            │
+ ~/.local/...   ───► │    opencode     │                            │
+ ~/.gemini/…    ───► │    antigravity  ▼                            │
                      │              search ◄─── CLI / REST / MCP   │
                      │                 │                           │
                      │               reader ───► original records  │
@@ -28,6 +29,8 @@ One adapter per agent. Contract:
 - `scan_source(path, session, state, emit)` — (re)index one source file.
   `state` is the persisted watermark; JSONL providers resume from a byte
   offset, SQLite providers from rowid watermarks on `message` + `part`.
+  Antigravity resumes from the last planner response whose tool outputs
+  were still arriving.
 - `iter_messages(session, include_raw)` — replay the whole session in
   normalized form (used by the reader; also returns the raw record).
 - `read_raw(locator)` — read one full original record.
@@ -38,7 +41,10 @@ cwd)`. Tool outputs are captured in full (per-call cap) and attached back to
 the assistant message that issued the call — Claude/Qoder buffer the file
 to match `tool_result` blocks to their `tool_use`; Kimi/dsh keep a
 `toolCallId → call` map over their buffered event streams; SQLite parts
-already carry `state.output` inline.
+already carry `state.output` inline. Antigravity holds a planner
+response back until the `GENERIC` lines after it have been paired with its
+`tool_calls` in order; a scan that ends in the middle of such a run records
+where the response starts and replays it on the next pass.
 
 Two shared bases avoid duplication: `claude_style.py` (claude + qoder) and
 `sqlite_provider.py` (zcode + opencode, which share the

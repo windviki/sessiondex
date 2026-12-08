@@ -2,7 +2,7 @@
 name: search-sessions
 description: >-
   Search past AI agent session histories (claude / zcode / kimi / dsh / qoder /
-  opencode) by keyword, agent kind, date range, role, tool type, or working
+  opencode / antigravity) by keyword, agent kind, date range, role, tool type, or working
   directory via the local sessiondex index. Use whenever the user asks to find,
   locate or recall a previous conversation or session — e.g. "搜索 zcode 今天
   含有 ch011 的会话", "find the session where we fixed the login bug", "上次
@@ -44,7 +44,8 @@ freely (AND). Only include filters the user actually asked for.
 | "dsh / deepseek 的" | `dsh` |
 | "qoder 的" | `qoder` |
 | "opencode / open code 的" | `opencode` |
-| "所有 agent 都搜" / not mentioned | omit the filter (searches all six) |
+| "antigravity / agy 的" | `antigravity` |
+| "所有 agent 都搜" / not mentioned | omit the filter (searches all seven) |
 | "claude 和 zcode 一起搜" | `--agent claude --agent zcode` (or `agent=claude,zcode`) |
 
 ### Date / time range (`--from` / `--to`, inclusive, local timezone)
@@ -78,7 +79,7 @@ datetimes. `--from` starts at 00:00 of that day; `--to` ends at 23:59:59.
 
 | user says | likely value (run `sessiondex tools` to confirm) |
 |---|---|
-| "跑过命令的 / 执行了 shell / 跑了测试" | `--tool Bash` (dsh uses lowercase `bash`) |
+| "跑过命令的 / 执行了 shell / 跑了测试" | `--tool Bash` (dsh 用小写 `bash`；antigravity/agy 用 `run_command`，读写文件是 `read_file` / `edit_file` / `write_file`) |
 | "改过代码 / 编辑过文件的会话" | `--tool Edit,Write` |
 | "某个模型跑的会话" | `--model GLM-5.3`（可重复；`sessiondex models --cwd …` 看分布） |
 | "读过 xx 文件的" | `--tool Read` + keyword = filename |
@@ -92,6 +93,7 @@ datetimes. `--from` starts at 00:00 of that day; `--to` ends at 23:59:59.
 | "哪条消息 / 具体哪句" | `sessiondex search "kw" …` (message-level with snippets) |
 | "包括子 agent / 子代理的也要" | add `--subagent` (default: included) |
 | "只要主会话 / 不算子 agent" | add `--main-only` |
+| "agy 派出去的 judge / 评审子代理" | `--agent antigravity --subagent`（每个子代理是独立会话，任务说明算它的首条用户消息） |
 | "在 xx 项目 / xx 仓库里的会话" | `--cwd "/path/to/project*"` (prefix or glob) |
 
 ### Keywords (`q`, positional)
@@ -144,6 +146,9 @@ sessiondex search "ECONNREFUSED" --prefer user --limit 30 --json
 
 # "昨天在 vBookmarks 项目里编辑过文件的会话"
 sessiondex sessions "" --cwd "/home/*/vBookmarks*" --from yesterday --to yesterday --tool Edit --json
+
+# "antigravity 会话里派发 judge 评审包的那次"
+sessiondex sessions "评审包" --agent antigravity --json
 
 # "那次 kimi 子 agent 检索出 42 个书签的会话，给我看上下文"
 sessiondex search "42 bookmarks" --agent kimi --subagent --json
