@@ -13,6 +13,7 @@ user-scope skill directory:
 | opencode | `~/.config/opencode/skill/` | note the singular `skill` |
 | dsh (DeepSeek) | `~/.dsh/skills/` and `~/.agents/skills/` | both are scanned (ranks 400/500) |
 | qoder | `~/.agents/skills/` | loads the home `.agents/skills` compatibility dir |
+| Antigravity (`agy`) | `agy plugin install integrations/antigravity/plugin` (or `~/.gemini/config/skills/`) | native plugin bundles MCP + skill |
 
 `~/.agents/skills/` is the cross-agent convention — zcode, dsh and qoder all
 read it, so one copy covers three agents.

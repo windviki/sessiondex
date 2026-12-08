@@ -1,0 +1,9 @@
+{
+  "name": "sessiondex",
+  "version": "0.2.0",
+  "description": "Search past AI coding-agent session histories (Claude Code, ZCode, Kimi Code, dsh, Qoder, OpenCode) via local sessiondex MCP tools and the search-sessions skill.",
+  "author": {
+    "name": "windviki"
+  },
+  "repository": "https://github.com/windviki/sessiondex"
+}

@@ -99,10 +99,12 @@ sessiondex serve      # 可选：REST + MCP 服务 http://127.0.0.1:8765
 - **MCP server** —— stdio（`sessiondex mcp`，零常驻）或 streamable-HTTP
   （`serve` 时挂载在 `/mcp`）。六个 agent 的注册片段见
   [integrations/mcp.md](integrations/mcp.md)。
-- **Agent skill** —— 自然语言→参数映射指南
+- **Agent skill 与插件** —— 自然语言→参数映射指南
   （[integrations/skills/search-sessions/SKILL.md](integrations/skills/search-sessions/SKILL.md)），
   可装进全部六个 agent 的 skill 目录（zcode / claude / kimi / opencode /
   dsh / qoder，安装矩阵见 [integrations/skills.md](integrations/skills.md)），
+  并提供原生 Antigravity（`agy`）插件包
+  （[integrations/antigravity/plugin](integrations/antigravity/README.md)），
   装好后 agent 会主动调用而不是自己扫目录。
 
 ## 索引原理

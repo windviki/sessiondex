@@ -103,11 +103,13 @@ original record.
   `get_session_messages`, `list_agents`, `list_tools`, `refresh_index`.
   Registration snippets for all six agents live in
   [integrations/mcp.md](integrations/mcp.md).
-- **Agent skill** — a natural-language → parameter mapping guide
+- **Agent skill & plugins** — a natural-language → parameter mapping guide
   ([integrations/skills/search-sessions/SKILL.md](integrations/skills/search-sessions/SKILL.md))
   installable into every agent's skill directory (zcode, claude, kimi,
   opencode, dsh, qoder — matrix in
-  [integrations/skills.md](integrations/skills.md)).
+  [integrations/skills.md](integrations/skills.md)), plus a native Antigravity
+  (`agy`) plugin bundle in
+  [integrations/antigravity/plugin](integrations/antigravity/README.md).
 
 ## How the index works
 

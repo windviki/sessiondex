@@ -102,6 +102,28 @@ install `integrations/skills/search-sessions/SKILL.md` into
 `~/.dsh/skills/` and/or `~/.agents/skills/` (both are scanned). See
 [skills.md](skills.md) for the full per-agent install matrix.
 
+## Antigravity (`agy`)
+
+Antigravity supports native plugins that bundle both the stdio MCP server and
+the `search-sessions` skill (see [antigravity/README.md](antigravity/README.md)):
+
+```bash
+agy plugin install integrations/antigravity/plugin
+```
+
+Or add the stdio server directly to `~/.gemini/config/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "sessiondex": {
+      "command": "sessiondex",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
 ## HTTP mode (optional, all agents)
 
 ```bash
