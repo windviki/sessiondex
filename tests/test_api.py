@@ -125,3 +125,52 @@ def test_token_auth(built, cfg):
     assert c.get("/api/health").status_code == 200
     ok = c.get("/api/agents", headers={"Authorization": "Bearer s3cret"})
     assert ok.status_code == 200
+
+
+def test_export_endpoint_and_extended_filters(client, built):
+    sid = built["claude"]["session_id"]
+
+    # Markdown export with parts & prefix resolution
+    r = client.get(f"/api/sessions/claude/{sid[:12]}/export", params={
+        "format": "md", "parts": "full", "download": "true",
+    })
+    assert r.status_code == 200
+    assert "text/markdown" in r.headers["content-type"]
+    assert "attachment;" in r.headers["content-disposition"]
+    assert "OUTFAR9d31" in r.text
+
+    # Outline & JSONL export
+    r = client.get(f"/api/sessions/auto/{sid[:12]}/export", params={"format": "outline"})
+    assert r.status_code == 200 and "# Outline:" in r.text
+
+    r = client.get(f"/api/sessions/claude/{sid}/export", params={"format": "jsonl", "parts": "dialogue"})
+    assert r.status_code == 200
+    assert len([ln for ln in r.text.splitlines() if ln.strip()]) == 5
+
+    # Invalid format returns 422
+    assert client.get(f"/api/sessions/claude/{sid}/export", params={"format": "nope"}).status_code == 422
+
+    # Extended /api/search fields & /api/sessions tool filter & /api/models
+    assert client.get("/api/search", params={"q": "OUTFAR9d31", "fields": "outputs"}).json()["total"] == 1
+    assert client.get("/api/search", params={"q": "OUTFAR9d31", "fields": "text"}).json()["total"] == 0
+    assert client.get("/api/sessions", params={"tool": "EnterWorktree"}).json()["total"] == 1
+    assert any(m["model"] == "GLM-test-1" for m in client.get("/api/models").json())
+
+
+def test_scan_interval_zero_does_not_start_bg_thread(built, cfg, monkeypatch):
+    """Regression: scan_interval=0 (--no-scan) used to spawn the background scan thread."""
+    import dataclasses
+    import threading
+
+    started = []
+    real_start = threading.Thread.start
+
+    def spy_start(self):
+        if self.name == "sessiondex-scan":
+            started.append(self.name)
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", spy_start)
+    disabled = dataclasses.replace(cfg, scan_interval=0)
+    create_app(disabled, start_background_scan=True)
+    assert started == []

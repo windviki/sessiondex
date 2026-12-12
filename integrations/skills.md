@@ -38,12 +38,15 @@ any directory that is.)
 ## What the skill gives each agent
 
 - Trigger phrases in Chinese and English ("搜索 zcode 今天含有 ch011 的会话",
-  "find the session where we fixed the login bug").
+  "find the session where we fixed the login bug", "把那次对话导出成 markdown").
 - A natural-language → parameter mapping table: agent aliases, date-range
-  phrasing, role filtering vs `--prefer` boosting, tool-type filters,
-  session/message scope, subagent include/exclude, cwd, ranking options.
-- A two-step workflow: `sessiondex search … --json` →
-  `sessiondex show <agent> <session_id> --around <msg_id> --json` to read
-  the full original conversation.
+  phrasing, role filtering vs `--prefer` boosting, field scoping (`--in`),
+  tool-type & model filters, session/message scope, subagent include/exclude,
+  cwd, ranking options.
+- A standardized search → outline → export workflow:
+  `sessiondex sessions … --json` → `sessiondex export <agent> <prefix> -f outline`
+  → `sessiondex export <agent> <prefix> -P dialogue|compact|full [-o FILE]`
+  (replacing ad-hoc dump scripts and giant `include_raw=true` payloads).
 - MCP-registered agents (see [mcp.md](mcp.md)) get the same capabilities as
-  structured tools; the skill works with or without MCP registration.
+  structured tools (`export_session` with `output_path` writes directly to
+  disk); the skill works with or without MCP registration.

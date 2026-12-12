@@ -72,6 +72,9 @@ def _parse_dsh_lines(
     for_index: bool,
     include_raw: bool,
 ) -> Iterator[MessageRecord | tuple[MessageRecord, dict]]:
+    """Buffer the stream so ``tool/result`` records attach to the assistant
+    ``tool-call`` that issued them *before* records are yielded/emitted."""
+    pending: list[tuple[MessageRecord, dict | None]] = []
     last_call: dict[str, ToolCall] = {}
     current_model = ""
     for line_no, raw in lines:
@@ -117,16 +120,19 @@ def _parse_dsh_lines(
 
             msg = data.get("message") or {}
             call = last_call.get(str(msg.get("toolCallId") or ""))
-            output = ""
-            for block in msg.get("content") or []:
-                if isinstance(block, dict) and isinstance(block.get("text"), str):
-                    output = block["text"]
-                    break
-            if model.TOOL_OUTPUT_CAP:
+            parts = [
+                block["text"]
+                for block in (msg.get("content") or [])
+                if isinstance(block, dict) and isinstance(block.get("text"), str)
+            ]
+            output = "\n".join(parts)
+            if for_index and model.TOOL_OUTPUT_CAP:
                 output = output[: model.TOOL_OUTPUT_CAP]
             if call is not None:
                 call.output = output
                 call.result_preview = output[:500]
+                if msg.get("isError") or data.get("isError"):
+                    call.is_error = True
             continue
         else:
             continue
@@ -154,12 +160,16 @@ def _parse_dsh_lines(
                             args = orjson.loads(args)
                         except orjson.JSONDecodeError:
                             pass
+                    call_id = str(block.get("id") or "")
                     call = ToolCall(
                         name=str(block.get("name") or ""),
                         input_summary=summarize_input(args),
+                        input=None if for_index else args,
+                        call_id=call_id,
                     )
                     tools.append(call)
-                    last_call[str(block.get("id") or "")] = call
+                    if call_id:
+                        last_call[call_id] = call
 
         record = MessageRecord(
             agent=agent,
@@ -176,8 +186,11 @@ def _parse_dsh_lines(
         )
         if for_index and not record.text and not record.reasoning and not record.tools:
             continue
+        pending.append((record, rec if include_raw else None))
+
+    for record, raw_obj in pending:
         if include_raw:
-            yield record, rec  # type: ignore[misc]
+            yield record, raw_obj or {}  # type: ignore[misc]
         else:
             yield record
 

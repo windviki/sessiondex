@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..config import Config, default_provider_paths
+from ..config import Config, default_provider_paths, load_config
 from .antigravity import AntigravityProvider
 from .base import Provider
 from .claude import ClaudeProvider
@@ -43,11 +43,13 @@ def build_providers(
     return out
 
 
-def provider_for(agent: str) -> Provider:
+def provider_for(agent: str, cfg: Config | None = None) -> Provider:
     """Build a single provider by agent name (used by the on-demand reader)."""
     cls = PROVIDER_CLASSES.get(agent)
     if cls is None:
         raise KeyError(f"unknown agent: {agent}")
+    cfg = cfg or load_config()
+    root = cfg.provider_path(agent)
     if agent in ("zcode", "opencode"):
-        return cls()
-    return cls()
+        return cls(root, cache_dir=cfg.cache_dir)
+    return cls(root)

@@ -1,7 +1,8 @@
 # Registering sessiondex as a tool in your agents
 
 sessiondex ships an MCP server (`search_sessions`, `list_sessions`,
-`get_session_messages`, `list_agents`, `list_tools`, `refresh_index`) with two
+`get_session_messages`, `export_session`, `list_agents`, `list_tools`,
+`list_models`, `refresh_index`) with two
 transports:
 
 - **stdio** (zero-daemon, recommended): `<SESSIONDEX>/sessiondex mcp`

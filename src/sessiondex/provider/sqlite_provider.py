@@ -220,17 +220,25 @@ class SqliteProvider(Provider):
                 from .. import model
 
                 state = pdata.get("state") or {}
+                raw_input = state.get("input") if isinstance(state, dict) else None
                 call = ToolCall(
                     name=str(pdata.get("tool") or ""),
-                    input_summary=summarize_input(state.get("input") if isinstance(state, dict) else None),
+                    input_summary=summarize_input(raw_input),
+                    input=None if for_index else raw_input,
+                    call_id=str(pdata.get("callID") or pdata.get("callId") or ""),
                 )
                 if isinstance(state, dict):
                     out = state.get("output")
+                    err = state.get("error")
+                    if out is None and err:
+                        out = f"error: {err}"
                     out = out if isinstance(out, str) else ("" if out is None else str(out))
-                    if model.TOOL_OUTPUT_CAP:
+                    if for_index and model.TOOL_OUTPUT_CAP:
                         out = out[: model.TOOL_OUTPUT_CAP]
                     call.output = out
                     call.result_preview = out[:500]
+                    if state.get("status") == "error" or bool(err):
+                        call.is_error = True
                 tools.append(call)
 
         record = MessageRecord(

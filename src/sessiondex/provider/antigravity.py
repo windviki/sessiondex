@@ -169,10 +169,22 @@ def _parse_transcript(
             calls = []
             for call in rec.get("tool_calls") or []:
                 if isinstance(call, dict):
+                    raw_args = call.get("args")
+                    parsed_args = None
+                    if not for_index:
+                        if isinstance(raw_args, str):
+                            try:
+                                parsed_args = orjson.loads(raw_args)
+                            except orjson.JSONDecodeError:
+                                parsed_args = raw_args
+                        else:
+                            parsed_args = raw_args
                     calls.append(
                         ToolCall(
                             name=str(call.get("name") or ""),
-                            input_summary=summarize_input(_tool_args(call.get("args"))),
+                            input_summary=summarize_input(_tool_args(raw_args)),
+                            input=parsed_args,
+                            call_id=str(call.get("id") or ""),
                         )
                     )
             record = MessageRecord(
@@ -192,16 +204,20 @@ def _parse_transcript(
         elif rtype == "GENERIC":
             output = _text(rec.get("content"))
             error = _text(rec.get("error"))
+            is_err = False
             if not output and error:
                 output = f"error: {error}"
+                is_err = True
             if waiting_calls:
                 from .. import model
 
-                if model.TOOL_OUTPUT_CAP:
+                if for_index and model.TOOL_OUTPUT_CAP:
                     output = output[: model.TOOL_OUTPUT_CAP]
                 call = waiting_calls.pop(0)
                 call.output = output
                 call.result_preview = output[:500]
+                if is_err:
+                    call.is_error = True
                 if not waiting_calls:
                     yield from close_waiting()
             elif output and waiting is not None and not for_index:

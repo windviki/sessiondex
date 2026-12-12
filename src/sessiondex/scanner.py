@@ -101,10 +101,12 @@ def _scan_provider(
                     lambda rec, _srow=srow: _emit(idx, rec, _srow, stat, bound_rows),
                 )
                 idx.set_source(src, provider.name, session_key, size, mtime_ns, new_state)
+                idx.conn.commit()
                 stat["sources_scanned"] += 1
                 touched = True
                 handled_sources.add(src)
             except Exception as exc:  # noqa: BLE001
+                idx.conn.rollback()
                 progress(f"[{provider.name}] scan {src} failed: {exc}")
                 stat["errors"] += 1
         if touched:
@@ -131,9 +133,11 @@ def _emit(
     idx: Index, rec: MessageRecord, srow: int, stat: dict, bound_rows: set[int]
 ) -> None:
     target = idx.ensure_session_row(rec.agent, rec.session_id, fallback=srow)
-    idx.upsert_message(rec, target)
+    idx.upsert_message(rec, target, commit=False)
     bound_rows.add(target)
     stat["messages"] += 1
+    if stat["messages"] % 500 == 0:
+        idx.conn.commit()
 
 
 def scan(
@@ -142,12 +146,17 @@ def scan(
     providers: dict[str, Provider] | None = None,
     full: bool = False,
     only: list[str] | None = None,
+    prune: bool = False,
     progress: ProgressFn | None = None,
 ) -> ScanStats:
     """Run an incremental (or full) scan and return statistics."""
     progress = progress or (lambda _msg: None)
     if full:
-        idx.rebuild()
+        if only:
+            for name in only:
+                idx.delete_agent(name)
+        else:
+            idx.rebuild()
     if providers is None:
         providers = build_providers(cfg, only=only)
     stats = ScanStats(started_at=time.time())
@@ -157,27 +166,56 @@ def scan(
         progress(f"[{name}] scanning")
         stats.agents[name] = _scan_provider(provider, idx, full, progress)
         idx.conn.commit()
+    if prune:
+        pruned = prune_missing_sources(idx, cfg=cfg)
+        if pruned:
+            progress(f"[prune] removed {pruned} missing source(s)")
+    if not idx.tools_indexed():
+        progress("[index] building tool lookup index")
+        idx.backfill_message_tools()
     stats.duration_s = time.time() - stats.started_at
     idx.mark_scan()
     return stats
 
 
 def scan_config(cfg: Config, full: bool = False, only: list[str] | None = None,
+                prune: bool = False,
                 progress: ProgressFn | None = None) -> ScanStats:
     idx = Index(cfg.index_path)
     try:
-        return scan(idx, cfg=cfg, full=full, only=only, progress=progress)
+        return scan(idx, cfg=cfg, full=full, only=only, prune=prune, progress=progress)
     finally:
         idx.close()
 
 
 def prune_missing_sources(idx: Index, cfg: Config | None = None) -> int:
-    """Remove watermark rows for source files that no longer exist."""
+    """Remove watermark rows, indexed messages, and orphaned sessions for
+    source files that no longer exist on disk."""
     removed = 0
     rows = idx.conn.execute("SELECT path FROM sources").fetchall()
     for row in rows:
-        if not Path(row["path"]).exists():
-            idx.conn.execute("DELETE FROM sources WHERE path=?", (row["path"],))
+        src = str(row["path"])
+        if not Path(src).exists():
+            idx.delete_messages_for_src(src)
+            idx.conn.execute("DELETE FROM sources WHERE path=?", (src,))
             removed += 1
+    if removed:
+        # drop sessions whose primary file vanished and now have no messages left
+        dead_sessions = idx.conn.execute(
+            """
+            SELECT s.id, s.file_path FROM sessions s
+            WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_rowid = s.id)
+            """
+        ).fetchall()
+        for s in dead_sessions:
+            fp = str(s["file_path"] or "")
+            if fp and not Path(fp).exists():
+                idx.conn.execute("DELETE FROM sessions WHERE id=?", (s["id"],))
+        # refresh counts for any surviving sessions that lost messages
+        for s in idx.conn.execute(
+            "SELECT id FROM sessions WHERE msg_count <>"
+            " (SELECT COUNT(*) FROM messages WHERE session_rowid = sessions.id)"
+        ).fetchall():
+            idx.refresh_session_stats(int(s["id"]))
     idx.conn.commit()
     return removed

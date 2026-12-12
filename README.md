@@ -9,8 +9,11 @@ OpenCode and Antigravity (`agy`), all in one queryable index.
 ```bash
 # "find my zcode sessions from today that mention ch011"
 sessiondex search "ch011" --agent zcode --from today
-sessiondex sessions "ch011" --agent zcode --from today   # session-level
-sessiondex show zcode <session_id> --around <msg_id>     # full original messages
+sessiondex sessions "ch011" --agent zcode --from today        # session-level
+sessiondex models --cwd "/home/coder/writing/recabyss*"       # model breakdown
+sessiondex show zcode <session_id> --around <msg_id>          # full original messages
+sessiondex export zcode <prefix> -f outline                   # turn-by-turn TOC
+sessiondex export zcode <prefix> -P dialogue -o /tmp/chat.md  # clean Markdown export
 ```
 
 ## Why
@@ -75,34 +78,74 @@ Python ≥ 3.10 with a SQLite build that includes FTS5 (standard on 3.11+).
 | filter | CLI | REST/MCP |
 |---|---|---|
 | keywords (CJK ok, AND) | positional `q` | `q` |
-| agent kind | `--agent zcode` | `agent=zcode,claude` |
+| field scope | `--in text,outputs` | `fields=text,outputs` |
+| agent kind | `--agent zcode` (repeatable or csv) | `agent=zcode,claude` |
 | role (filters) | `--role user\|assistant` | `role=user` |
 | role (boosts, no filtering) | `--prefer user` | `prefer=user` |
-| date | `--from today --to yesterday` | `date_from=today&date_to=-7d` |
-| tool type | `--tool Bash` | `tool=Bash,Read` |
+| date / time | `--from -2h` / `--from today --to yesterday` | `date_from=today&date_to=-7d` |
+| tool type | `--tool Bash,Read` | `tool=Bash,Read` |
+| model (case-insensitive / glob) | `--model "GLM-5*"` | `model=GLM-5*,deepseek-flash` |
 | working dir | `--cwd "/src/project*"` | `cwd=/src/project*` |
 | exact session | `--session <id>` | `session=<id>` |
 | subagent only / main only | `--subagent / --main-only` | `subagent=true/false` |
 | order | `--order bm25\|ts` | `order=ts` |
 
-Date values accept `today`, `yesterday`, `-7d`, `-2w`, `YYYY-MM-DD` and ISO
-datetimes, interpreted in your local timezone. Search hits return snippets
-with `<mark>` highlights, the session id, and a locator for reading the full
-original record.
+Date values accept `today`, `yesterday`, `-30m`, `-2h`, `-7d`, `-2w`,
+`YYYY-MM-DD` and ISO datetimes, interpreted in your local timezone. Search
+hits return snippets with `<mark>` highlights, the session id, and a locator
+for reading the full original record.
+
+## Standardized session export
+
+After finding a session, export all or part of it directly — no ad-hoc dump
+scripts or huge `include_raw=true` payloads needed:
+
+```bash
+# 1. Inspect a large session's turn map first (1–3 KB)
+sessiondex export zcode <id-or-prefix> -f outline
+
+# 2. Export only a specific turn slice with full tool inputs & outputs
+sessiondex export zcode <id-or-prefix> --start 12 --end 20 -P full -o /tmp/turn.md
+
+# 3. Clean user/assistant dialogue only (strips thinking, tools, and system reminders)
+sessiondex export auto <id-or-prefix> -P dialogue --strip-reminders -o /tmp/dialogue.txt
+
+# 4. Last 10 messages matching a pattern (+ 2 messages of context), as JSONL or HTML
+sessiondex export claude <id> --grep "backoff" -c 2 -f jsonl
+sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.html
+```
+
+- **Formats (`--format` / `-f`)**: `markdown` (`md`), `text` (`txt`), `json`,
+  `jsonl`, `html` (self-contained viewer), `outline` (turn TOC), or `auto`
+  (inferred from `-o` extension).
+- **Content parts (`--parts` / `-P`)**: presets `dialogue` (text only),
+  `compact` (text + tool summaries, default), `standard` (text + thinking +
+  tools + output previews), `full` (text + thinking + tools + full inputs &
+  full outputs), `tools_only`, `all`; or any comma-separated combination with
+  `+`/`-` modifiers (`text,tool_outputs`, `standard,-thinking`).
+- **Selection**: `--role`, `--subagent`/`--main-only`, `--tool`, `--grep` +
+  `-c`, `--from`/`--to`, `--around` + `-c`, `--start`/`--end`, `--tail`,
+  `--offset`/`--limit`, plus `--max-text` / `--max-thinking` /
+  `--max-tool-output` and `--strip-reminders`.
+- **MCP**: call `export_session(..., output_path="/tmp/out.md")` to write
+  directly to disk and receive a tiny JSON manifest instead of flooding the
+  model context window.
 
 ## Interfaces
 
-- **CLI** — `scan` / `search` / `sessions` / `show` / `status` / `agents` /
-  `tools` / `serve` / `mcp` (all list/search commands take `--json`).
+- **CLI** — `scan` / `search` / `sessions` / `models` / `show` / `export` /
+  `status` / `agents` / `tools` / `serve` / `mcp` (all list/search commands
+  take `--json`; `show`/`export` accept unambiguous session-id prefixes and
+  `auto` agent resolution).
 - **REST API** — FastAPI on `127.0.0.1:8765` (bind/token configurable), live
   OpenAPI docs at `/docs`. Endpoints: `/api/search`, `/api/sessions`,
-  `/api/sessions/{agent}/{id}/messages`, `/api/agents`, `/api/tools`,
-  `/api/scan`, `/api/health`, `/api/messages/read`. Details in
-  [docs/api.md](docs/api.md).
+  `/api/sessions/{agent}/{id}/messages`, `/api/sessions/{agent}/{id}/export`,
+  `/api/agents`, `/api/tools`, `/api/models`, `/api/scan`, `/api/health`,
+  `/api/messages/read`. Details in [docs/api.md](docs/api.md).
 - **MCP server** — stdio (`sessiondex mcp`) or streamable-HTTP (`/mcp` while
-  serving). Tools: `search_sessions`, `list_sessions`,
-  `get_session_messages`, `list_agents`, `list_tools`, `refresh_index`.
-  Registration snippets for all seven agents live in
+  serving). Tools: `search_sessions`, `list_sessions`, `get_session_messages`,
+  `export_session`, `list_agents`, `list_tools`, `list_models`,
+  `refresh_index`. Registration snippets for all seven agents live in
   [integrations/mcp.md](integrations/mcp.md).
 - **Agent skill & plugins** — a natural-language → parameter mapping guide
   ([integrations/skills/search-sessions/SKILL.md](integrations/skills/search-sessions/SKILL.md))
@@ -135,7 +178,7 @@ More depth in [docs/architecture.md](docs/architecture.md).
 
 ```bash
 uv pip install -e '.[dev]'
-pytest               # 80+ tests, fully synthetic fixtures for all 7 formats
+pytest               # 100+ tests, fully synthetic fixtures for all 7 formats
 ```
 
 The test suite builds miniature fake session stores for every agent format —

@@ -46,7 +46,8 @@ def test_mcp_tools_listed(scanned):
     names = {t.name for t in asyncio.run(mcp.list_tools())}
     assert names == {
         "search_sessions", "list_sessions", "get_session_messages",
-        "list_agents", "list_tools", "refresh_index",
+        "export_session", "list_agents", "list_tools", "list_models",
+        "refresh_index",
     }
 
 
@@ -114,6 +115,72 @@ def test_mcp_today_filter(scanned):
     assert result["total"] == 0  # fixtures are dated 2026-10-20..22
 
 
+def test_mcp_model_fields_and_errors(scanned, built):
+    mcp = build_mcp(scanned)
+    # Regression: search_sessions used to silently ignore `model`
+    by_model = json.loads(_call(mcp, "search_sessions", {"q": "ch011", "model": "claude-test-1"}))
+    assert by_model["total"] >= 1
+    assert all(it["model"] == "claude-test-1" for it in by_model["items"])
+    assert json.loads(_call(mcp, "search_sessions", {"q": "ch011", "model": "no-such-model"}))["total"] == 0
+
+    # Field-scoped FTS search
+    in_out = json.loads(_call(mcp, "search_sessions", {"q": "OUTFAR9d31", "fields": "outputs"}))
+    assert in_out["total"] == 1
+    in_text = json.loads(_call(mcp, "search_sessions", {"q": "OUTFAR9d31", "fields": "text"}))
+    assert in_text["total"] == 0
+
+    # list_models tool
+    models = json.loads(_call(mcp, "list_models", {}))
+    assert any(m["model"] == "GLM-test-1" for m in models)
+
+    # list_sessions with tool filter + best_snippet
+    by_tool = json.loads(_call(mcp, "list_sessions", {"q": "deploy", "tool": "bash"}))
+    assert by_tool["total"] == 1
+    assert by_tool["items"][0]["agent"] == "dsh"
+    assert by_tool["items"][0]["best_message_id"] is not None
+    assert "<mark>" in by_tool["items"][0]["best_snippet"]
+
+    # Invalid date returns JSON error instead of raising
+    bad = json.loads(_call(mcp, "search_sessions", {"date_from": "not-a-date"}))
+    assert "error" in bad
+
+
+def test_mcp_export_session_inline_and_file(scanned, built, tmp_path):
+    mcp = build_mcp(scanned)
+    sid = built["claude"]["session_id"]
+
+    # Outline mode
+    outline = _call(mcp, "export_session", {
+        "agent": "claude", "session_id": sid[:12], "format": "outline",
+    })
+    assert "# Outline:" in outline and "Turn 1" in outline
+
+    # Inline markdown with custom parts
+    md = _call(mcp, "export_session", {
+        "agent": "auto", "session_id": sid[:12], "format": "md", "parts": "dialogue",
+    })
+    assert "agent: claude" in md and "帮我优化 ch011" in md
+    assert "<summary>Thinking" not in md
+
+    # Direct file export returns compact JSON manifest (no transcript dump in tool output)
+    out_file = tmp_path / "dump.txt"
+    manifest = json.loads(_call(mcp, "export_session", {
+        "agent": "claude", "session_id": sid, "parts": "full",
+        "output_path": str(out_file),
+    }))
+    assert manifest["format"] == "text"
+    assert manifest["path"] == str(out_file.resolve())
+    assert manifest["bytes"] > 1500
+    assert "OUTFAR9d31" in out_file.read_text()
+
+    # get_session_messages with parts & tail
+    tail = json.loads(_call(mcp, "get_session_messages", {
+        "agent": "claude", "session_id": sid, "parts": "dialogue", "tail": 1,
+    }))
+    assert tail["returned"] == 1
+    assert "tools" not in tail["messages"][0]
+
+
 # -- CLI ----------------------------------------------------------------------
 
 
@@ -171,3 +238,65 @@ def test_cli_antigravity(scanned, built, monkeypatch):
     r = runner.invoke(cli_app, ["show", "antigravity", sid, "--json"])
     assert r.exit_code == 0, r.output
     assert json.loads(r.stdout)["total"] == 3
+
+
+def test_cli_export_and_enhancements(scanned, built, monkeypatch, tmp_path):
+    for k, v in _env_for(scanned).items():
+        monkeypatch.setenv(k, v)
+    sid = built["claude"]["session_id"]
+
+    # export to stdout in text / jsonl / outline
+    r = runner.invoke(cli_app, ["export", "claude", sid[:12], "-f", "txt", "-P", "dialogue"])
+    assert r.exit_code == 0, r.output
+    assert "帮我优化 ch011" in r.stdout
+
+    r = runner.invoke(cli_app, ["export", "auto", sid[:12], "-f", "outline"])
+    assert r.exit_code == 0, r.output
+    assert "# Outline:" in r.stdout
+
+    # export to file with --json manifest
+    out_md = tmp_path / "claude.md"
+    r = runner.invoke(cli_app, [
+        "export", "claude", sid, "-P", "full", "-o", str(out_md), "--json",
+    ])
+    assert r.exit_code == 0, r.output
+    manifest = json.loads(r.stdout)
+    assert manifest["format"] == "markdown"
+    assert out_md.is_file() and "OUTFAR9d31" in out_md.read_text()
+
+    # comma-separated filters & --in & sessions --tool & agents/tools --json
+    r = runner.invoke(cli_app, ["search", "OUTFAR9d31", "--in", "outputs", "--json"])
+    assert r.exit_code == 0 and json.loads(r.stdout)["total"] == 1
+
+    r = runner.invoke(cli_app, ["search", "--tool", "Bash,EnterWorktree", "--json"])
+    assert r.exit_code == 0
+    assert {"claude", "qoder"} <= {it["agent"] for it in json.loads(r.stdout)["items"]}
+
+    r = runner.invoke(cli_app, ["sessions", "--tool", "EnterWorktree", "--json"])
+    assert r.exit_code == 0
+    s_body = json.loads(r.stdout)
+    assert s_body["total"] == 1 and s_body["items"][0]["agent"] == "qoder"
+
+    r = runner.invoke(cli_app, ["agents", "--json"])
+    assert r.exit_code == 0 and len(json.loads(r.stdout)) == 7
+
+    r = runner.invoke(cli_app, ["tools", "--json"])
+    assert r.exit_code == 0 and any(t["tool"] == "Bash" for t in json.loads(r.stdout))
+
+    # scan --full --agent claude must NOT wipe other agents
+    r = runner.invoke(cli_app, ["scan", "--full", "--agent", "claude", "--quiet"])
+    assert r.exit_code == 0, r.output
+    r = runner.invoke(cli_app, ["agents", "--json"])
+    assert len(json.loads(r.stdout)) == 7
+
+
+def test_skill_copies_stay_in_sync():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    src = root / "integrations" / "skills" / "search-sessions" / "SKILL.md"
+    plugin = (
+        root / "integrations" / "antigravity" / "plugin"
+        / "skills" / "search-sessions" / "SKILL.md"
+    )
+    assert src.read_bytes() == plugin.read_bytes()

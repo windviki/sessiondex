@@ -45,8 +45,49 @@ def index_text(text: str) -> str:
     return " ".join(tokenize(text))
 
 
-def fts_query(query: str) -> str:
-    """Build an FTS5 MATCH expression: AND of per-run phrases."""
+FTS_FIELDS = ("text", "reasoning", "tools", "outputs")
+
+_FIELD_ALIASES: dict[str, str] = {
+    "text": "text",
+    "content": "text",
+    "body": "text",
+    "reasoning": "reasoning",
+    "thinking": "reasoning",
+    "think": "reasoning",
+    "tools": "tools",
+    "tool": "tools",
+    "outputs": "outputs",
+    "output": "outputs",
+    "tool_outputs": "outputs",
+}
+
+
+def normalize_fields(fields: list[str] | None) -> list[str]:
+    """Validate and normalize FTS column names (accepts comma-separated entries
+    and common aliases like ``thinking`` -> ``reasoning``)."""
+    if not fields:
+        return []
+    out: list[str] = []
+    for raw in fields:
+        for part in str(raw).split(","):
+            key = part.strip().lower()
+            if not key:
+                continue
+            mapped = _FIELD_ALIASES.get(key)
+            if mapped is None:
+                raise ValueError(
+                    f"invalid search field {part!r}; expected one of: {', '.join(FTS_FIELDS)}"
+                )
+            if mapped not in out:
+                out.append(mapped)
+    return out
+
+
+def fts_query(query: str, fields: list[str] | None = None) -> str:
+    """Build an FTS5 MATCH expression: AND of per-run phrases, optionally
+    scoped to a subset of FTS columns (``text``, ``reasoning``, ``tools``,
+    ``outputs``)."""
+    cols = normalize_fields(fields)
     parts: list[str] = []
     pos = 0
     for m in _CJK_RUN.finditer(query):
@@ -58,4 +99,10 @@ def fts_query(query: str) -> str:
         pos = m.end()
     for word in _LATIN_RUN.findall(query[pos:]):
         parts.append(f'"{word.lower()}"')
-    return " ".join(parts)
+    expr = " ".join(parts)
+    if not expr:
+        return ""
+    if cols and len(cols) < len(FTS_FIELDS):
+        col_spec = cols[0] if len(cols) == 1 else "{" + " ".join(cols) + "}"
+        return f"{col_spec} : ({expr})"
+    return expr

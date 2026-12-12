@@ -26,14 +26,14 @@ def parse_claude_line(
     line_no: int,
     session: SessionMeta,
     for_index: bool,
-) -> tuple[MessageRecord | None, list[tuple[str, ToolCall]], list[tuple[str, str]]]:
+) -> tuple[MessageRecord | None, list[tuple[str, ToolCall]], list[tuple[str, str, bool]]]:
     """Parse one JSONL record.
 
     Returns ``(record, tool_uses, tool_results)`` where *tool_uses* is a list
     of ``(tool_use_id, call)`` from this record and *tool_results* a list of
-    ``(tool_use_id, output_text)``. The record may be None (records with no
-    indexable content, e.g. pure tool_result carriers in index mode) while
-    the tool lists are still populated so callers can attach outputs.
+    ``(tool_use_id, output_text, is_error)``. The record may be None (records
+    with no indexable content, e.g. pure tool_result carriers in index mode)
+    while the tool lists are still populated so callers can attach outputs.
     """
     try:
         rec = orjson.loads(raw)
@@ -56,7 +56,7 @@ def parse_claude_line(
     tools: list[ToolCall] = []
     tool_results: list[dict[str, Any]] = []
     uses: list[tuple[str, ToolCall]] = []
-    results: list[tuple[str, str]] = []
+    results: list[tuple[str, str, bool]] = []
 
     if isinstance(content, str):
         texts.append(content)
@@ -72,26 +72,31 @@ def parse_claude_line(
                 if isinstance(block.get("thinking"), str):
                     reasoning.append(block["thinking"])
             elif btype == "tool_use":
+                call_id = str(block.get("id") or "")
+                raw_input = block.get("input")
                 call = ToolCall(
                     name=str(block.get("name") or ""),
-                    input_summary=summarize_input(block.get("input")),
+                    input_summary=summarize_input(raw_input),
+                    input=None if for_index else raw_input,
+                    call_id=call_id,
                 )
                 tools.append(call)
-                uses.append((str(block.get("id") or ""), call))
+                uses.append((call_id, call))
             elif btype == "tool_result":
                 preview = block.get("content")
                 if isinstance(preview, list):
-                    preview = " ".join(
+                    preview = "\n".join(
                         b.get("text", "") for b in preview if isinstance(b, dict)
                     )
                 text = str(preview or "")
-                results.append((str(block.get("tool_use_id") or ""), text))
+                is_err = bool(block.get("is_error"))
+                results.append((str(block.get("tool_use_id") or ""), text, is_err))
                 if not for_index:
                     tool_results.append(
                         {
                             "tool_use_id": block.get("tool_use_id"),
                             "preview": text[:500],
-                            "is_error": bool(block.get("is_error")),
+                            "is_error": is_err,
                         }
                     )
 
@@ -201,12 +206,15 @@ class ClaudeStyleProvider(Provider):
                 for use_id, call in uses:
                     if use_id:
                         calls[use_id] = call
-                for res_id, text in results:
+                for res_id, text, is_err in results:
                     call = calls.get(res_id)
-                    if call is not None and text:
-                        call.output = text[: model.TOOL_OUTPUT_CAP] \
-                            if model.TOOL_OUTPUT_CAP else text
-                        call.result_preview = call.output[:500]
+                    if call is not None:
+                        if text:
+                            call.output = text[: model.TOOL_OUTPUT_CAP] \
+                                if model.TOOL_OUTPUT_CAP else text
+                            call.result_preview = call.output[:500]
+                        if is_err:
+                            call.is_error = True
                 if rec is not None:
                     if rec.cwd and not session.cwd:
                         session.cwd = rec.cwd  # enrich session meta while parsing
@@ -224,7 +232,7 @@ class ClaudeStyleProvider(Provider):
     ) -> Iterator[MessageRecord | tuple[MessageRecord, dict]]:
         for source in session.sources or ([session.file_path] if session.file_path else []):
             local = self._session_of(source)
-            local.cwd, local.subagent = session.cwd, session.subagent
+            local.cwd, local.subagent = session.cwd, session.subagent or local.subagent
             local.first_ts = session.first_ts
             try:
                 fh = open(source, "rb")
@@ -232,6 +240,7 @@ class ClaudeStyleProvider(Provider):
                 continue
             line_no = 0
             calls: dict[str, ToolCall] = {}
+            pending: list[tuple[MessageRecord, dict | None]] = []
             with fh:
                 for raw in fh:
                     line_no += 1
@@ -246,19 +255,29 @@ class ClaudeStyleProvider(Provider):
                     for use_id, call in uses:
                         if use_id:
                             calls[use_id] = call
-                    for res_id, text in results:
+                    for res_id, text, is_err in results:
                         call = calls.get(res_id)
-                        if call is not None and text:
-                            call.result_preview = text[:500]
+                        if call is not None:
+                            if text:
+                                call.output = text
+                                call.result_preview = text[:500]
+                            if is_err:
+                                call.is_error = True
                     if rec is None:
                         continue
                     if include_raw:
                         try:
-                            yield rec, orjson.loads(raw)  # type: ignore[misc]
+                            raw_obj = orjson.loads(raw)
                         except orjson.JSONDecodeError:
-                            yield rec, {}  # type: ignore[misc]
+                            raw_obj = {}
+                        pending.append((rec, raw_obj))
                     else:
-                        yield rec
+                        pending.append((rec, None))
+            for rec, raw_obj in pending:
+                if include_raw:
+                    yield rec, raw_obj or {}  # type: ignore[misc]
+                else:
+                    yield rec
 
     def read_raw(self, locator: dict[str, Any]) -> dict[str, Any]:
         path = locator["path"]

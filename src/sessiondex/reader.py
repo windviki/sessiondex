@@ -9,7 +9,8 @@ from __future__ import annotations
 import datetime as _dt
 from typing import Any
 
-from .index import Index
+from .config import Config
+from .index import Index, message_key
 from .model import MessageRecord, SessionMeta
 from .provider import provider_for
 
@@ -28,65 +29,186 @@ def _meta_from_row(row: dict) -> SessionMeta:
     )
 
 
-def get_session(idx: Index, agent: str, session_id: str) -> dict | None:
-    return idx.get_session(agent, session_id)
+def get_session(idx: Index, agent: str | None, session_id: str) -> dict | None:
+    return idx.resolve_session(agent, session_id)
 
 
 def session_messages(
     idx: Index,
-    agent: str,
+    agent: str | None,
     session_id: str,
     *,
     role: str | None = None,
+    subagent: bool | None = None,
+    tools: list[str] | None = None,
+    ts_from: int | None = None,
+    ts_to: int | None = None,
+    grep: str | None = None,
     around_message_id: int | None = None,
     context: int = 0,
+    start: int | None = None,
+    end: int | None = None,
+    tail: int | None = None,
     limit: int | None = None,
     offset: int = 0,
     include_raw: bool = False,
+    parts: str | list[str] | tuple[str, ...] | None = None,
+    max_text_chars: int | None = None,
+    max_thinking_chars: int | None = None,
+    max_tool_output_chars: int | None = None,
+    strip_reminders: bool = False,
+    cfg: Config | None = None,
 ) -> dict[str, Any] | None:
-    """Return normalized messages of a session, optionally a window around a
-    matched message id, reading from the original storage."""
-    row = idx.get_session(agent, session_id)
+    """Return normalized messages of a session, optionally filtered/sliced or
+    projected to specific *parts*, reading from the original storage."""
+    if parts is not None:
+        from . import exporter
+
+        eff_parts = exporter.parse_parts(parts, default="standard")
+        if include_raw and "raw" not in eff_parts:
+            eff_parts = (*eff_parts, "raw")
+        return exporter.extract_session(
+            idx,
+            agent,
+            session_id,
+            parts=eff_parts,
+            role=role,
+            subagent=subagent,
+            tools=tools,
+            ts_from=ts_from,
+            ts_to=ts_to,
+            grep=grep,
+            around_message_id=around_message_id,
+            context=context,
+            start=start,
+            end=end,
+            tail=tail,
+            offset=offset,
+            limit=limit,
+            max_text_chars=max_text_chars,
+            max_thinking_chars=max_thinking_chars,
+            max_tool_output_chars=max_tool_output_chars,
+            strip_reminders=strip_reminders,
+            cfg=cfg,
+        )
+
+    row = idx.resolve_session(agent, session_id)
     if row is None:
         return None
-    provider = provider_for(agent)
+    resolved_agent = str(row["agent"])
+    resolved_sid = str(row["session_id"])
+    provider = provider_for(resolved_agent, cfg=cfg)
     meta = _meta_from_row(row)
 
     target_key: str | None = None
     if around_message_id is not None:
         mrow = idx.get_message(int(around_message_id))
-        if mrow is None or mrow["agent"] != agent or mrow["session_rowid"] != row["id"]:
+        if (
+            mrow is None
+            or mrow["agent"] != resolved_agent
+            or mrow["session_rowid"] != row["id"]
+        ):
             raise ValueError("around_message_id does not belong to this session")
         target_key = mrow["msg_key"]
 
-    records: list[tuple[MessageRecord, dict | None]] = []
-    for item in provider.iter_messages(meta, include_raw=True):
-        rec, raw = item  # type: ignore[misc]
-        if role and rec.role != role:
-            continue
-        records.append((rec, raw))
+    msg_ids = idx.message_ids_for_session(int(row["id"]))
+    all_records: list[tuple[int, int | None, MessageRecord, dict | None]] = []
+    for pos, item in enumerate(provider.iter_messages(meta, include_raw=include_raw)):
+        if include_raw:
+            rec, raw = item  # type: ignore[misc]
+        else:
+            rec, raw = item, None  # type: ignore[assignment]
+        all_records.append((pos, msg_ids.get(message_key(rec)), rec, raw))
 
-    out_records = records
+    total_all = len(all_records)
+    candidates = all_records
+
     if target_key is not None:
         center = next(
-            (i for i, (rec, _) in enumerate(records)
-             if _rec_key(rec, agent) == target_key),
+            (
+                i
+                for i, (_pos, _mid, rec, _raw) in enumerate(candidates)
+                if _rec_key(rec, resolved_agent) == target_key
+            ),
             None,
         )
         if center is not None:
-            lo = max(0, center - context)
-            hi = center + context + 1
-            out_records = records[lo:hi]
+            ctx = max(0, int(context))
+            lo = max(0, center - ctx)
+            hi = center + ctx + 1
+            candidates = candidates[lo:hi]
             offset = 0
             limit = None
-    if limit is not None:
-        out_records = out_records[offset : offset + limit]
+            tail = None
+
+    if start is not None or end is not None:
+        s_idx = int(start) if start is not None else 0
+        e_idx = int(end) if end is not None else total_all
+        if s_idx < 0:
+            s_idx = max(0, total_all + s_idx)
+        if e_idx < 0:
+            e_idx = max(0, total_all + e_idx)
+        candidates = [c for c in candidates if s_idx <= c[0] < e_idx]
+
+    want_role = (role or "").strip().lower() or None
+    want_tools = {t.strip().lower() for t in (tools or []) if t.strip()}
+    if want_role or subagent is not None or want_tools or ts_from is not None or ts_to is not None:
+        filtered = []
+        for entry in candidates:
+            _pos, _mid, rec, _raw = entry
+            if want_role and rec.role != want_role:
+                continue
+            if subagent is not None and bool(rec.subagent) != bool(subagent):
+                continue
+            if want_tools and not any(t.name.lower() in want_tools for t in rec.tools):
+                continue
+            if ts_from is not None and rec.ts_ms < ts_from:
+                continue
+            if ts_to is not None and rec.ts_ms > ts_to:
+                continue
+            filtered.append(entry)
+        candidates = filtered
+
+    if grep and grep.strip():
+        from .exporter import _compile_grep, _record_matches_grep
+
+        rx = _compile_grep(grep.strip())
+        hit_positions = [
+            i for i, (_pos, _mid, rec, _raw) in enumerate(candidates)
+            if _record_matches_grep(rec, rx)
+        ]
+        ctx = max(0, int(context)) if around_message_id is None else 0
+        keep_indices: set[int] = set()
+        for hi in hit_positions:
+            for k in range(max(0, hi - ctx), min(len(candidates), hi + ctx + 1)):
+                keep_indices.add(k)
+        candidates = [candidates[i] for i in sorted(keep_indices)]
+
+    matched_count = len(candidates)
+    if tail is not None and int(tail) > 0:
+        out_records = candidates[-int(tail) :]
+    elif limit is not None:
+        out_records = candidates[offset : offset + limit]
     else:
-        out_records = out_records[offset:]
+        out_records = candidates[offset:]
+
+    from .exporter import _clip, strip_system_reminders
 
     messages = []
-    for rec, raw in out_records:
+    for pos, mid, rec, raw in out_records:
         item = rec.to_dict()
+        item["index"] = pos
+        item["msg_id"] = mid
+        if strip_reminders and item.get("text"):
+            item["text"] = strip_system_reminders(item["text"])
+        if max_text_chars and item.get("text"):
+            item["text"], _ = _clip(item["text"], max_text_chars)
+        if max_thinking_chars and item.get("reasoning"):
+            item["reasoning"], _ = _clip(item["reasoning"], max_thinking_chars)
+        if max_tool_output_chars and item.get("tools"):
+            for t in item["tools"]:
+                if t.get("result_preview"):
+                    t["result_preview"], _ = _clip(t["result_preview"], max_tool_output_chars)
         item["ts"] = (
             _dt.datetime.fromtimestamp(rec.ts_ms / 1000).astimezone().isoformat(
                 timespec="seconds"
@@ -98,15 +220,15 @@ def session_messages(
             item["raw"] = raw
         messages.append(item)
     return {
-        "agent": agent,
-        "session_id": session_id,
+        "agent": resolved_agent,
+        "session_id": resolved_sid,
         "session": {
             "title": row.get("title") or "",
             "cwd": row.get("cwd") or "",
             "subagent": bool(row.get("subagent")),
             "msg_count": row.get("msg_count"),
         },
-        "total": len(records),
+        "total": matched_count if (role or subagent is not None or tools or grep or ts_from or ts_to) else total_all,
         "returned": len(messages),
         "messages": messages,
     }
@@ -119,9 +241,11 @@ def _rec_key(rec: MessageRecord, agent: str) -> str:
     return f"{loc.get('path')}:{loc.get('line')}"
 
 
-def read_raw(agent: str, locator: dict[str, Any]) -> dict[str, Any]:
+def read_raw(
+    agent: str, locator: dict[str, Any], *, cfg: Config | None = None
+) -> dict[str, Any]:
     """Read the complete original record addressed by a search-result locator."""
-    provider = provider_for(agent)
+    provider = provider_for(agent, cfg=cfg)
     return provider.read_raw(locator)
 
 

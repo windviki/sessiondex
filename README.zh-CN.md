@@ -9,10 +9,12 @@ Kimi Code、dsh（DeepSeek）、Qoder、OpenCode、Antigravity（`agy`）七家�
 ```bash
 # 「搜索 zcode 今天含有 ch011 的会话」
 sessiondex search "ch011" --agent zcode --from today
-sessiondex sessions "ch011" --agent zcode --from today   # 会话级结果
-sessiondex sessions --model GLM-5.3 --cwd "/home/coder/writing/recabyss*"
-sessiondex models --cwd "/home/coder/writing/recabyss*"  # 模型分布与时间跨度
-sessiondex show zcode <session_id> --around <msg_id>     # 回读完整原文
+sessiondex sessions "ch011" --agent zcode --from today           # 会话级结果
+sessiondex sessions --model "GLM-5*" --cwd "/home/coder/writing/recabyss*"
+sessiondex models --cwd "/home/coder/writing/recabyss*"          # 模型分布与时间跨度
+sessiondex show zcode <session_id> --around <msg_id>             # 回读完整原文
+sessiondex export zcode <前缀或完整ID> -f outline                 # 先看大纲目录
+sessiondex export zcode <前缀或完整ID> -P dialogue -o /tmp/chat.md # 标准化导出纯对话
 ```
 
 ## 解决什么问题
@@ -74,40 +76,75 @@ sessiondex serve      # 可选：REST + MCP 服务 http://127.0.0.1:8765
 | 条件 | CLI | REST/MCP |
 |---|---|---|
 | 关键词（支持中文，多词 AND） | 位置参数 | `q` |
-| agent 种类 | `--agent zcode` | `agent=zcode,claude` |
+| 字段限定（只搜正文/思考/工具/输出） | `--in text,outputs` | `fields=text,outputs` |
+| agent 种类 | `--agent zcode`（可重复或逗号分隔） | `agent=zcode,claude` |
 | 用户/agent 消息（过滤） | `--role user\|assistant` | `role=user` |
 | 某类消息优先（不过滤，排前面） | `--prefer user` | `prefer=user` |
-| 日期 | `--from today --to yesterday` | `date_from=today&date_to=-7d` |
-| 工具调用类型 | `--tool Bash` | `tool=Bash,Read` |
-| 模型 | `--model GLM-5.3`（可重复） | `model=GLM-5.3,deepseek-flash` |
+| 日期 / 时间 | `--from -2h` / `--from today --to yesterday` | `date_from=today&date_to=-7d` |
+| 工具调用类型 | `--tool Bash,Read` | `tool=Bash,Read` |
+| 模型（不区分大小写，支持通配符） | `--model "GLM-5*"` | `model=GLM-5*,deepseek-flash` |
 | 会话工作目录 | `--cwd "/src/project*"` | `cwd=/src/project*` |
 | 精确会话 | `--session <id>` | `session=<id>` |
 | 仅子会话 / 仅主会话 | `--subagent / --main-only` | `subagent=true/false` |
 | 排序 | `--order bm25\|ts` | `order=ts` |
 
-日期支持 `today`、`yesterday`、`-7d`、`-2w`、`YYYY-MM-DD` 和 ISO 时间，
-按本地时区解释。命中结果带 `<mark>` 高亮 snippet、session id 和回读原文用
+日期支持 `today`、`yesterday`、`-30m`、`-2h`、`-7d`、`-2w`、`YYYY-MM-DD` 和 ISO
+时间，按本地时区解释。命中结果带 `<mark>` 高亮 snippet、session id 和回读原文用
 的 locator。
+
+## 标准化会话导出（不再手写 dump 脚本）
+
+检索定位会话后，可直接按**所需内容片段**和**目标格式**标准化提取或落盘，不再需要
+各 agent 自己写脚本 dump 文本文件或传 `include_raw=true` 撑爆上下文：
+
+```bash
+# 1. 大会话先看大纲目录（1~3 KB，含每轮的 [#start..#end] 索引范围与工具统计）
+sessiondex export zcode <id或前缀> -f outline
+
+# 2. 按轮次范围定向导出完整内容（含未截断的工具参数与输出）
+sessiondex export zcode <id或前缀> --start 12 --end 20 -P full -o /tmp/turn.md
+
+# 3. 只导出干净的用户/助手对话（去掉思考、工具噪音和系统注入提示词）
+sessiondex export auto <id或前缀> -P dialogue --strip-reminders -o /tmp/chat.txt
+
+# 4. 会话内按关键词过滤（附带前后 2 条上下文）导出 JSONL，或最后 10 条导出自包含 HTML
+sessiondex export claude <id> --grep "backoff" -c 2 -f jsonl
+sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.html
+```
+
+- **格式（`--format` / `-f`）**：`markdown`（`md`）、`text`（`txt`）、`json`、
+  `jsonl`、`html`（单文件自包含浏览页）、`outline`（轮次目录），或 `auto`（按
+  `-o` 扩展名自动识别）。
+- **内容部分（`--parts` / `-P`）**：预设 `dialogue`（纯对话正文）、`compact`（正文+
+  工具摘要，默认）、`standard`（正文+思考+工具+输出预览）、`full`（含完整未截断
+  工具输入与输出）、`tools_only`、`all`；也支持逗号自由组合与 `+`/`-` 修饰符（如
+  `text,tool_outputs`、`standard,-thinking`）。
+- **切片与筛选**：`--role`、`--subagent`/`--main-only`、`--tool`、`--grep` + `-c`、
+  `--from`/`--to`、`--around` + `-c`、`--start`/`--end`、`--tail`、`--offset`/`--limit`，
+  以及 `--max-text` / `--max-thinking` / `--max-tool-output` 长度上限与
+  `--strip-reminders`。
+- **MCP 落盘**：`export_session(..., output_path="/tmp/out.md")` 直接写文件并仅
+  返回轻量 JSON 清单（字节数/行数/消息数），避免超大回传撑爆上下文。
 
 ## 三种调用方式
 
-- **CLI** —— `scan` / `search` / `sessions` / `models` / `show` / `status` /
-  `agents` / `tools` / `serve` / `mcp`（列表/检索命令都支持 `--json`）。
-  模型从各 agent 原始记录解析：zcode/opencode 的 `modelId`、dsh 的
-  `source.model`、kimi 的 `llm.request.modelAlias`、claude/qoder 的
-  `message.model`、antigravity 的 `model`；索引新增 `messages.model` 与 `sessions.models`。
+- **CLI** —— `scan`（支持 `--prune` 与单 agent `--full --agent X`）/ `search` /
+  `sessions` / `models` / `show` / `export` / `status` / `agents` / `tools` /
+  `serve` / `mcp`（列表/检索命令均支持 `--json`；`show`/`export` 支持会话 ID
+  前缀自动解析与 `auto` 跨 agent 解析）。
 - **REST API** —— FastAPI，默认 `127.0.0.1:8765`（绑定地址与 token 可配），
-  `/docs` 有交互式文档。端点见 [docs/api.md](docs/api.md)。
+  `/docs` 有交互式文档。新增 `/api/sessions/{agent}/{id}/export` 与 `/api/models`，
+  端点详见 [docs/api.md](docs/api.md)。
 - **MCP server** —— stdio（`sessiondex mcp`，零常驻）或 streamable-HTTP
-  （`serve` 时挂载在 `/mcp`）。七个 agent 的注册片段见
+  （`serve` 时挂载在 `/mcp`）。8 个工具：`search_sessions`、`list_sessions`、
+  `get_session_messages`、`export_session`、`list_agents`、`list_tools`、
+  `list_models`、`refresh_index`。七个 agent 的注册片段见
   [integrations/mcp.md](integrations/mcp.md)。
-- **Agent skill 与插件** —— 自然语言→参数映射指南
+- **Agent skill 与插件** —— 自然语言→参数映射与导出工作流指南
   （[integrations/skills/search-sessions/SKILL.md](integrations/skills/search-sessions/SKILL.md)），
-  可装进全部七个 agent 的 skill 目录（zcode / claude / kimi / opencode /
-  dsh / qoder / antigravity，安装矩阵见 [integrations/skills.md](integrations/skills.md)），
+  可装进全部七个 agent 的 skill 目录（安装矩阵见 [integrations/skills.md](integrations/skills.md)），
   并提供原生 Antigravity（`agy`）插件包
-  （[integrations/antigravity/plugin](integrations/antigravity/README.md)），
-  装好后 agent 会主动调用而不是自己扫目录。
+  （[integrations/antigravity/plugin](integrations/antigravity/README.md)）。
 
 ## 索引原理
 
@@ -129,7 +166,7 @@ sessiondex serve      # 可选：REST + MCP 服务 http://127.0.0.1:8765
 
 ```bash
 uv pip install -e '.[dev]'
-pytest               # 80+ 测试，七种格式全部用合成 fixture
+pytest               # 100+ 测试，七种格式全部用合成 fixture
 ```
 
 测试为每种 agent 格式构造微型假会话库 —— 不需要也不会提交任何真实会话数据。

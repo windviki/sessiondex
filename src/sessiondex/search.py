@@ -21,7 +21,7 @@ def has_cjk(s: str) -> bool:
 
 def parse_date(value: str | None, *, end: bool = False) -> int | None:
     """Resolve a date filter to epoch ms. Supports today / yesterday /
-    -Nd / -Nw / YYYY-MM-DD / ISO datetime. Naive datetimes use local time."""
+    -Nm / -Nh / -Nd / -Nw / YYYY-MM-DD / ISO datetime. Naive datetimes use local time."""
     if not value:
         return None
     v = value.strip().lower()
@@ -33,9 +33,16 @@ def parse_date(value: str | None, *, end: bool = False) -> int | None:
         day = (now - _dt.timedelta(days=1)).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
-    elif re.fullmatch(r"-\d+[dw]", v):
+    elif re.fullmatch(r"-\d+[mhdw]", v):
         n, unit = int(v[1:-1]), v[-1]
-        delta = _dt.timedelta(days=n if unit == "d" else n * 7)
+        if unit == "m":
+            delta = _dt.timedelta(minutes=n)
+        elif unit == "h":
+            delta = _dt.timedelta(hours=n)
+        elif unit == "d":
+            delta = _dt.timedelta(days=n)
+        else:
+            delta = _dt.timedelta(days=n * 7)
         return int((now - delta).timestamp() * 1000)
     elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
         day = _dt.datetime.strptime(v, "%Y-%m-%d").astimezone()
@@ -72,6 +79,7 @@ class Filters:
         session_id: str | None = None,
         subagent: bool | None = None,
         models: list[str] | None = None,
+        use_tools_index: bool = False,
     ):
         self.agents = [a.strip().lower() for a in agents or [] if a.strip()]
         self.roles = [r.strip().lower() for r in roles or [] if r.strip()]
@@ -82,6 +90,7 @@ class Filters:
         self.session_id = (session_id or "").strip() or None
         self.subagent = subagent
         self.models = [m.strip() for m in models or [] if m.strip()]
+        self.use_tools_index = use_tools_index
 
     def sql(self, msg_alias: str = "m", sess_alias: str = "s") -> tuple[str, list]:
         where: list[str] = []
@@ -100,10 +109,17 @@ class Filters:
             params.append(self.ts_to)
         if self.tools:
             marks = ",".join("?" * len(self.tools))
-            where.append(
-                f"EXISTS (SELECT 1 FROM json_each({msg_alias}.tools) je"
-                f" WHERE lower(je.value->>'name') IN ({marks}))"
-            )
+            if self.use_tools_index:
+                where.append(
+                    f"{msg_alias}.id IN ("
+                    f"SELECT mt.message_id FROM message_tools mt"
+                    f" WHERE mt.tool_lower IN ({marks}))"
+                )
+            else:
+                where.append(
+                    f"EXISTS (SELECT 1 FROM json_each({msg_alias}.tools) je"
+                    f" WHERE lower(je.value->>'name') IN ({marks}))"
+                )
             params.extend(t.lower() for t in self.tools)
         if self.cwd:
             glob = self.cwd if any(c in self.cwd for c in "*?[") else self.cwd + "*"
@@ -116,10 +132,15 @@ class Filters:
             where.append(f"{msg_alias}.subagent = ?")
             params.append(int(self.subagent))
         if self.models:
-            where.append(
-                f"{msg_alias}.model IN ({','.join('?' * len(self.models))})"
-            )
-            params.extend(self.models)
+            clauses: list[str] = []
+            for m_pat in self.models:
+                if any(c in m_pat for c in "*?["):
+                    clauses.append(f"lower({msg_alias}.model) GLOB ?")
+                    params.append(m_pat.lower())
+                else:
+                    clauses.append(f"lower({msg_alias}.model) = ?")
+                    params.append(m_pat.lower())
+            where.append("(" + " OR ".join(clauses) + ")")
         return (" AND ".join(where), params) if where else ("1=1", params)
 
 
@@ -243,6 +264,7 @@ def search_messages(
     session_id: str | None = None,
     subagent: bool | None = None,
     models: list[str] | None = None,
+    fields: list[str] | None = None,
     order: str = "bm25",
     prefer: list[str] | None = None,
     limit: int = 50,
@@ -253,12 +275,16 @@ def search_messages(
     ``order``: ``bm25`` (relevance, default with a query) or ``ts`` (newest
     first). ``prefer`` ("user"/"assistant") does NOT filter — it moves the
     preferred roles to the top of the result list ("search everything, but
-    rank these first").
+    rank these first"). ``fields`` optionally scopes full-text matching to a
+    subset of ``text``, ``reasoning``, ``tools``, ``outputs``.
     """
-    f = Filters(agents, roles, ts_from, ts_to, tools, cwd, session_id, subagent,
-                models)
+    norm_fields = tokenize.normalize_fields(fields)
+    f = Filters(
+        agents, roles, ts_from, ts_to, tools, cwd, session_id, subagent,
+        models, use_tools_index=idx.tools_indexed(),
+    )
     where, params = f.sql()
-    match = tokenize.fts_query(q) if q and q.strip() else None
+    match = tokenize.fts_query(q, fields=norm_fields) if q and q.strip() else None
     join = (
         "FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid"
         if match
@@ -299,17 +325,36 @@ def search_messages(
     return {"total": int(total), "items": [_msg_row(r, q) for r in rows]}
 
 
+def _snippet_for_message(idx: Index, msg_id: int, query: str | None) -> str:
+    row = idx.conn.execute(
+        """
+        SELECT m.*, s.session_id, s.title, s.cwd AS session_cwd,
+               s.subagent AS session_sub
+        FROM messages m JOIN sessions s ON s.id = m.session_rowid
+        WHERE m.id = ?
+        """,
+        (msg_id,),
+    ).fetchone()
+    if row is None:
+        return ""
+    return _msg_row(row, query).get("snippet") or ""
+
+
 def search_sessions(
     idx: Index,
     q: str | None = None,
     *,
     agents: list[str] | None = None,
+    roles: list[str] | None = None,
     ts_from: int | None = None,
     ts_to: int | None = None,
+    tools: list[str] | None = None,
     cwd: str | None = None,
     session_id: str | None = None,
     subagent: bool | None = None,
     models: list[str] | None = None,
+    fields: list[str] | None = None,
+    order: str | None = None,
     prefer: list[str] | None = None,
     limit: int = 50,
     offset: int = 0,
@@ -317,54 +362,155 @@ def search_sessions(
     """Session-level search: sessions are returned when at least one message
     matches every filter (including full-text *q*).
 
-    Implemented on top of :func:`search_messages` (FTS5's bm25 cannot be
-    aggregated in one statement); up to 2000 matching messages are grouped.
-    ``prefer`` is forwarded, so sessions matching the preferred roles rank
-    first.
+    Filter-only queries aggregate directly in SQL (exact total across the full
+    index). Full-text queries aggregate lightweight FTS hits (up to 5000
+    messages) without hydrating snippets/disk reads for non-returned rows,
+    honoring ``prefer`` and computing ``best_message_id`` + ``best_snippet``
+    only for the returned page.
     """
-    msg_result = search_messages(
-        idx, q,
-        agents=agents, ts_from=ts_from, ts_to=ts_to, cwd=cwd,
-        session_id=session_id, subagent=subagent, models=models,
-        order="bm25" if q else "ts", prefer=prefer, limit=2000,
+    norm_fields = tokenize.normalize_fields(fields)
+    f = Filters(
+        agents, roles, ts_from, ts_to, tools, cwd, session_id, subagent,
+        models, use_tools_index=idx.tools_indexed(),
     )
-    groups: dict[tuple[str, str], dict] = {}
-    for item in msg_result["items"]:
-        sess = item["session"]
-        key = (item["agent"], sess["session_id"])
-        g = groups.get(key)
+    where, params = f.sql()
+    match = tokenize.fts_query(q, fields=norm_fields) if q and q.strip() else None
+    wanted_prefer = {
+        p.lower() for p in (prefer or []) if p.lower() in ("user", "assistant")
+    }
+
+    if not match:
+        # Direct SQL aggregation: exact totals and fast pagination over all sessions
+        if wanted_prefer:
+            cases = " ".join(f"WHEN m.role='{r}' THEN 0" for r in sorted(wanted_prefer))
+            pref_expr = f"MIN(CASE {cases} ELSE 1 END)"
+        else:
+            pref_expr = "1"
+        total = int(
+            idx.conn.execute(
+                f"SELECT COUNT(DISTINCT s.id)"
+                f" FROM messages m JOIN sessions s ON s.id = m.session_rowid"
+                f" WHERE {where}",
+                params,
+            ).fetchone()[0]
+        )
+        rows = idx.conn.execute(
+            f"""
+            SELECT s.id AS srow, s.agent, s.session_id, s.title, s.cwd,
+                   s.subagent, s.first_ts, s.last_ts, s.msg_count, s.models,
+                   COUNT(*) AS matched, MAX(m.ts_ms) AS latest_ts,
+                   MAX(m.id) AS latest_msg_id,
+                   {pref_expr} AS pref_rank
+            FROM messages m JOIN sessions s ON s.id = m.session_rowid
+            WHERE {where}
+            GROUP BY s.id
+            ORDER BY pref_rank ASC, latest_ts DESC
+            LIMIT ? OFFSET ?
+            """,
+            params + [int(limit), int(offset)],
+        ).fetchall()
+        items = [
+            {
+                "agent": r["agent"],
+                "session_id": r["session_id"],
+                "title": r["title"] or "",
+                "cwd": r["cwd"] or "",
+                "subagent": bool(r["subagent"]),
+                "first_ts": _iso(r["first_ts"] or 0),
+                "last_ts": _iso(r["last_ts"] or r["latest_ts"]),
+                "msg_count": r["msg_count"] or r["matched"],
+                "matched_messages": int(r["matched"]),
+                "models": [m for m in str(r["models"] or "").split(",") if m],
+                "best_message_id": int(r["latest_msg_id"]) if r["latest_msg_id"] else None,
+            }
+            for r in rows
+        ]
+        return {"total": total, "items": items}
+
+    # Full-text session aggregation: lightweight scan (no snippet hydration yet)
+    rank = "bm25(messages_fts, 1.0, 0.5, 0.8, 0.2)"
+    effective_order = order or "bm25"
+    prefer_clause = ""
+    if wanted_prefer:
+        cases = " ".join(f"WHEN m.role='{r}' THEN 0" for r in sorted(wanted_prefer))
+        prefer_clause = f"CASE {cases} ELSE 1 END ASC, "
+    order_sql = prefer_clause + (
+        f"{rank} ASC" if effective_order != "ts" else "m.ts_ms DESC"
+    )
+    hit_rows = idx.conn.execute(
+        f"""
+        SELECT m.id, m.session_rowid, m.agent, m.role, m.ts_ms, {rank} AS score
+        FROM messages_fts
+        JOIN messages m ON m.id = messages_fts.rowid
+        JOIN sessions s ON s.id = m.session_rowid
+        WHERE messages_fts MATCH ? AND {where}
+        ORDER BY {order_sql}
+        LIMIT 5000
+        """,
+        [match] + params,
+    ).fetchall()
+
+    groups: dict[int, dict] = {}
+    for r in hit_rows:
+        srow = int(r["session_rowid"])
+        is_pref = bool(wanted_prefer and r["role"] in wanted_prefer)
+        score = float(r["score"])
+        ts_ms = int(r["ts_ms"] or 0)
+        mid = int(r["id"])
+        g = groups.get(srow)
         if g is None:
             g = {
-                "agent": item["agent"],
-                "session_id": sess["session_id"],
-                "title": sess.get("title") or "",
-                "cwd": sess.get("cwd") or "",
-                "subagent": sess.get("subagent", False),
+                "srow": srow,
+                "agent": r["agent"],
                 "matched": 0,
-                "best": item.get("score"),
-                "latest": item.get("ts_ms") or 0,
+                "best": score,
+                "best_msg_id": mid,
+                "best_pref": is_pref,
+                "latest": ts_ms,
+                "preferred": is_pref,
             }
-            groups[key] = g
+            groups[srow] = g
         g["matched"] += 1
-        if item.get("score") is not None:
-            g["best"] = min(g["best"], item["score"])
-        g["latest"] = max(g["latest"], item.get("ts_ms") or 0)
-    ranked = sorted(
-        groups.values(),
-        key=lambda g: g["best"] if g["best"] is not None else -g["latest"],
-    )
+        if is_pref:
+            g["preferred"] = True
+        # track best representative message (preferred role beats non-preferred)
+        if (is_pref and not g["best_pref"]) or (
+            is_pref == g["best_pref"]
+            and (
+                (effective_order == "ts" and ts_ms > g["latest"])
+                or (effective_order != "ts" and score < g["best"])
+            )
+        ):
+            g["best"] = score
+            g["best_msg_id"] = mid
+            g["best_pref"] = is_pref
+        elif score < g["best"]:
+            g["best"] = score
+        if ts_ms > g["latest"]:
+            g["latest"] = ts_ms
+
+    if effective_order == "ts":
+        ranked = sorted(
+            groups.values(),
+            key=lambda g: (0 if g["preferred"] else 1, -g["latest"]),
+        )
+    else:
+        ranked = sorted(
+            groups.values(),
+            key=lambda g: (0 if g["preferred"] else 1, g["best"], -g["latest"]),
+        )
     total = len(ranked)
     page = ranked[int(offset) : int(offset) + int(limit)]
     items = []
     for g in page:
-        row = idx.get_session(g["agent"], g["session_id"]) or {}
+        row = idx.get_session_row(g["srow"]) or {}
         items.append(
             {
-                "agent": g["agent"],
-                "session_id": g["session_id"],
-                "title": row.get("title") or g["title"],
-                "cwd": row.get("cwd") or g["cwd"],
-                "subagent": bool(row.get("subagent", g["subagent"])),
+                "agent": row.get("agent") or g["agent"],
+                "session_id": row.get("session_id") or "",
+                "title": row.get("title") or "",
+                "cwd": row.get("cwd") or "",
+                "subagent": bool(row.get("subagent", False)),
                 "first_ts": _iso(row.get("first_ts") or 0),
                 "last_ts": _iso(row.get("last_ts") or g["latest"]),
                 "msg_count": row.get("msg_count", g["matched"]),
@@ -372,6 +518,8 @@ def search_sessions(
                 "models": [
                     m for m in str(row.get("models") or "").split(",") if m
                 ],
+                "best_message_id": g["best_msg_id"],
+                "best_snippet": _snippet_for_message(idx, g["best_msg_id"], q),
             }
         )
     return {"total": total, "items": items}
@@ -445,7 +593,20 @@ def list_agents(idx: Index) -> list[dict]:
 
 
 def list_tools(idx: Index, agent: str | None = None) -> list[dict]:
-    where, params = ("m.agent = ?", [agent]) if agent else ("1=1", [])
+    ag = (agent or "").strip().lower() or None
+    if idx.tools_indexed():
+        where, params = ("agent = ?", [ag]) if ag else ("1=1", [])
+        rows = idx.conn.execute(
+            f"""
+            SELECT tool_name AS name, COUNT(*) AS n
+            FROM message_tools
+            WHERE {where}
+            GROUP BY tool_name ORDER BY n DESC LIMIT 500
+            """,
+            params,
+        ).fetchall()
+        return [{"tool": r["name"], "count": r["n"]} for r in rows]
+    where, params = ("m.agent = ?", [ag]) if ag else ("1=1", [])
     rows = idx.conn.execute(
         f"""
         SELECT je.value->>'name' AS name, COUNT(*) AS n

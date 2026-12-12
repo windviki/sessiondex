@@ -1,33 +1,39 @@
 ---
 name: search-sessions
 description: >-
-  Search past AI agent session histories (claude / zcode / kimi / dsh / qoder /
-  opencode / antigravity) by keyword, agent kind, date range, role, tool type, or working
-  directory via the local sessiondex index. Use whenever the user asks to find,
-  locate or recall a previous conversation or session — e.g. "搜索 zcode 今天
-  含有 ch011 的会话", "find the session where we fixed the login bug", "上次
-  关于部署的对话是哪次", "我哪次让 claude 改过测试". Do NOT grep agent session
-  directories manually — always query sessiondex first.
+  Search, inspect, and export past AI agent session histories (claude / zcode /
+  kimi / dsh / qoder / opencode / antigravity) by keyword, agent kind, date
+  range, role, tool type, model, or working directory via the local sessiondex
+  index. Use whenever the user asks to find, locate, recall, inspect, or export
+  a previous conversation or session — e.g. "搜索 zcode 今天含有 ch011 的会话",
+  "find the session where we fixed the login bug", "上次关于部署的对话是哪次",
+  "把那次对话导出成 markdown". Do NOT grep agent session directories or write
+  ad-hoc dump scripts — always use sessiondex search/export first.
 ---
 
-# Search Agent Sessions (sessiondex)
+# Search & Export Agent Sessions (sessiondex)
 
-`sessiondex` is a local full-text index over this machine's agent session
-histories (user messages, agent replies, thinking, tool calls AND tool
-outputs — all fully searchable). Query it instead of scanning directories.
+`sessiondex` is a local full-text index & standardized exporter over this
+machine's agent session histories (user messages, agent replies, thinking,
+tool calls AND tool outputs — all fully searchable). Query and export via
+`sessiondex` instead of scanning directories or writing one-off Python dump
+scripts.
 
 ## Commands (CLI)
 
 ```bash
-sessiondex search "keywords" [filters] --json        # message-level hits
-sessiondex sessions "keywords" [filters] --json      # one row per conversation
-sessiondex show <agent> <session_id> [--around <msg_id>] --json  # full original messages
-sessiondex scan                                       # incremental refresh if stale
-sessiondex agents / sessiondex tools [--agent NAME]   # discover values
+sessiondex search "keywords" [filters] --json         # message-level hits
+sessiondex sessions "keywords" [filters] --json       # one row per conversation (with best_message_id/best_snippet)
+sessiondex export <agent|auto> <id-or-prefix> -f outline                    # turn-by-turn TOC (1-3 KB)
+sessiondex export <agent|auto> <id-or-prefix> -P <parts> -f <fmt> [-o FILE] # standardized extraction / file dump
+sessiondex show <agent|auto> <id-or-prefix> [--around <msg_id>] --json      # full original messages
+sessiondex scan [--prune]                             # incremental refresh if stale
+sessiondex agents / sessiondex tools / sessiondex models [--json]           # discover values
 ```
 
 MCP tools (`search_sessions`, `list_sessions`, `get_session_messages`,
-`list_agents`, `list_tools`) take the same parameters if registered.
+`export_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`)
+take the same parameters if registered.
 
 ## Natural language → parameters
 
@@ -46,7 +52,7 @@ freely (AND). Only include filters the user actually asked for.
 | "opencode / open code 的" | `opencode` |
 | "antigravity / agy 的" | `antigravity` |
 | "所有 agent 都搜" / not mentioned | omit the filter (searches all seven) |
-| "claude 和 zcode 一起搜" | `--agent claude --agent zcode` (or `agent=claude,zcode`) |
+| "claude 和 zcode 一起搜" | `--agent claude,zcode` (or repeatable `--agent`) |
 
 ### Date / time range (`--from` / `--to`, inclusive, local timezone)
 
@@ -54,15 +60,14 @@ freely (AND). Only include filters the user actually asked for.
 |---|---|
 | "今天" / today | `--from today` |
 | "昨天" / yesterday | `--from yesterday --to yesterday` |
-| "前天" | `--from 2026-10-27 --to 2026-10-27` (compute the date) |
+| "最近一小时 / 最近两小时 / 最近30分钟" | `--from -1h` / `--from -2h` / `--from -30m` |
 | "最近三天 / 最近一周 / -7d" | `--from -3d` / `--from -7d` |
 | "上周" | `--from <last Monday> --to <last Sunday>` (compute dates) |
 | "10月20日到22日 / 从10月20日以来" | `--from 2026-10-20 --to 2026-10-22` / `--from 2026-10-20` |
 | "10月20日下午之后" | `--from 2026-10-20T12:00:00` |
-| "最近一小时" | `--from 2026-10-29T14:30:00` (compute ISO datetime) |
 
-Values accept `today`, `yesterday`, `-Nd`, `-Nw`, `YYYY-MM-DD`, ISO
-datetimes. `--from` starts at 00:00 of that day; `--to` ends at 23:59:59.
+Values accept `today`, `yesterday`, `-Nm`, `-Nh`, `-Nd`, `-Nw`, `YYYY-MM-DD`,
+and ISO datetimes. `--from` starts at 00:00 of a date; `--to` ends at 23:59:59.
 
 ### Role: who said it (`--role` filters, `--prefer` boosts — different!)
 
@@ -75,59 +80,87 @@ datetimes. `--from` starts at 00:00 of that day; `--to` ends at 23:59:59.
 
 **Rule of thumb: 「只要 / 仅」 → `--role`; 「优先 / 靠前 / 但也搜其他的」 → `--prefer`.**
 
-### Tool type (`--tool`, case-insensitive, matches calls made in the session)
+### Field scope, tools, and models
 
-| user says | likely value (run `sessiondex tools` to confirm) |
+| user says | parameter |
 |---|---|
-| "跑过命令的 / 执行了 shell / 跑了测试" | `--tool Bash` (dsh 用小写 `bash`；antigravity/agy 用 `run_command`，读写文件是 `read_file` / `edit_file` / `write_file`) |
-| "改过代码 / 编辑过文件的会话" | `--tool Edit,Write` |
-| "某个模型跑的会话" | `--model GLM-5.3`（可重复；`sessiondex models --cwd …` 看分布） |
-| "读过 xx 文件的" | `--tool Read` + keyword = filename |
-| "不确定工具名" | run `sessiondex tools [--agent NAME]` first, pick from the list |
+| "只在正文里搜 / 排除工具输出噪音" | `--in text` (or `fields="text"`; valid: `text`, `reasoning`/`thinking`, `tools`, `outputs`) |
+| "只在命令输出/日志里搜" | `--in outputs` |
+| "只在思考过程里搜" | `--in thinking` |
+| "跑过命令的 / 执行了 shell / 跑了测试" | `--tool Bash` (dsh 用 `bash`；antigravity/agy 用 `run_command`；读写文件 `read_file`/`edit_file`/`write_file`) |
+| "改过代码 / 编辑过文件的会话" | `--tool Edit,Write` (works on BOTH `search` and `sessions`!) |
+| "某个模型跑的会话" | `--model GLM-5.3` or glob `--model "GLM-5*"` (case-insensitive; `sessiondex models --cwd …` lists values) |
+| "不确定工具名" | run `sessiondex tools [--agent NAME]` first (indexed, millisecond-fast) |
 
 ### Scope: session vs message vs subagent
 
 | user says | approach |
 |---|---|
-| "哪个会话 / 哪次对话 / 定位会话" | `sessiondex sessions "kw" …` (session-level, shows matched counts) |
-| "哪条消息 / 具体哪句" | `sessiondex search "kw" …` (message-level with snippets) |
-| "包括子 agent / 子代理的也要" | add `--subagent` (default: included) |
-| "只要主会话 / 不算子 agent" | add `--main-only` |
-| "agy 派出去的 judge / 评审子代理" | `--agent antigravity --subagent`（每个子代理是独立会话，任务说明算它的首条用户消息） |
+| "哪个会话 / 哪次对话 / 定位会话" | `sessiondex sessions "kw" …` (supports `--tool`, `--role`, `--model`, `--in`, returns `best_message_id` & `best_snippet`) |
+| "哪条消息 / 具体哪句" | `sessiondex search "kw" …` (message-level with snippets and message `id`) |
+| "包括主会话和子 agent" | omit subagent flag (default includes BOTH) |
+| "只要子 agent / 仅子代理" | `--subagent` (`subagent=true` — **excludes** main sessions!) |
+| "只要主会话 / 不算子 agent" | `--main-only` (`subagent=false`) |
+| "agy 派出去的 judge / 评审子代理" | `--agent antigravity --subagent` |
 | "在 xx 项目 / xx 仓库里的会话" | `--cwd "/path/to/project*"` (prefix or glob) |
 
-### Keywords (`q`, positional)
+## Standardized extraction & export (DO NOT write dump scripts or use `include_raw=true`)
 
-- Multiple terms are ANDed: `"登录 bug"` matches messages containing both.
-- Chinese works as substring (bigram index): `"启动速度"` matches inside
-  longer sentences. Mixed `"ch011 模块"` fine.
-- Keywords also match tool calls, tool **outputs** and thinking — if the
-  user wants to exclude noise, combine with `--role user`/`--role assistant`.
+Once you have a session id (full or unambiguous prefix; use `agent="auto"` if
+unsure), use **`sessiondex export`** (CLI) or **`export_session`** (MCP) to
+get **only the parts you need in the format you need**:
 
-### Ranking ("search everything, but … first")
+### Content parts (`--parts` / `-P` / `parts=`)
 
-| user says | parameter |
-|---|---|
-| (default) most relevant first | nothing (bm25; built-in field weights: message text > tool calls > thinking > tool outputs) |
-| "最新的优先 / 按时间排" | `--order ts` |
-| "全部搜，我说的排前面" | `--prefer user` |
-| "全部搜，回复的排前面" | `--prefer assistant` |
+| preset / part | what it includes | when to use |
+|---|---|---|
+| `dialogue` | `text` only (skips empty tool-only steps) | Clean human–assistant conversation, handoffs, audits |
+| `compact` *(default)* | `text` + tool call summaries (`name` + short input) | Concise overview of what happened without giant outputs |
+| `standard` | `text` + `thinking` + `tools` + 500-char output previews | Detailed review without multi-MB outputs |
+| `full` | `text` + `thinking` + `tools` + **full** tool inputs & **full** outputs | Need exact commands/file diffs/outputs without `include_raw=true` |
+| `tools_only` | `tools` + full inputs + full outputs | Audit commands run or edits applied |
+| Custom / modifiers | e.g. `text,tool_outputs`, `standard,-thinking`, `compact,+tool_outputs` | Combine any subset of `text,thinking,tools,tool_inputs,tool_outputs,tool_previews,raw` |
 
-## Workflow
+Add `--strip-reminders` (`strip_reminders=true`) to strip injected
+`<system-reminder>`, `<SYSTEM_MESSAGE>`, and skill-catalog boilerplate.
+Add `--max-tool-output 2000` (`max_tool_output_chars=2000`) to prevent a single
+huge command output from dominating the export.
+
+### Formats (`--format` / `-f` / `format=`)
+
+- `outline` — compact turn-by-turn table of contents (`[#start..#end]` ranges + tool counts). **Always start here for large sessions (> 30 messages)!**
+- `markdown` (`md`) — YAML frontmatter + headings + collapsible `<details>` (great for files, PRs, review packets)
+- `text` (`txt`) — lightweight plain text (most token-efficient for LLM reading & grep)
+- `json` / `jsonl` — structured machine-readable records with only requested parts
+- `html` — self-contained single-file viewer
+- `auto` — infers format from `-o` / `output_path` extension (defaults to `markdown`)
+
+### Message selection within a session
+
+- `--start N --end M` — 0-based canonical index slice (matches `[#start..#end]` in `outline`)
+- `--tail N` (`tail=N`) — last N matching messages
+- `--around <msg_id> -c 5` — context window around a search hit
+- `--grep "pattern" -c 2` — only messages matching a pattern, plus ±2 surrounding messages
+- `--role user` / `--main-only` / `--tool Bash,Edit` / `--from ... --to ...`
+
+### Writing to a file (zero context bloat)
+
+- **MCP**: `export_session(agent="zcode", session_id="sess_...", format="md", parts="dialogue", strip_reminders=True, output_path="/tmp/session.md")` — writes directly to disk and returns a tiny JSON manifest (`{path, bytes, lines, returned, total}`).
+- **CLI**: `sessiondex export zcode <prefix> -P dialogue --strip-reminders -o /tmp/session.md --json`
+
+## Recommended workflow
 
 1. If results look stale or the index is missing, run `sessiondex scan`
-   (incremental, sub-second to seconds).
-2. Map the request to filters per the tables above; start message-level
-   (`search`) with `--limit 20 --json`.
-3. Each item has `id` (message id), `session.session_id`, `locator`,
-   `snippet` (with `<mark>` highlights; prefixes `[thinking]`/`[tools]`/
-   `[source]` show which field matched — `[source]` means the hit was
-   regenerated from the original storage).
-4. To read the full conversation around a hit:
-   `sessiondex show <agent> <session_id> --around <item.id> --context 5 --json`
-   — this reads the COMPLETE original messages from the agent's storage.
-5. Too many hits? Narrow by agent/date/cwd, or switch to session-level
-   (`sessions`) to see which conversations matched at all, then read one.
+   (or `refresh_index`).
+2. Locate via `sessions` (`list_sessions`) or `search` (`search_sessions`).
+   Add `--in text` when tool outputs cause false positives.
+3. For a small context window around a hit:
+   `sessiondex export <agent> <prefix> --around <msg_id> -c 5 -P compact -f txt`
+   (or `get_session_messages` with `parts="compact"` / `parts="text,tool_outputs"`).
+4. For a large session you need to inspect or archive:
+   - First: `export_session(..., format="outline")` → see turn map & `[#start..#end]` ranges.
+   - Then: export the target turn slice (`start=`, `end=`, `parts="full"`) OR
+     dump cleanly to a file (`output_path="/tmp/session.md"`, `parts="dialogue"` or `"compact"`).
 
 ## Worked examples
 
@@ -135,24 +168,19 @@ datetimes. `--from` starts at 00:00 of that day; `--to` ends at 23:59:59.
 # "搜索 zcode 今天含有 ch011 的会话"
 sessiondex sessions "ch011" --agent zcode --from today --json
 
-# "我上周是不是让 claude 改过书签导出的 bug？"
-sessiondex search "书签 导出 bug" --agent claude --role user --from -7d --json
-
-# "找一下 dsh 跑过部署脚本的那次对话（记不清哪天，大概上个月）"
-sessiondex sessions "deploy" --agent dsh --from -30d --json
-
-# "所有 agent 都搜 error ECONNREFUSED，但我自己说过的优先显示"
-sessiondex search "ECONNREFUSED" --prefer user --limit 30 --json
+# "只搜正文里的 ECONNREFUSED（不要被工具日志干扰），我说的排前面"
+sessiondex search "ECONNREFUSED" --in text --prefer user --from -24h --json
 
 # "昨天在 vBookmarks 项目里编辑过文件的会话"
-sessiondex sessions "" --cwd "/home/*/vBookmarks*" --from yesterday --to yesterday --tool Edit --json
+sessiondex sessions --cwd "/home/*/vBookmarks*" --from yesterday --to yesterday --tool Edit,Write --json
 
-# "antigravity 会话里派发 judge 评审包的那次"
-sessiondex sessions "评审包" --agent antigravity --json
+# "先看某个大会话的目录，再把第 4 轮（#12..#19）连完整工具输出导出成 Markdown"
+sessiondex export zcode sess_ccbada56 -f outline
+sessiondex export zcode sess_ccbada56 --start 12 --end 20 -P full --max-tool-output 4000 -o /tmp/turn4.md
 
-# "那次 kimi 子 agent 检索出 42 个书签的会话，给我看上下文"
-sessiondex search "42 bookmarks" --agent kimi --subagent --json
-sessiondex show kimi <session_id> --around <item.id> --context 5 --json
+# "把某次对话的纯文本交流（去掉思考、工具和系统提醒）落盘为 txt"
+sessiondex export auto 11111111 -P dialogue --strip-reminders -o /tmp/chat.txt
+
+# "只看某次会话里最后 5 条消息里跑过的所有命令和结果"
+sessiondex export claude 11111111 --tail 5 -P tools_only -f txt
 ```
-
-If `sessiondex` reports the index is missing, run `sessiondex scan` once.

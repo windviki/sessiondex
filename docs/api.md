@@ -9,24 +9,28 @@ If `SESSIONDEX_TOKEN` is set, every endpoint except `/api/health` requires
 
 Common parameter conventions:
 
-- `agent` / `tool` accept comma-separated lists (`agent=zcode,claude`).
-- Date parameters accept `today`, `yesterday`, `-7d`, `-2w`, `YYYY-MM-DD`,
+- `agent` / `tool` / `model` / `fields` accept comma-separated lists (`agent=zcode,claude`, `tool=Edit,Write`).
+- Date parameters accept `today`, `yesterday`, `-30m`, `-2h`, `-7d`, `-2w`, `YYYY-MM-DD`,
   or ISO datetimes, in local time. `date_from` is inclusive from 00:00,
   `date_to` inclusive to 23:59:59.999 of that day.
 - `cwd` is a glob against the session working directory (`/src/proj*`);
   without wildcards it is treated as a prefix.
-- Invalid dates return `422` with a message.
+- `model` is matched case-insensitively and supports `*`/`?` globs (`GLM-5*`).
+- `{agent}/{session_id}` endpoints accept unambiguous session-id prefixes
+  (or suffixes ≥ 8 chars), and `agent=auto` resolves across all agents when unique.
+- Invalid dates / formats / parts / ambiguous prefixes return `422` with a message.
 
 ---
 
 ## GET /api/health
 
-Index stats: per-agent session/message counts, index path & size, last scan
-time, whether a scan is running. Never auth-gated.
+Index stats: per-agent session/message counts, index path & size, `tools_indexed`
+status, last scan time, whether a scan is running. Never auth-gated.
 
-## POST /api/scan?full=false
+## POST /api/scan?full=false&prune=false
 
-Run an incremental scan (or full rebuild with `full=true`) synchronously.
+Run an incremental scan (or full rebuild with `full=true`; `prune=true` removes
+watermarks and messages for deleted source files) synchronously.
 Returns per-agent `{sessions, sources_scanned, sources_skipped, messages,
 errors}` and the total duration. `409` if a scan is already running.
 
@@ -36,8 +40,14 @@ errors}` and the total duration. `409` if a scan is already running.
 
 ## GET /api/tools?agent=
 
-Aggregated tool names with counts: `[{tool, count}]` — use this to discover
-valid values for the `tool` filter.
+Aggregated tool names with counts: `[{tool, count}]` — backed by the indexed
+`message_tools` lookup table. Use this to discover valid values for the `tool`
+filter.
+
+## GET /api/models?agent=&cwd=&date_from=&date_to=
+
+Distinct models recorded in the index with message/session counts and time span:
+`[{model, messages, sessions, first_ts, last_ts}]`.
 
 ## GET /api/search
 
@@ -50,9 +60,11 @@ Message-level search.
 | `role` | enum | `user` \| `assistant` — **filters out** the other role |
 | `date_from` / `date_to` | date | see conventions |
 | `tool` | csv | tool names, e.g. `Bash,Read` |
+| `model` | csv | model ids or globs, case-insensitive, e.g. `GLM-5*,deepseek-flash` |
+| `fields` | csv | scope `q` to FTS columns: `text`, `reasoning` (`thinking`), `tools`, `outputs` |
 | `cwd` | glob | session working directory |
 | `session` | string | exact session id |
-| `subagent` | bool | include/exclude subagent messages |
+| `subagent` | bool | `true` = subagent only, `false` = main only, omit = both |
 | `order` | enum | `bm25` (default with `q`) \| `ts` (newest first) |
 | `prefer` | csv | `user` / `assistant` — **no filtering**; ranks the preferred role's hits first ("search everything, but these first") |
 | `limit` / `offset` | int | limit ≤ 500 |
@@ -85,12 +97,15 @@ Response:
 ## GET /api/sessions
 
 Session-level search (one row per conversation with ≥1 matching message).
-Same filters minus `role`/`tool`. Response items add `matched_messages`,
-`msg_count`, `first_ts`, `last_ts`, `title`, `cwd`.
+Supports all `/api/search` filters (`q`, `agent`, `role`, `date_from`/`date_to`,
+`tool`, `model`, `fields`, `cwd`, `session`, `subagent`, `order`, `prefer`,
+`limit`, `offset`). Response items include `matched_messages`, `msg_count`,
+`first_ts`, `last_ts`, `title`, `cwd`, `models`, `best_message_id`, and (when
+`q` is set) `best_snippet`.
 
 ## GET /api/sessions/{agent}/{session_id}
 
-Session metadata row (or `404`).
+Session metadata row (or `404`). Supports prefix matching and `agent=auto`.
 
 ## GET /api/sessions/{agent}/{session_id}/messages
 
@@ -99,15 +114,39 @@ truncated index copies).
 
 | param | notes |
 |---|---|
-| `role` | filter user/assistant |
+| `role` | filter `user` / `assistant` |
+| `subagent` | `true` = subagent messages only, `false` = main only |
+| `tool` | csv tool names (messages calling any of these tools) |
+| `grep` | regex/substring filter within the session |
+| `date_from` / `date_to` | time range within the session |
 | `around` | message id from a search hit; centers a context window |
-| `context` | messages around `around` (default 3, ≤ 100) |
-| `limit` / `offset` | pagination without `around` |
+| `context` | messages around `around` or `grep` hits (default 3, ≤ 100) |
+| `start` / `end` | 0-based canonical message index slice `[start:end]` |
+| `tail` | last N matching messages (≤ 1000) |
+| `limit` / `offset` | pagination without `around` or `tail` |
+| `parts` | project to preset (`dialogue`, `compact`, `standard`, `full`, `tools_only`, `all`) or csv parts (`text,thinking,tools,tool_inputs,tool_outputs,tool_previews,raw`, supports `+`/`-` modifiers) |
+| `max_text_chars` / `max_thinking_chars` / `max_tool_output_chars` | optional per-field character caps |
+| `strip_reminders` | strip injected `<system-reminder>`, `<SYSTEM_MESSAGE>`, and skill catalogs |
 | `raw` | include the raw underlying record per message |
 
 Response: `{agent, session_id, session{…}, total, returned, messages[]}`
-where each message has `role, ts, text, reasoning, tools[{name,
-input_summary, result_preview?}], tool_results[], locator, subagent, cwd`.
+where each message carries `index`, `msg_id`, `role`, `ts`, `model`, and either
+the default normalized fields or the requested `parts`.
+
+## GET /api/sessions/{agent}/{session_id}/export
+
+Extract and render all or part of a session in a standardized format.
+
+| param | notes |
+|---|---|
+| `format` | `markdown` (`md`, default) \| `text` (`txt`) \| `json` \| `jsonl` \| `html` \| `outline` |
+| `parts` | preset (`dialogue`, `compact` default, `standard`, `full`, `tools_only`, `all`) or composable csv parts with `+`/`-` modifiers |
+| `download` | `true` adds `Content-Disposition: attachment` header |
+| selectors & caps | same as `/messages` (`role`, `subagent`, `tool`, `grep`, `date_from`, `date_to`, `around`, `context`, `start`, `end`, `tail`, `offset`, `limit`, `max_text_chars`, `max_thinking_chars`, `max_tool_output_chars`, `strip_reminders`, `keep_empty`) |
+
+Returns the rendered document with the matching `Content-Type` (`text/markdown`,
+`text/plain`, `application/json`, `application/x-ndjson`, `text/html`) plus
+`X-Sessiondex-Total` / `X-Sessiondex-Returned` headers.
 
 ## POST /api/messages/read
 
@@ -120,20 +159,25 @@ for SQLite agents. `404` if the record can no longer be found.
 While `sessiondex serve` is running, `POST /mcp` speaks MCP
 streamable-HTTP (any MCP client can point at it). Tools mirror the REST
 surface: `search_sessions`, `list_sessions`, `get_session_messages`,
-`list_agents`, `list_tools`, `refresh_index`. Tool arguments use the same
-names as the REST query parameters.
+`export_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`.
+Tool arguments use the same names as the REST query parameters; `export_session`
+additionally accepts `output_path` to write directly to disk and return a compact
+manifest.
 
 ## Examples
 
 ```bash
 # the canonical example: zcode sessions from today mentioning ch011
 curl 'http://127.0.0.1:8765/api/search?q=ch011&agent=zcode&date_from=today'
-# → then pull the full conversation around the first hit
-curl 'http://127.0.0.1:8765/api/sessions/zcode/sess_…/messages?around=<id>&context=5'
+# → export just the clean dialogue (no thinking/tool dumps) as Markdown
+curl 'http://127.0.0.1:8765/api/sessions/zcode/sess_…/export?format=markdown&parts=dialogue'
+# → inspect a large session's turn map first, then pull one turn with full tool outputs
+curl 'http://127.0.0.1:8765/api/sessions/zcode/sess_…/export?format=outline'
+curl 'http://127.0.0.1:8765/api/sessions/zcode/sess_…/export?format=text&parts=full&start=10&end=18'
 
-# all Bash-tool messages under a project in the last week
-curl 'http://127.0.0.1:8765/api/search?tool=Bash&cwd=/src/proj*&date_from=-7d&limit=100'
+# search only message text (exclude tool output noise)
+curl 'http://127.0.0.1:8765/api/search?q=ECONNREFUSED&fields=text&date_from=-24h'
 
-# user messages only, Chinese keywords
-curl 'http://127.0.0.1:8765/api/search?q=%E5%90%AF%E5%8A%A8%E9%80%9F%E5%BA%A6&role=user'
+# all Bash-tool sessions under a project in the last week
+curl 'http://127.0.0.1:8765/api/sessions?tool=Bash&cwd=/src/proj*&date_from=-7d&limit=100'
 ```

@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Optional
+from contextlib import contextmanager
+from typing import Iterator, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
-from . import __version__, reader, search as search_mod
+from . import __version__, exporter, reader, search as search_mod
 from .config import Config, load_config
 from .index import Index
 from .scanner import scan
@@ -25,6 +26,13 @@ def _parse_date_or_422(value: Optional[str], *, end: bool = False) -> Optional[i
         return search_mod.parse_date(value, end=end)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+def _csv(value: Optional[str]) -> list[str] | None:
+    if not value:
+        return None
+    out = [x.strip() for x in value.split(",") if x.strip()]
+    return out or None
 
 
 def create_app(cfg: Config | None = None, start_background_scan: bool = False) -> FastAPI:
@@ -54,26 +62,37 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
     app = FastAPI(
         title="sessiondex",
         version=__version__,
-        description="Local full-text search over AI coding-agent session histories.",
+        description="Local full-text search & export over AI coding-agent session histories.",
         lifespan=lifespan,
     )
     idx = Index(cfg.index_path)
     idx_lock = threading.Lock()
     state = {"last_scan": None, "scanning": False}
 
-    def _do_scan(full: bool) -> dict:
+    @contextmanager
+    def _dedicated_idx() -> Iterator[Index]:
+        # Separate connection in WAL mode so long scans / disk reads never
+        # contend with or corrupt concurrent SQL queries on ``idx``.
+        conn_idx = Index(cfg.index_path)
+        try:
+            yield conn_idx
+        finally:
+            conn_idx.close()
+
+    def _do_scan(full: bool, prune: bool = False) -> dict:
         with idx_lock:
             if state["scanning"]:
                 raise HTTPException(409, "a scan is already running")
             state["scanning"] = True
         try:
-            stats = scan(idx, cfg=cfg, full=full)
+            with _dedicated_idx() as scan_idx:
+                stats = scan(scan_idx, cfg=cfg, full=full, prune=prune)
             state["last_scan"] = time.time()
             return stats.to_dict()
         finally:
             state["scanning"] = False
 
-    if start_background_scan and cfg.scan_interval >= 0:
+    if start_background_scan and cfg.scan_interval > 0:
 
         def _bg_loop() -> None:
             while True:
@@ -84,7 +103,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                         _do_scan(full=False)
                 except Exception:  # noqa: BLE001 - keep the loop alive
                     pass
-                time.sleep(max(cfg.scan_interval, 1) if cfg.scan_interval else 3600)
+                time.sleep(max(cfg.scan_interval, 1))
 
         threading.Thread(target=_bg_loop, daemon=True, name="sessiondex-scan").start()
 
@@ -105,8 +124,8 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         return st
 
     @app.post("/api/scan")
-    def trigger_scan(full: bool = False) -> dict:
-        return _do_scan(full)
+    def trigger_scan(full: bool = False, prune: bool = False) -> dict:
+        return _do_scan(full, prune=prune)
 
     @app.get("/api/agents")
     def agents() -> list[dict]:
@@ -128,7 +147,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         with idx_lock:
             return search_mod.list_models(
                 idx,
-                agents=[a for a in (agent or "").split(",") if a] or None,
+                agents=_csv(agent),
                 cwd=cwd,
                 ts_from=_parse_date_or_422(date_from),
                 ts_to=_parse_date_or_422(date_to, end=True),
@@ -142,7 +161,10 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         tool: Optional[str] = Query(None, description="comma-separated tool names"),
-        model: Optional[str] = Query(None, description="comma-separated model ids"),
+        model: Optional[str] = Query(None, description="comma-separated model ids or globs"),
+        fields: Optional[str] = Query(
+            None, description="comma-separated FTS fields: text, reasoning, tools, outputs"
+        ),
         cwd: Optional[str] = None,
         session: Optional[str] = None,
         subagent: Optional[bool] = None,
@@ -154,55 +176,79 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         limit: int = Query(50, ge=1, le=500),
         offset: int = Query(0, ge=0),
     ) -> dict:
-        with idx_lock:
-            return search_mod.search_messages(
-                idx, q,
-                agents=[a for a in (agent or "").split(",") if a] or None,
-                roles=[role] if role else None,
-                ts_from=_parse_date_or_422(date_from),
-                ts_to=_parse_date_or_422(date_to, end=True),
-                tools=[t for t in (tool or "").split(",") if t] or None,
-                models=[m for m in (model or "").split(",") if m] or None,
-                cwd=cwd, session_id=session, subagent=subagent,
-                order=order,
-                prefer=[p for p in (prefer or "").split(",") if p] or None,
-                limit=limit, offset=offset,
-            )
+        ts_from = _parse_date_or_422(date_from)
+        ts_to = _parse_date_or_422(date_to, end=True)
+        try:
+            with idx_lock:
+                return search_mod.search_messages(
+                    idx, q,
+                    agents=_csv(agent),
+                    roles=[role] if role else None,
+                    ts_from=ts_from,
+                    ts_to=ts_to,
+                    tools=_csv(tool),
+                    models=_csv(model),
+                    fields=_csv(fields),
+                    cwd=cwd, session_id=session, subagent=subagent,
+                    order=order,
+                    prefer=_csv(prefer),
+                    limit=limit, offset=offset,
+                )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
 
     @app.get("/api/sessions")
     def sessions(
         q: Optional[str] = None,
         agent: Optional[str] = None,
+        role: Optional[str] = Query(None, pattern="^(user|assistant)$"),
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        tool: Optional[str] = Query(None, description="comma-separated tool names"),
         cwd: Optional[str] = None,
         session: Optional[str] = None,
-        model: Optional[str] = Query(None, description="comma-separated model ids"),
+        model: Optional[str] = Query(None, description="comma-separated model ids or globs"),
+        fields: Optional[str] = Query(
+            None, description="comma-separated FTS fields: text, reasoning, tools, outputs"
+        ),
         subagent: Optional[bool] = None,
+        order: Optional[str] = Query(None, pattern="^(bm25|ts)$"),
         prefer: Optional[str] = Query(None, description="user or assistant"),
         limit: int = Query(50, ge=1, le=500),
         offset: int = Query(0, ge=0),
     ) -> dict:
-        with idx_lock:
-            return search_mod.search_sessions(
-                idx, q,
-                agents=[a for a in (agent or "").split(",") if a] or None,
-                ts_from=_parse_date_or_422(date_from),
-                ts_to=_parse_date_or_422(date_to, end=True),
-                cwd=cwd, session_id=session, subagent=subagent,
-                models=[m for m in (model or "").split(",") if m] or None,
-                prefer=[p for p in (prefer or "").split(",") if p] or None,
-                limit=limit, offset=offset,
-            )
+        ts_from = _parse_date_or_422(date_from)
+        ts_to = _parse_date_or_422(date_to, end=True)
+        try:
+            with idx_lock:
+                return search_mod.search_sessions(
+                    idx, q,
+                    agents=_csv(agent),
+                    roles=[role] if role else None,
+                    ts_from=ts_from,
+                    ts_to=ts_to,
+                    tools=_csv(tool),
+                    cwd=cwd, session_id=session, subagent=subagent,
+                    models=_csv(model),
+                    fields=_csv(fields),
+                    order=order,
+                    prefer=_csv(prefer),
+                    limit=limit, offset=offset,
+                )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
 
     @app.get("/api/sessions/{agent}/{session_id}")
     def session_detail(agent: str, session_id: str) -> dict:
-        row = idx.get_session(agent, session_id)
-        if row is None:
-            raise HTTPException(404, "session not found")
         with idx_lock:
+            try:
+                row = idx.resolve_session(agent, session_id)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            if row is None:
+                raise HTTPException(404, "session not found")
             matches = search_mod.search_sessions(
-                idx, None, agents=[agent], session_id=session_id, limit=1
+                idx, None, agents=[row["agent"]], session_id=row["session_id"], limit=1
             )
         detail = dict(row)
         detail.pop("id", None)
@@ -214,22 +260,119 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         agent: str,
         session_id: str,
         role: Optional[str] = Query(None, pattern="^(user|assistant)$"),
+        subagent: Optional[bool] = None,
+        tool: Optional[str] = Query(None, description="comma-separated tool names"),
+        grep: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
         around: Optional[int] = Query(None, description="message id to center on"),
         context: int = Query(3, ge=0, le=100),
+        start: Optional[int] = None,
+        end: Optional[int] = None,
+        tail: Optional[int] = Query(None, ge=1, le=1000),
         limit: int = Query(50, ge=1, le=1000),
         offset: int = Query(0, ge=0),
+        parts: Optional[str] = Query(
+            None, description="preset (dialogue|compact|standard|full|tools_only) or csv parts"
+        ),
+        max_text_chars: Optional[int] = Query(None, ge=0),
+        max_thinking_chars: Optional[int] = Query(None, ge=0),
+        max_tool_output_chars: Optional[int] = Query(None, ge=0),
+        strip_reminders: bool = False,
         raw: bool = False,
     ) -> dict:
+        ts_from = _parse_date_or_422(date_from)
+        ts_to = _parse_date_or_422(date_to, end=True)
+        eff_ctx = context if (around is not None or grep) else 0
         try:
-            result = reader.session_messages(
-                idx, agent, session_id, role=role, around_message_id=around,
-                context=context, limit=limit, offset=offset, include_raw=raw,
-            )
+            with _dedicated_idx() as req_idx:
+                result = reader.session_messages(
+                    req_idx, agent, session_id,
+                    role=role, subagent=subagent, tools=_csv(tool), grep=grep,
+                    ts_from=ts_from, ts_to=ts_to,
+                    around_message_id=around, context=eff_ctx,
+                    start=start, end=end, tail=tail,
+                    limit=None if tail is not None else limit,
+                    offset=offset, include_raw=raw,
+                    parts=parts,
+                    max_text_chars=max_text_chars,
+                    max_thinking_chars=max_thinking_chars,
+                    max_tool_output_chars=max_tool_output_chars,
+                    strip_reminders=strip_reminders,
+                    cfg=cfg,
+                )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         if result is None:
             raise HTTPException(404, "session not found")
         return result
+
+    @app.get("/api/sessions/{agent}/{session_id}/export")
+    def session_export(
+        agent: str,
+        session_id: str,
+        format: str = Query("markdown", description="markdown|text|json|jsonl|html|outline"),
+        parts: Optional[str] = Query(
+            None, description="preset (dialogue|compact|standard|full|tools_only|all) or csv parts"
+        ),
+        role: Optional[str] = Query(None, pattern="^(user|assistant)$"),
+        subagent: Optional[bool] = None,
+        tool: Optional[str] = Query(None, description="comma-separated tool names"),
+        grep: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        around: Optional[int] = Query(None, description="message id to center on"),
+        context: Optional[int] = Query(None, ge=0, le=100),
+        start: Optional[int] = None,
+        end: Optional[int] = None,
+        tail: Optional[int] = Query(None, ge=1, le=5000),
+        limit: Optional[int] = Query(None, ge=1, le=5000),
+        offset: int = Query(0, ge=0),
+        max_text_chars: Optional[int] = Query(None, ge=0),
+        max_thinking_chars: Optional[int] = Query(None, ge=0),
+        max_tool_output_chars: Optional[int] = Query(None, ge=0),
+        strip_reminders: bool = False,
+        keep_empty: bool = False,
+        download: bool = False,
+    ) -> Response:
+        ts_from = _parse_date_or_422(date_from)
+        ts_to = _parse_date_or_422(date_to, end=True)
+        eff_ctx = context if context is not None else (3 if around is not None else 0)
+        try:
+            with _dedicated_idx() as req_idx:
+                res = exporter.export_session(
+                    req_idx, agent, session_id,
+                    fmt=format,
+                    parts=parts,
+                    role=role, subagent=subagent, tools=_csv(tool), grep=grep,
+                    ts_from=ts_from, ts_to=ts_to,
+                    around_message_id=around, context=eff_ctx,
+                    start=start, end=end, tail=tail,
+                    offset=offset, limit=limit,
+                    max_text_chars=max_text_chars,
+                    max_thinking_chars=max_thinking_chars,
+                    max_tool_output_chars=max_tool_output_chars,
+                    strip_reminders=strip_reminders,
+                    skip_empty=False if keep_empty else None,
+                    cfg=cfg,
+                )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if res is None:
+            raise HTTPException(404, "session not found")
+        headers = {
+            "X-Sessiondex-Agent": str(res["agent"]),
+            "X-Sessiondex-Session": str(res["session_id"]),
+            "X-Sessiondex-Total": str(res["total"]),
+            "X-Sessiondex-Returned": str(res["returned"]),
+        }
+        if download:
+            ext = exporter.FORMAT_EXT.get(res["format"], ".txt")
+            safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in res["session_id"])
+            headers["Content-Disposition"] = (
+                f'attachment; filename="{res["agent"]}-{safe_id}{ext}"'
+            )
+        return Response(content=res["content"], media_type=res["mime_type"], headers=headers)
 
     @app.post("/api/messages/read")
     def read_message(body: dict) -> dict:
@@ -239,7 +382,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         if not agent or not isinstance(locator, dict):
             raise HTTPException(422, "body must include agent and locator")
         try:
-            return reader.read_raw(agent, locator)
+            return reader.read_raw(agent, locator, cfg=cfg)
         except (KeyError, OSError) as exc:
             raise HTTPException(404, f"cannot read original record: {exc}") from None
 

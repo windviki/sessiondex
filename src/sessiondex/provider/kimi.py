@@ -124,25 +124,32 @@ def _parse_events(
             event = rec.get("event") or {}
             etype = event.get("type")
             if etype == "tool.call":
+                call_id = str(event.get("toolCallId") or "")
+                raw_args = event.get("args")
                 call = ToolCall(
                     name=str(event.get("name") or ""),
-                    input_summary=summarize_input(event.get("args")),
+                    input_summary=summarize_input(raw_args),
+                    input=None if for_index else raw_args,
+                    call_id=call_id,
                 )
                 target = last_assistant.get(agent_id)
                 if target is not None:
                     target.tools.append(call)
-                last_call[str(event.get("toolCallId") or "")] = call
+                if call_id:
+                    last_call[call_id] = call
             elif etype == "tool.result":
                 from .. import model
 
                 call = last_call.get(str(event.get("toolCallId") or ""))
                 result = event.get("result") or {}
                 output = str(result.get("output") or "")
-                if model.TOOL_OUTPUT_CAP:
+                if for_index and model.TOOL_OUTPUT_CAP:
                     output = output[: model.TOOL_OUTPUT_CAP]
                 if call is not None:
                     call.output = output
                     call.result_preview = output[:500]
+                    if result.get("isError") or result.get("is_error") or event.get("isError"):
+                        call.is_error = True
                 else:
                     target = last_assistant.get(agent_id)
                     if target is not None and output:

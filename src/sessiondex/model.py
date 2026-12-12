@@ -35,7 +35,11 @@ class ToolCall:
     name: str
     input_summary: str = ""
     result_preview: str = ""  # short head of the output, for display
-    output: str = ""  # full (capped) output text, indexed but not stored
+    output: str = ""  # full (capped in index mode; untruncated in reader mode)
+    #: reader-only fields; never stored in the index
+    input: Any = None
+    call_id: str = ""
+    is_error: bool = False
 
 
 @dataclass

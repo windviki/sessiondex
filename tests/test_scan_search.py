@@ -312,3 +312,81 @@ def test_full_scan_handles_each_source_once(cfg, built):
     ).fetchall()
     counts = {r["session_id"]: r["msg_count"] for r in rows}
     assert counts[built["zcode"]["session_id"]] == 2, counts
+
+
+def test_dsh_tool_output_indexed(idx):
+    """Regression: _parse_dsh_lines used to yield assistant/message before
+    reading tool/result, so dsh tool outputs were never indexed into FTS5."""
+    hits = _q(idx, "echo deploy", agents=["dsh"], fields=["outputs"])
+    assert hits["total"] == 1
+    assert hits["items"][0]["role"] == "assistant"
+    assert "echo deploy" in hits["items"][0]["tools"][0]["output_preview"]
+
+
+def test_field_scoped_fts_and_case_insensitive_model(idx):
+    # "OUTFAR9d31" lives only in tool output
+    assert _q(idx, "OUTFAR9d31", fields=["outputs"])["total"] == 1
+    assert _q(idx, "OUTFAR9d31", fields=["text"])["total"] == 0
+    # "先查看" lives only in thinking/reasoning
+    assert _q(idx, "先查看", fields=["thinking"])["total"] == 1
+    assert _q(idx, "先查看", fields=["text"])["total"] == 0
+    # Case-insensitive and glob model filter
+    assert _q(idx, "ch011", models=["CLAUDE-TEST-1"])["total"] >= 1
+    assert _q(idx, None, models=["glm-*"])["total"] >= 1
+
+
+def test_relative_hour_and_minute_dates():
+    now = time.time() * 1000
+    two_h = search_mod.parse_date("-2h")
+    assert 1.9 * 3600 * 1000 < now - two_h < 2.1 * 3600 * 1000
+    thirty_m = search_mod.parse_date("-30m")
+    assert 29 * 60 * 1000 < now - thirty_m < 31 * 60 * 1000
+
+
+def test_search_sessions_prefer_tool_role_and_best_snippet(idx):
+    # prefer=user ranks sessions whose user message matched ahead of assistant-only hits
+    res = search_mod.search_sessions(idx, "ch011", prefer=["user"])
+    assert res["total"] >= 3
+    assert res["items"][0]["agent"] == "claude"  # only claude has ch011 in a user turn
+    assert res["items"][0]["best_message_id"] is not None
+    assert "<mark>" in res["items"][0]["best_snippet"]
+
+    # tool & role filters on search_sessions
+    by_tool = search_mod.search_sessions(idx, None, tools=["EnterWorktree"])
+    assert by_tool["total"] == 1 and by_tool["items"][0]["agent"] == "qoder"
+    by_role = search_mod.search_sessions(idx, "ch011", roles=["user"])
+    assert by_role["total"] == 1 and by_role["items"][0]["agent"] == "claude"
+
+
+def test_tools_index_backfill_on_legacy_v3_db(cfg, built):
+    """A pre-0.4 v3 DB without tools_indexed works via fallback and backfills on scan."""
+    index = Index(cfg.index_path)
+    scan(index, cfg=cfg, providers=build_providers(cfg))
+    assert index.tools_indexed() is True
+    # Simulate an older v3 index before message_tools existed
+    with index.conn:
+        index.conn.execute("DELETE FROM message_tools")
+        index.conn.execute("DELETE FROM meta WHERE key='tools_indexed'")
+    assert index.tools_indexed() is False
+    # Queries still work via json_each fallback
+    assert any(t["tool"] == "Bash" for t in search_mod.list_tools(index))
+    assert _q(index, None, tools=["EnterWorktree"])["total"] == 1
+    # Running incremental scan backfills message_tools in-place
+    scan(index, cfg=cfg, providers=build_providers(cfg))
+    assert index.tools_indexed() is True
+    assert index.conn.execute("SELECT COUNT(*) FROM message_tools").fetchone()[0] > 0
+    assert any(t["tool"] == "Bash" for t in search_mod.list_tools(index))
+    assert _q(index, None, tools=["EnterWorktree"])["total"] == 1
+    index.close()
+
+
+def test_prune_removes_deleted_source_and_messages(cfg, built):
+    from pathlib import Path
+
+    index = Index(cfg.index_path)
+    scan(index, cfg=cfg, providers=build_providers(cfg))
+    assert _q(index, "优惠券", agents=["qoder"])["total"] == 1
+    Path(built["qoder"]["main"]).unlink()
+    scan(index, cfg=cfg, providers=build_providers(cfg), prune=True)
+    assert _q(index, "优惠券", agents=["qoder"])["total"] == 0
+    index.close()

@@ -3,7 +3,7 @@
 This directory packages a native Antigravity plugin bundle (`plugin/`):
 
 - `plugin.json` — native Antigravity plugin manifest
-- `mcp_config.json` — stdio MCP server exposing `sessiondex mcp` tools (`search_sessions`, `list_sessions`, `get_session_messages`, `list_agents`, `list_tools`, `refresh_index`)
+- `mcp_config.json` — stdio MCP server exposing `sessiondex mcp` tools (`search_sessions`, `list_sessions`, `get_session_messages`, `export_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`)
 - `skills/search-sessions/SKILL.md` — natural-language → parameter mapping skill
 
 From sessiondex 0.3.0 the index also covers Antigravity's own conversations

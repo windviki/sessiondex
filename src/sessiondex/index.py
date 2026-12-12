@@ -86,6 +86,15 @@ CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_rowid);
 CREATE INDEX IF NOT EXISTS idx_messages_agent_ts ON messages(agent, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts_ms);
 CREATE INDEX IF NOT EXISTS idx_messages_model ON messages(model);
+CREATE TABLE IF NOT EXISTS message_tools(
+  message_id INTEGER NOT NULL,
+  agent TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  tool_lower TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_message_tools_msg ON message_tools(message_id);
+CREATE INDEX IF NOT EXISTS idx_message_tools_lower ON message_tools(tool_lower, message_id);
+CREATE INDEX IF NOT EXISTS idx_message_tools_agent ON message_tools(agent, tool_name);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   text, reasoning, tools, outputs,
   content='', contentless_delete=1,
@@ -119,6 +128,13 @@ class Index:
         self.conn.commit()
         self.rebuilt_on_open = self._check_schema_version()
         self.conn.executescript(SCHEMA)
+        if not self.get_meta("tools_indexed", ""):
+            has_msgs = (
+                self.conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
+                is not None
+            )
+            if not has_msgs:
+                self.set_meta("tools_indexed", "1")
         self.conn.commit()
 
     def _check_schema_version(self) -> bool:
@@ -137,14 +153,38 @@ class Index:
             # current schema — reset and let the next scan repopulate it
             self.conn.executescript(
                 "DROP TABLE IF EXISTS messages_fts;"
+                "DROP TABLE IF EXISTS message_tools;"
                 "DROP TABLE IF EXISTS messages;"
                 "DROP TABLE IF EXISTS sources;"
                 "DROP TABLE IF EXISTS sessions;"
                 "DROP TABLE IF EXISTS meta;"
             )
             self.conn.executescript(SCHEMA)
+            self.set_meta("tools_indexed", "1")
         self.set_meta("schema_version", str(SCHEMA_VERSION))
         return had_content
+
+    def tools_indexed(self) -> bool:
+        """Whether the auxiliary ``message_tools`` lookup table is populated."""
+        return self.get_meta("tools_indexed", "0") == "1"
+
+    def backfill_message_tools(self) -> int:
+        """Populate ``message_tools`` in-place from existing ``messages.tools``
+        rows without wiping the index."""
+        with self.conn:
+            self.conn.execute("DELETE FROM message_tools")
+            cur = self.conn.execute(
+                """
+                INSERT INTO message_tools(message_id, agent, tool_name, tool_lower)
+                SELECT m.id, m.agent, je.value->>'name', lower(je.value->>'name')
+                FROM messages m, json_each(m.tools) je
+                WHERE m.tools <> '[]'
+                  AND je.value->>'name' IS NOT NULL
+                  AND je.value->>'name' <> ''
+                """
+            )
+            self.set_meta("tools_indexed", "1")
+        return cur.rowcount
 
     # -- meta --------------------------------------------------------------
 
@@ -198,6 +238,87 @@ class Index:
             (agent, session_id),
         ).fetchone()
         return dict(row) if row else None
+
+    def resolve_session(
+        self, agent: str | None, session_id: str
+    ) -> dict[str, Any] | None:
+        """Look up a session by exact id, unambiguous prefix, or unambiguous
+        suffix (len >= 8). Pass ``agent`` as None / "" / "auto" to resolve
+        across all agents when the id uniquely identifies one session."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return None
+        ag = (agent or "").strip().lower()
+        any_agent = ag in ("", "auto", "*")
+
+        def _query(sql: str, params: tuple) -> list[dict[str, Any]]:
+            return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
+        def _check(rows: list[dict[str, Any]], mode: str) -> dict[str, Any] | None:
+            if len(rows) == 1:
+                return rows[0]
+            if len(rows) > 1:
+                choices = ", ".join(
+                    f"{r['agent']}/{r['session_id']}" for r in rows[:5]
+                )
+                more = f" (+{len(rows) - 5} more)" if len(rows) > 5 else ""
+                raise ValueError(
+                    f"ambiguous session {mode} {sid!r}: matches {choices}{more}"
+                )
+            return None
+
+        # 1. Exact match
+        if any_agent:
+            exact = _query("SELECT * FROM sessions WHERE session_id=?", (sid,))
+        else:
+            exact = _query(
+                "SELECT * FROM sessions WHERE agent=? AND session_id=?", (ag, sid)
+            )
+        hit = _check(exact, "id")
+        if hit is not None:
+            return hit
+
+        # 2. Prefix match
+        escaped = sid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        if any_agent:
+            pref = _query(
+                "SELECT * FROM sessions WHERE session_id LIKE ? ESCAPE '\\' LIMIT 6",
+                (escaped + "%",),
+            )
+        else:
+            pref = _query(
+                "SELECT * FROM sessions WHERE agent=? AND session_id LIKE ? ESCAPE '\\' LIMIT 6",
+                (ag, escaped + "%"),
+            )
+        hit = _check(pref, "prefix")
+        if hit is not None:
+            return hit
+
+        # 3. Suffix match (useful for CLI-truncated IDs)
+        if len(sid) >= 8:
+            if any_agent:
+                suff = _query(
+                    "SELECT * FROM sessions WHERE session_id LIKE ? ESCAPE '\\' LIMIT 6",
+                    ("%" + escaped,),
+                )
+            else:
+                suff = _query(
+                    "SELECT * FROM sessions WHERE agent=? AND session_id LIKE ? ESCAPE '\\' LIMIT 6",
+                    (ag, "%" + escaped),
+                )
+            hit = _check(suff, "suffix")
+            if hit is not None:
+                return hit
+
+        return None
+
+    def message_ids_for_session(self, session_rowid: int) -> dict[str, int]:
+        """Return ``{msg_key: message.id}`` for all indexed messages in a session."""
+        rows = self.conn.execute(
+            "SELECT msg_key, id FROM messages WHERE session_rowid=?",
+            (session_rowid,),
+        ).fetchall()
+        return {str(r["msg_key"]): int(r["id"]) for r in rows}
 
     def get_session_row(self, rowid: int) -> dict[str, Any] | None:
         row = self.conn.execute(
@@ -286,7 +407,9 @@ class Index:
 
     # -- messages ----------------------------------------------------------
 
-    def upsert_message(self, rec: MessageRecord, session_rowid: int) -> int | None:
+    def upsert_message(
+        self, rec: MessageRecord, session_rowid: int, *, commit: bool = True
+    ) -> int | None:
         """Index one message. Stored columns are capped excerpts; the FTS
         feed covers the *complete* text/reasoning/tool outputs (contentless
         — nothing reconstructable is stored)."""
@@ -311,11 +434,15 @@ class Index:
         old = self.conn.execute(
             "SELECT id FROM messages WHERE msg_key=?", (key,)
         ).fetchone()
-        with self.conn:
+
+        def _write() -> int:
             if old:
                 # contentless FTS rows cannot be deleted without their
                 # original text: drop the messages row and leave an orphan
                 # posting (filtered by the INNER JOIN on every query)
+                self.conn.execute(
+                    "DELETE FROM message_tools WHERE message_id=?", (old["id"],)
+                )
                 self.conn.execute("DELETE FROM messages WHERE id=?", (old["id"],))
             cur = self.conn.execute(
                 """
@@ -352,14 +479,52 @@ class Index:
                     tokenize.index_text(outputs_text),
                 ),
             )
-        return mid
+            tool_rows = [
+                (mid, rec.agent, t.name, t.name.lower())
+                for t in rec.tools
+                if t.name
+            ]
+            if tool_rows:
+                self.conn.executemany(
+                    "INSERT INTO message_tools(message_id, agent, tool_name, tool_lower)"
+                    " VALUES(?,?,?,?)",
+                    tool_rows,
+                )
+            return mid
 
-    def delete_messages_for_src(self, src: str) -> int:
+        if commit:
+            with self.conn:
+                return _write()
+        return _write()
+
+    def delete_messages_for_src(self, src: str, *, commit: bool = True) -> int:
         """Remove all messages of one source file; FTS postings are orphaned
         (see module docstring) and reclaimed on the next full rebuild."""
-        with self.conn:
+        def _delete() -> int:
+            self.conn.execute(
+                "DELETE FROM message_tools WHERE message_id IN"
+                " (SELECT id FROM messages WHERE src=?)",
+                (src,),
+            )
             cur = self.conn.execute("DELETE FROM messages WHERE src=?", (src,))
-        return cur.rowcount
+            return cur.rowcount
+
+        if commit:
+            with self.conn:
+                return _delete()
+        return _delete()
+
+    def delete_agent(self, agent: str) -> None:
+        """Remove all indexed data for a single agent (used by ``scan --full --agent``)."""
+        with self.conn:
+            self.conn.execute("DELETE FROM message_tools WHERE agent=?", (agent,))
+            self.conn.execute("DELETE FROM messages WHERE agent=?", (agent,))
+            self.conn.execute("DELETE FROM sources WHERE agent=?", (agent,))
+            self.conn.execute("DELETE FROM sessions WHERE agent=?", (agent,))
+        cache = getattr(self, "_session_row_cache", None)
+        if cache:
+            for k in [k for k in cache if k[0] == agent]:
+                del cache[k]
 
     def get_message(self, msg_id: int) -> dict[str, Any] | None:
         row = self.conn.execute(
@@ -417,6 +582,7 @@ class Index:
             "index_size_bytes": self.path.stat().st_size if self.path.exists() else 0,
             "sessions": one("SELECT COUNT(*) FROM sessions"),
             "messages": one("SELECT COUNT(*) FROM messages"),
+            "tools_indexed": self.tools_indexed(),
             "agents": agents,
             "last_scan": int(self.get_meta("last_scan", "0") or 0),
         }
@@ -433,9 +599,12 @@ class Index:
         FTS tables; keeps the database file). Reclaims orphan postings."""
         with self.conn:
             self.conn.execute("DROP TABLE IF EXISTS messages_fts")
+            self.conn.execute("DROP TABLE IF EXISTS message_tools")
             self.conn.execute("DROP TABLE IF EXISTS messages")
             self.conn.execute("DROP TABLE IF EXISTS sources")
             self.conn.execute("DROP TABLE IF EXISTS sessions")
             self.conn.execute("DROP TABLE IF EXISTS meta")
             self.conn.executescript(SCHEMA)
             self.set_meta("schema_version", str(SCHEMA_VERSION))
+            self.set_meta("tools_indexed", "1")
+        self._session_row_cache = {}

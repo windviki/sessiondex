@@ -77,14 +77,19 @@ user message) refresh after each touched session.
 
 SQLite schema:
 
-- `sessions(agent, session_id UNIQUE, title, cwd, file_path, sources, subagent, first_ts, last_ts, msg_count)`
-- `messages(id AUTOINCREMENT, agent, session_rowid, src, msg_key UNIQUE, role, ts_ms, subagent, tools, locator, snippet, text, reasoning)`
+- `sessions(agent, session_id UNIQUE, title, cwd, file_path, sources, subagent, first_ts, last_ts, msg_count, models)`
+- `messages(id AUTOINCREMENT, agent, session_rowid, src, msg_key UNIQUE, role, ts_ms, subagent, tools, locator, model, snippet, text, reasoning)`
+- `message_tools(message_id, agent, tool_name, tool_lower)` — auxiliary lookup
+  table indexed on `(tool_lower, message_id)` and `(agent, tool_name)` so
+  `tools` listing and `--tool` filters run in milliseconds instead of scanning
+  wide JSON blobs. Backfilled in-place on `scan` for existing v3 indexes.
 - `messages_fts` — **contentless** FTS5 table (`content=''`,
-  `contentless_delete=1`, `unicode61`) with four columns (text, reasoning,
-  tools, outputs) fed *full* pre-tokenized streams. Contentless means only
+  `contentless_delete=1`, `unicode61`) with four columns (`text`, `reasoning`,
+  `tools`, `outputs`) fed *full* pre-tokenized streams. Contentless means only
   the inverted index is stored: search covers 100 % of message text,
   reasoning and tool outputs, yet no reconstructable document text is kept
-  on disk.
+  on disk. Queries can scope matching to specific columns via `--in` / `fields`
+  (FTS5 column filters).
 - `sources(path PK, size, mtime_ns, state)` — scan watermarks.
 
 What is stored vs. indexed:
@@ -118,10 +123,13 @@ tokenize='unicode61' table.
 ### 5. Search (`search.py`)
 
 Message-level: `messages_fts MATCH ?` joined to `messages` + `sessions`
-with SQL filters (agent/role/ts range/tool/cwd GLOB/session/subagent),
+with SQL filters (`agent`/`role`/`ts` range/`tool` via `message_tools`/`model`
+case-insensitive or glob/`cwd` GLOB/`session`/`subagent`/FTS `fields`),
 ordered by `bm25(messages_fts, 1.0, 0.5, 0.8, 0.2)` (text > tool calls >
-reasoning > tool outputs) or `ts_ms`. Session-level aggregates the top 2000
-message hits in Python (FTS5 cannot aggregate bm25 in one statement).
+reasoning > tool outputs) or `ts_ms`. Session-level aggregates directly in SQL
+for filter-only queries (exact counts across the whole index), and aggregates
+lightweight FTS hits (up to 5000 messages) when `q` is set — hydrating
+`best_snippet` only for the returned page.
 
 Snippets are built in Python with `<mark>` highlights through a fallback
 chain: stored text → stored reasoning (`[thinking] …`) → stored tool
@@ -131,22 +139,37 @@ for JSONL agents the records right after it, where tool outputs live — so
 hits deep inside long messages or tool outputs still get a highlighted
 snippet.
 
-### 6. Reader (`reader.py`)
+### 6. Reader & Exporter (`reader.py`, `exporter.py`)
 
 Takes a locator (`{kind: jsonl|jsonl_zst|sqlite, path|line|db|message_id}`)
-or a session id and reads the **full original** record via the provider —
-including an `around <message_id>` context window aligned on `msg_key`.
-`context_text()` additionally reconstructs the searchable text of the hit
-record (plus following records for JSONL agents) for deep-snippet
-regeneration.
+or a session id (exact, unambiguous prefix/suffix, or `agent=auto`) and reads
+the **full original** records via the provider — preserving untruncated text,
+thinking, tool inputs, and tool outputs when reading on demand.
+
+`exporter.py` standardizes post-search extraction across CLI, REST, and MCP:
+
+- **Selection**: `role`, `subagent`, `tools`, `ts_from`/`ts_to`, `grep` (with
+  `±context` window merging), `around_message_id` (`±context`), canonical
+  0-based `start`/`end` slice, `tail` (last N), `offset`/`limit`.
+- **Projection (`parts`)**: presets (`dialogue`, `compact`, `standard`, `full`,
+  `tools_only`, `all`) or composable part lists (`text`, `thinking`, `tools`,
+  `tool_inputs`, `tool_outputs`, `tool_previews`, `raw`) with `+`/`-`
+  modifiers, per-field caps, and optional reminder/boilerplate stripping.
+- **Renderers**: `markdown` (YAML frontmatter + safe dynamic code fences +
+  collapsible `<details>`), `text`, `json`, `jsonl`, `html` (self-contained
+  single-file viewer), and `outline` (turn-indexed table of contents).
 
 ### 7. Interfaces
 
-- `cli.py` (typer) — every command works directly against the index file.
-- `api.py` (FastAPI) — REST + optional background scan thread + MCP
-  streamable-HTTP mounted at `/mcp`; optional bearer-token auth.
-- `mcp_server.py` — one `MCPServer` (mcp 2.x; FastMCP for 1.x) exposing six
-  tools; stdio via `sessiondex mcp`.
+- `cli.py` (typer) — `scan` / `search` / `sessions` / `show` / `export` /
+  `models` / `status` / `agents` / `tools` / `serve` / `mcp`.
+- `api.py` (FastAPI) — REST + optional background scan thread (dedicated SQLite
+  connection per scan/read in WAL mode) + MCP streamable-HTTP mounted at `/mcp`;
+  optional bearer-token auth.
+- `mcp_server.py` — one `MCPServer` (mcp 2.x; FastMCP for 1.x) exposing eight
+  tools (`search_sessions`, `list_sessions`, `get_session_messages`,
+  `export_session`, `list_agents`, `list_tools`, `list_models`,
+  `refresh_index`); stdio via `sessiondex mcp`.
 
 ## Failure modes & guarantees
 
@@ -154,7 +177,9 @@ regeneration.
   picked up on the next scan — offsets only advance past complete lines.
 - A provider error (corrupt file, unexpected schema) is contained: that
   source is skipped, the scan continues, errors are counted per agent.
-- Deleted sessions leave stale rows until a `--full` rebuild; watermark
-  rows for deleted files are pruned by `prune_missing_sources`.
-- Concurrent access: the CLI takes no locks beyond SQLite's own; `serve`
-  serializes index writes behind `idx_lock`.
+- Deleted source files are cleaned up on `sessiondex scan --prune` (or
+  `POST /api/scan?prune=true` / `refresh_index(prune=true)`); `scan --full
+  --agent <name>` rebuilds only the targeted agent without wiping others.
+- Concurrent access: SQLite runs in WAL mode; `serve` isolates scans and
+  long session reads onto dedicated connections so concurrent queries never
+  block or share an active transaction.

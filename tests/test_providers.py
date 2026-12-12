@@ -165,3 +165,17 @@ def test_opencode_parse(providers, built):
 def test_unknown_agent_raises():
     with pytest.raises(KeyError):
         PROVIDER_CLASSES["nope"]
+
+
+def test_claude_iter_messages_attaches_tool_output_before_yielding(providers):
+    """Streaming callers must see tool_result already attached when each record is yielded."""
+    provider = providers["claude"]
+    meta = provider.discover()[0]
+    it = provider.iter_messages(meta)
+    first = next(it)
+    second = next(it)  # first assistant message with Bash call
+    assert first.role == "user"
+    assert second.role == "assistant" and second.tools[0].name == "Bash"
+    assert second.tools[0].output == "boot ok"
+    assert second.tools[0].result_preview == "boot ok"
+    assert second.tools[0].input == {"command": "cat ch011.log | head -50"}
