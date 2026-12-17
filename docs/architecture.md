@@ -43,14 +43,15 @@ to match `tool_result` blocks to their `tool_use`; Kimi/dsh keep a
 `toolCallId → call` map over their buffered event streams; SQLite parts
 already carry `state.output` inline. Antigravity holds a planner
 response back until the `GENERIC` lines after it have been paired with its
-`tool_calls` in order; a scan that ends in the middle of such a run records
-where the response starts and replays it on the next pass.
+`tool_calls` in order; Kimi's step protocol similarly waits for `step.end`.
+A scan that ends in the middle of such a run records where it starts and
+replays it on the next pass.
 
 Two shared bases avoid duplication: `claude_style.py` (claude + qoder) and
 `sqlite_provider.py` (zcode + opencode, which share the
-session/message/part schema). Kimi needs its own buffered parser so that
-`tool.call` events attach to the preceding assistant message of the same
-agent stream; dsh needs zstd stream decompression (multi-frame aware, with a
+session/message/part schema). Kimi needs its own buffered parser to support
+both legacy message events and step-grouped assistant messages; dsh needs
+zstd stream decompression (multi-frame aware, with a
 bounded LRU cache of decompressed lines).
 
 SQLite databases are opened `mode=ro` with a `sqlite_master` + `message`
@@ -83,8 +84,8 @@ SQLite schema:
   table indexed on `(tool_lower, message_id)` and `(agent, tool_name)` so
   `tools` listing and `--tool` filters run in milliseconds instead of scanning
   wide JSON blobs. Backfilled in-place on `scan` for existing v3 indexes.
-- `messages_fts` — **contentless** FTS5 table (`content=''`,
-  `contentless_delete=1`, `unicode61`) with four columns (`text`, `reasoning`,
+- `messages_fts` — **contentless** FTS5 table (`content=''`, `unicode61`)
+  with four columns (`text`, `reasoning`,
   `tools`, `outputs`) fed *full* pre-tokenized streams. Contentless means only
   the inverted index is stored: search covers 100 % of message text,
   reasoning and tool outputs, yet no reconstructable document text is kept

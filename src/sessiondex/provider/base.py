@@ -11,8 +11,25 @@ import datetime as _dt
 import json
 from pathlib import Path
 from typing import Any, Callable, Iterator
+from urllib.parse import unquote, urlsplit
 
 from ..model import TOOL_INPUT_CAP, MessageRecord, SessionMeta, ToolCall
+
+
+def file_uri_path(value: Any) -> str:
+    """Convert a file URI to a usable POSIX, Windows-drive, or UNC path."""
+    if not isinstance(value, str) or not value.lower().startswith("file://"):
+        return ""
+    try:
+        parts = urlsplit(value)
+        path = unquote(parts.path)
+    except (TypeError, ValueError):
+        return ""
+    if parts.netloc and parts.netloc.lower() != "localhost":
+        return f"//{parts.netloc}{path}"
+    if len(path) >= 3 and path[0] == "/" and path[1].isalpha() and path[2] == ":":
+        path = path[1:]
+    return path
 
 
 def parse_iso_ms(value: Any) -> int:

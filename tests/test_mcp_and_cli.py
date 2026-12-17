@@ -172,7 +172,7 @@ def test_mcp_export_session_inline_and_file(scanned, built, tmp_path):
     assert manifest["format"] == "text"
     assert manifest["path"] == str(out_file.resolve())
     assert manifest["bytes"] > 1500
-    assert "OUTFAR9d31" in out_file.read_text()
+    assert "OUTFAR9d31" in out_file.read_text(encoding="utf-8")
 
     # get_session_messages with parts & tail
     tail = json.loads(_call(mcp, "get_session_messages", {
@@ -263,7 +263,7 @@ def test_cli_export_and_enhancements(scanned, built, monkeypatch, tmp_path):
     assert r.exit_code == 0, r.output
     manifest = json.loads(r.stdout)
     assert manifest["format"] == "markdown"
-    assert out_md.is_file() and "OUTFAR9d31" in out_md.read_text()
+    assert out_md.is_file() and "OUTFAR9d31" in out_md.read_text(encoding="utf-8")
 
     # comma-separated filters & --in & sessions --tool & agents/tools --json
     r = runner.invoke(cli_app, ["search", "OUTFAR9d31", "--in", "outputs", "--json"])

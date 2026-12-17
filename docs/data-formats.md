@@ -43,8 +43,14 @@ input is usually a plain string content.
   - `context.append_loop_event` wrapping `event.type` `tool.call`
     (name in `event.name`, args in `event.args`) / `tool.result`
     (`event.result.output`).
-- Tool calls are attached to the most recent assistant message of the same
-  agent stream.
+  - Newer streams use `context.append_message` with a direct `{role, content}`
+    payload for user messages. Assistant work is grouped by `turnId` and
+    `step`: `step.begin`, `content.part` (`part.text` / `part.think`), tool
+    events, then `step.end` (which carries the model). Tool-only steps are
+    indexed too.
+- Legacy tool calls attach to the most recent assistant message. Step-based
+  calls attach to their own step; incremental scans retain a rewind marker
+  until `step.end` so results appended later are not lost.
 
 ## dsh (DeepSeek) — `~/.dsh/sessions/<sanitized-cwd>/<session-dir>/`
 
@@ -79,7 +85,9 @@ Same three-table shape as ZCode: `session.id` `ses_…`,
 `directory` = cwd, `title`, `parent_id` (non-null ⇒ subagent),
 epoch-ms `time_created`/`time_updated`; `message.data.role`; `part.data`
 with `text` / `reasoning` / `tool` (`data.tool` is the tool name,
-`state.input/output` the payload).
+`state.input/output` the payload). The path is the same on native Windows.
+sessiondex honors OpenCode's `OPENCODE_DB` override as well as
+`SESSIONDEX_OPENCODE_DB`.
 
 ## Antigravity CLI (`agy`) — `~/.gemini/antigravity-cli/`
 
@@ -111,13 +119,21 @@ with `text` / `reasoning` / `tool` (`data.tool` is the tool name,
   on disk, so a transcript without a database is skipped whenever the
   summaries database is readable and does not list it.
 
-## VS Code Copilot Chat — `User/workspaceStorage/<hash>/chatSessions/<uuid>.jsonl`
+## VS Code Copilot Chat — `User/workspaceStorage/<hash>/chatSessions/<uuid>.jsonl` or `.json`
 
-- One JSONL **patch stream** per conversation; the workspace folder comes from
+- Depending on the VS Code version, a conversation is either a JSONL **patch
+  stream** or a complete version-3 JSON **snapshot**. Both contain `sessionId`,
+  `creationDate`, optional `customTitle`, and `requests[]`; snapshots are read
+  directly, including pretty-printed JSON, while patch streams are replayed.
+- The workspace folder comes from
   the sibling `workspaceStorage/<hash>/workspace.json` (`folder` / `workspace`
-  `file://` URI, percent-decoded). On macOS the user root is
-  `~/Library/Application Support/Code/User`, on Linux `~/.config/Code/User`.
-- Each line is an op: `{"kind":0,"v":{…}}` is the initial state (`sessionId`,
+  `file://` URI, percent-decoded). On Windows the user root is
+  `%APPDATA%\Code\User` (with corresponding Insiders/VSCodium editions), on
+  macOS `~/Library/Application Support/Code/User`, and on Linux
+  `~/.config/Code/User`. Portable VS Code is discovered via
+  `%VSCODE_PORTABLE%\user-data\User`. Drive-letter and UNC file URIs are
+  converted to native-usable paths.
+- In JSONL files, each line is an op: `{"kind":0,"v":{…}}` is the initial state (`sessionId`,
   `creationDate`, optional `customTitle`, `requests[]`); `{"kind":1,"k":[…],"v":…}`
   sets a path (e.g. `customTitle`); `{"kind":2,"k":[…],"v":[…],"i":n}`
   truncates an array at optional index `i` before appending `v` — `["requests"]`
@@ -139,6 +155,9 @@ with `text` / `reasoning` / `tool` (`data.tool` is the tool name,
 
 ## Copilot agent host / CLI — `~/.copilot/session-state/<uuid>/`
 
+The home directory is the same on Windows. sessiondex honors Copilot CLI's
+`COPILOT_HOME` override as well as `SESSIONDEX_COPILOT_DIR`.
+
 - `workspace.yaml` (`id`, `cwd`, `name`, `created_at`, `updated_at`) plus an
   append-only `events.jsonl` whose records are
   `{"type", "data", "id", "timestamp", "parentId"}`:
@@ -154,7 +173,8 @@ with `text` / `reasoning` / `tool` (`data.tool` is the tool name,
 
 ## Read-only access notes for SQLite agents
 
-ZCode / OpenCode databases are opened with `file:…?mode=ro`. A read-only open can fail
+ZCode / OpenCode databases are opened with a quoted `file:…?mode=ro` URI, which
+handles Windows drive letters, UNC paths, spaces and URI-special characters. A read-only open can fail
 when the WAL needs recovery and no writer is alive; sessiondex then copies
 db + `-wal` into its cache dir and recovers the snapshot there. The agent's
 own database is never written to. Antigravity's summaries database is

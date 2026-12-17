@@ -5,11 +5,15 @@ sessiondex ships an MCP server (`search_sessions`, `list_sessions`,
 `list_models`, `refresh_index`) with two
 transports:
 
-- **stdio** (zero-daemon, recommended): `<SESSIONDEX>/sessiondex mcp`
+- **stdio** (zero-daemon, recommended): `<SESSIONDEX> mcp`
 - **HTTP** (needs `sessiondex serve`): `http://127.0.0.1:8765/mcp`
 
 Replace `<SESSIONDEX>` below with the absolute path to your sessiondex CLI,
-e.g. `/home/you/sessiondex/.venv/bin/sessiondex`.
+e.g. `/home/you/sessiondex/.venv/bin/sessiondex` on Unix or
+`C:/work/sessiondex/.venv/Scripts/sessiondex.exe` on Windows. Absolute `.exe`
+paths work when Windows agents spawn the server without an activated venv;
+forward slashes avoid JSON backslash escaping. See
+[docs/windows.md](../docs/windows.md) for installation and discovery paths.
 
 The generic skill at `integrations/skills/search-sessions/SKILL.md` works for
 any agent that can run shell commands — install it if MCP is unavailable.
@@ -56,19 +60,23 @@ or in a project `.mcp.json` / `~/.claude.json`:
 
 ## OpenCode
 
-`~/.config/opencode/opencode.jsonc`:
+OpenCode V2 uses `~/.config/opencode/opencode.jsonc` on Windows, macOS and
+Linux, with server names under `mcp.servers`:
 
 ```jsonc
 {
   "mcp": {
-    "sessiondex": {
-      "type": "local",
-      "command": ["<SESSIONDEX>", "mcp"],
-      "enabled": true
+    "servers": {
+      "sessiondex": {
+        "type": "local",
+        "command": ["<SESSIONDEX>", "mcp"]
+      }
     }
   }
 }
 ```
+
+Or run `opencode mcp add sessiondex --global -- <SESSIONDEX> mcp`.
 
 ## Qoder
 
@@ -105,9 +113,9 @@ install `integrations/skills/search-sessions/SKILL.md` into
 
 ## VS Code Copilot
 
-VS Code's user-level MCP config is `~/Library/Application Support/Code/User/mcp.json`
-(macOS; `~/.config/Code/User/mcp.json` on Linux), under the top-level
-`"servers"` key:
+VS Code's user-level MCP config is `%APPDATA%\Code\User\mcp.json` on Windows,
+`~/Library/Application Support/Code/User/mcp.json` on macOS, and
+`~/.config/Code/User/mcp.json` on Linux, under the top-level `"servers"` key:
 
 ```json
 {
@@ -122,14 +130,14 @@ VS Code's user-level MCP config is `~/Library/Application Support/Code/User/mcp.
 }
 ```
 
-The Copilot agent host / CLI reads `~/.copilot/mcp-config.json` (top-level
-`"mcpServers"`):
+The Copilot agent host / CLI reads `~/.copilot/mcp-config.json` on Windows,
+macOS and Linux (top-level `"mcpServers"`; `COPILOT_HOME` changes the root):
 
 ```json
 {
   "mcpServers": {
     "sessiondex": {
-      "type": "stdio",
+      "type": "local",
       "command": "<SESSIONDEX>",
       "args": ["mcp"],
       "tools": ["*"]
@@ -138,11 +146,15 @@ The Copilot agent host / CLI reads `~/.copilot/mcp-config.json` (top-level
 }
 ```
 
-Copilot loads agent skills from `~/.agents/skills/` (and workspace
-`.github/skills/`); install `integrations/skills/search-sessions/SKILL.md`
-there for natural-language search/export without MCP. sessiondex indexes
-VS Code Copilot Chat sessions (`workspaceStorage/*/chatSessions/*.jsonl`)
-and Copilot session-state event logs under `agent=copilot`.
+Or run `copilot mcp add sessiondex -- <SESSIONDEX> mcp`.
+
+Copilot loads agent skills from `~/.copilot/skills/`, `~/.agents/skills/` (and
+workspace `.github/skills/`); install
+`integrations/skills/search-sessions/SKILL.md` there for natural-language
+search/export without MCP. sessiondex indexes
+VS Code Copilot Chat sessions (`workspaceStorage/*/chatSessions/*.jsonl` patch
+streams and `*.json` snapshots) and Copilot session-state event logs under
+`agent=copilot`.
 
 ## Antigravity (`agy`)
 
@@ -162,7 +174,7 @@ Or add the stdio server directly to `~/.gemini/config/mcp_config.json`:
 {
   "mcpServers": {
     "sessiondex": {
-      "command": "sessiondex",
+      "command": "<SESSIONDEX>",
       "args": ["mcp"]
     }
   }

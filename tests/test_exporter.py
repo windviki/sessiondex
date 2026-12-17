@@ -257,7 +257,7 @@ def test_export_all_formats_and_file_output(idx, built, cfg, tmp_path: Path):
     assert written["format"] == "text"
     assert written["path"] == str(out_file.resolve())
     assert out_file.is_file()
-    assert out_file.read_text() == written["content"]
+    assert out_file.read_text(encoding="utf-8") == written["content"]
     assert written["bytes"] == out_file.stat().st_size
 
 

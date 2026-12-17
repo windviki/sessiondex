@@ -10,21 +10,41 @@ user-scope skill directory:
 | zcode | `~/.zcode/skills/` | |
 | claude (Claude Code) | `~/.claude/skills/` | |
 | kimi (Kimi Code) | `~/.kimi-code/skills/` | auto-discovered user dir |
-| opencode | `~/.config/opencode/skill/` | note the singular `skill` |
+| opencode | `~/.config/opencode/skills/` | current OpenCode V2 path; `~/.agents/skills/` is also read |
 | dsh (DeepSeek) | `~/.dsh/skills/` and `~/.agents/skills/` | both are scanned (ranks 400/500) |
 | qoder | `~/.agents/skills/` | loads the home `.agents/skills` compatibility dir |
 | Antigravity (`agy`) | `agy plugin install integrations/antigravity/plugin` (or `~/.gemini/config/skills/`) | native plugin bundles MCP + skill |
-| copilot (VS Code Copilot Chat) | `~/.agents/skills/` | workspace `.github/skills/` also works |
+| copilot (CLI / VS Code Copilot Chat) | `~/.copilot/skills/` or `~/.agents/skills/` | workspace `.github/skills/` also works |
 
-`~/.agents/skills/` is the cross-agent convention — zcode, dsh, qoder and
-VS Code Copilot all read it, so one copy covers four agents.
+`~/.agents/skills/` is the cross-agent convention — zcode, OpenCode, dsh, qoder
+and VS Code Copilot all read it, so one compatibility copy covers five agents.
+Copilot CLI additionally has its own `~/.copilot/skills/` directory.
 
 ```bash
 SRC=integrations/skills/search-sessions/SKILL.md
 for d in ~/.zcode/skills ~/.claude/skills ~/.kimi-code/skills \
-         ~/.config/opencode/skill ~/.dsh/skills ~/.agents/skills; do
+         ~/.config/opencode/skills ~/.dsh/skills ~/.copilot/skills ~/.agents/skills; do
   mkdir -p "$d/search-sessions" && cp "$SRC" "$d/search-sessions/SKILL.md"
 done
+```
+
+On Windows PowerShell, this installs the shared compatibility copy plus the
+agent-specific copies:
+
+```powershell
+$src = 'integrations\skills\search-sessions\SKILL.md'
+$roots = @(
+  "$HOME\.claude\skills",
+  "$HOME\.kimi-code\skills",
+  "$HOME\.config\opencode\skills",
+  "$HOME\.copilot\skills",
+  "$HOME\.agents\skills"
+)
+foreach ($root in $roots) {
+  $target = Join-Path $root 'search-sessions'
+  New-Item -ItemType Directory -Force -Path $target | Out-Null
+  Copy-Item $src -Destination (Join-Path $target 'SKILL.md') -Force
+}
 ```
 
 **Make the CLI callable** (the skill shells out to `sessiondex …`):
@@ -35,6 +55,17 @@ ln -sf /path/to/sessiondex/.venv/bin/sessiondex ~/.local/bin/sessiondex
 
 (~/.local/bin is on PATH on most systems; otherwise point the symlink at
 any directory that is.)
+
+On Windows, add the venv launcher directory in the PowerShell session used to
+start the agent:
+
+```powershell
+$env:Path = "$PWD\.venv\Scripts;$env:Path"
+sessiondex version
+```
+
+MCP configurations can instead use the absolute
+`.venv\Scripts\sessiondex.exe` path shown in [mcp.md](mcp.md).
 
 ## What the skill gives each agent
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import time
@@ -570,8 +571,6 @@ def serve(
     from .api import app_factory
 
     if no_scan:
-        import os
-
         os.environ["SESSIONDEX_SCAN_INTERVAL"] = "0"
     cfg = load_config()
     uvicorn.run(
@@ -595,7 +594,20 @@ def version() -> None:
     console.print(f"sessiondex {__version__}")
 
 
+def _configure_windows_stdio() -> None:
+    """Use UTF-8 for JSON, exports, and MCP when Windows agents use pipes."""
+    if os.name != "nt":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if not stream.isatty():
+                stream.reconfigure(encoding="utf-8")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 def main() -> None:  # console_scripts entry point
+    _configure_windows_stdio()
     app()
 
 

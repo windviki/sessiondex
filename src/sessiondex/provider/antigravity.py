@@ -38,13 +38,13 @@ import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Callable, Iterator
-from urllib.parse import unquote, urlsplit
 
 import orjson
 
 from ..config import default_provider_paths
 from ..model import MessageRecord, SessionMeta, ToolCall
-from .base import Provider, parse_iso_ms, summarize_input
+from .base import Provider, file_uri_path, parse_iso_ms, summarize_input
+from .sqlite_provider import sqlite_readonly_uri
 
 _USER_REQUEST = re.compile(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.S)
 _TASK_MESSAGE = re.compile(
@@ -249,8 +249,9 @@ def _workspace(raw: Any) -> str:
     except orjson.JSONDecodeError:
         return ""
     for uri in uris if isinstance(uris, list) else []:
-        if isinstance(uri, str) and uri.startswith("file://"):
-            return unquote(urlsplit(uri).path)
+        path = file_uri_path(uri)
+        if path:
+            return path
     return ""
 
 
@@ -276,7 +277,7 @@ class AntigravityProvider(Provider):
         if not db.is_file():
             return None
         try:
-            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+            conn = sqlite3.connect(sqlite_readonly_uri(db), uri=True, timeout=5)
         except sqlite3.Error:
             return None
         try:
@@ -308,7 +309,9 @@ class AntigravityProvider(Provider):
 
     def _annotation_title(self, conv_id: str) -> str:
         try:
-            text = (self.root / "annotations" / f"{conv_id}.pbtxt").read_text()
+            text = (self.root / "annotations" / f"{conv_id}.pbtxt").read_text(
+                encoding="utf-8", errors="replace"
+            )
         except OSError:
             return ""
         match = _ANNOTATION_TITLE.search(text)

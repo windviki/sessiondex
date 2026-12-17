@@ -2,10 +2,11 @@
 
 Two local stores are covered:
 
-* **VS Code Copilot Chat** — one JSONL patch stream per conversation under
-  ``<workspaceStorage>/<hash>/chatSessions/<uuid>.jsonl`` (macOS:
+* **VS Code Copilot Chat** — a JSONL patch stream or a complete JSON snapshot
+  per conversation under ``<workspaceStorage>/<hash>/chatSessions/`` (Windows:
+  ``%APPDATA%/Code/User/workspaceStorage/...``; macOS:
   ``~/Library/Application Support/Code/User/workspaceStorage/...``; Linux:
-  ``~/.config/Code/User/workspaceStorage/...``).  Each line is a patch op
+  ``~/.config/Code/User/workspaceStorage/...``). Each JSONL line is a patch op
   (``kind`` 0 = initial state, 1 = set, 2 = push/truncate, 3 = delete).
   A conversation is rebuilt by replaying the ops: ``requests[]`` holds the
   user ``message`` and
@@ -17,10 +18,10 @@ Two local stores are covered:
   (``session.start``, ``user.message``, ``assistant.message``,
   ``tool.execution_complete``, ...).
 
-Everything is opened read-only.  Chat patch streams are replay-oriented, so a
-changed source is re-parsed in full; unchanged files are skipped by the
-scanner watermark.  Large unrelated patch lines (e.g. a request's
-``result``/``outputBuffer`` metadata) are skipped without JSON parsing.
+Everything is opened read-only. Chat sources are re-parsed in full when they
+change; unchanged files are skipped by the scanner watermark. Large unrelated
+patch lines (e.g. a request's ``result``/``outputBuffer`` metadata) are skipped
+without JSON parsing.
 """
 from __future__ import annotations
 
@@ -29,13 +30,12 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Callable, Iterator
-from urllib.parse import unquote, urlsplit
 
 import orjson
 
 from ..config import default_provider_paths
 from ..model import TOOL_OUTPUT_CAP, MessageRecord, SessionMeta, ToolCall
-from .base import Provider, parse_iso_ms, summarize_input
+from .base import Provider, file_uri_path, parse_iso_ms, summarize_input
 
 _HEADER_BYTES = 262144
 _SESSION_ID_RE = re.compile(rb'"sessionId"\s*:\s*"([^"\\]+)"')
@@ -49,24 +49,24 @@ def _home() -> Path:
 
 def _vscode_workspace_storage_dirs(home: Path) -> list[Path]:
     """Default VS Code (and compatible forks) workspaceStorage directories."""
+    isolated = bool(os.environ.get("SESSIONDEX_FAKE_HOME"))
+    config_home = home / ".config"
+    appdata = home / "AppData" / "Roaming"
+    if not isolated:
+        config_home = Path(os.environ.get("XDG_CONFIG_HOME", str(config_home)))
+        appdata = Path(os.environ.get("APPDATA", str(appdata)))
     dirs: list[Path] = []
-    for base in (
-        home / "Library" / "Application Support",
-        home / ".config",
-        home / "AppData" / "Roaming",
-    ):
+    for base in (home / "Library" / "Application Support", config_home, appdata):
         for edition in ("Code", "Code - Insiders", "VSCodium"):
             dirs.append(base / edition / "User" / "workspaceStorage")
-    return dirs
+    portable = None if isolated else os.environ.get("VSCODE_PORTABLE")
+    if portable:
+        dirs.append(Path(portable) / "user-data" / "User" / "workspaceStorage")
+    return list(dict.fromkeys(dirs))
 
 
 def _uri_path(value: Any) -> str:
-    if not isinstance(value, str) or not value.startswith("file://"):
-        return ""
-    try:
-        return unquote(urlsplit(value).path)
-    except ValueError:
-        return ""
+    return file_uri_path(value)
 
 
 def _workspace_cwd(chat_file: Path) -> str:
@@ -367,7 +367,21 @@ def _child(value: Any, key: Any) -> Any:
     return None
 
 
-def _parse_chat_file(path: str | Path) -> tuple[dict[str, Any], list[dict]]:
+def _chat_parts(session: dict[str, Any]) -> tuple[dict[str, Any], list[dict]]:
+    creation = session.get("creationDate")
+    title = session.get("customTitle")
+    requests = session.get("requests")
+    meta = {
+        "session_id": str(session.get("sessionId") or ""),
+        "creation": int(creation) if isinstance(creation, (int, float)) else 0,
+        "title": title if isinstance(title, str) else "",
+    }
+    if not isinstance(requests, list):
+        requests = []
+    return meta, [r for r in requests if isinstance(r, dict)]
+
+
+def _parse_patch_chat_file(path: str | Path) -> tuple[dict[str, Any], list[dict]]:
     """Replay the chatSessions JSONL patch stream into its session meta + requests."""
     session: dict[str, Any] = {}
     with open(path, "rb") as fh:
@@ -434,17 +448,20 @@ def _parse_chat_file(path: str | Path) -> tuple[dict[str, Any], list[dict]]:
                     ):
                         node[last] = None
 
-    creation = session.get("creationDate")
-    title = session.get("customTitle")
-    requests = session.get("requests")
-    meta = {
-        "session_id": str(session.get("sessionId") or ""),
-        "creation": int(creation) if isinstance(creation, (int, float)) else 0,
-        "title": title if isinstance(title, str) else "",
-    }
-    if not isinstance(requests, list):
-        requests = []
-    return meta, [r for r in requests if isinstance(r, dict)]
+    return _chat_parts(session)
+
+
+def _parse_chat_file(path: str | Path) -> tuple[dict[str, Any], list[dict]]:
+    """Read a VS Code JSON snapshot or replay a JSONL patch stream."""
+    if Path(path).suffix.lower() != ".json":
+        return _parse_patch_chat_file(path)
+    try:
+        session = orjson.loads(Path(path).read_bytes())
+    except orjson.JSONDecodeError:
+        session = {}
+    if not isinstance(session, dict):
+        session = {}
+    return _chat_parts(session)
 
 
 def _user_text(message: Any) -> str:
@@ -737,20 +754,21 @@ class CopilotProvider(Provider):
         for root in roots:
             if not root.is_dir():
                 continue
-            for pattern in (
-                "chatSessions/*.jsonl",
-                "*/chatSessions/*.jsonl",
-                "workspaceStorage/*/chatSessions/*.jsonl",
-                "workspaceStorage/chatSessions/*.jsonl",
+            for directory in (
+                "chatSessions",
+                "*/chatSessions",
+                "workspaceStorage/*/chatSessions",
+                "workspaceStorage/chatSessions",
             ):
-                for path in sorted(root.glob(pattern)):
-                    if not path.is_file():
-                        continue
-                    key = str(path.resolve())
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    files.append(path)
+                for extension in ("jsonl", "json"):
+                    for path in sorted(root.glob(f"{directory}/*.{extension}")):
+                        if not path.is_file():
+                            continue
+                        key = str(path.resolve())
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        files.append(path)
         return files
 
     def _state_files(self) -> list[Path]:

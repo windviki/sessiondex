@@ -55,11 +55,14 @@ sessiondex is an **index layer, not a data lake**:
 | qoder | `~/.qoder-cn/projects/**.jsonl` | Claude-style JSONL |
 | opencode | `~/.local/share/opencode/opencode.db` | `session`/`message`/`part` SQLite |
 | antigravity | `~/.gemini/antigravity-cli/brain/**/transcript_full.jsonl` | per-conversation step JSONL; `judge` subagents are conversations of their own |
-| copilot | VS Code `User/workspaceStorage/*/chatSessions/*.jsonl` + `~/.copilot/session-state/*/events.jsonl` | patch-stream JSONL (requests → user message + assistant response items/tools); agent-host event JSONL |
+| copilot | VS Code `User/workspaceStorage/*/chatSessions/*.jsonl` + `*.json` + `~/.copilot/session-state/*/events.jsonl` | patch-stream JSONL and complete JSON snapshots (requests → user message + assistant response items/tools); agent-host event JSONL |
 
 All locations are overridable (`SESSIONDEX_<AGENT>_DIR`, …) — see
 [docs/data-formats.md](docs/data-formats.md) for the reverse-engineered
-schemas.
+schemas. Native Windows paths, portable VS Code, `OPENCODE_DB`, and
+`COPILOT_HOME` are supported; the Windows index defaults to
+`%LOCALAPPDATA%\sessiondex\index.sqlite`. See the
+[Windows installation and integration guide](docs/windows.md).
 
 ## Quick start
 
@@ -73,6 +76,18 @@ sessiondex serve      # optional: REST API + MCP at http://127.0.0.1:8765
 ```
 
 Python ≥ 3.10 with a SQLite build that includes FTS5 (standard on 3.11+).
+SQLite 3.38 is supported; the index does not require `contentless_delete`.
+
+On native Windows PowerShell, install and run without activating the venv:
+
+```powershell
+python -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -e '.[dev]'
+& .\.venv\Scripts\sessiondex.exe scan
+```
+
+The [Windows guide](docs/windows.md) covers Git Bash, per-agent paths, MCP and
+skill registration, and verification.
 
 ## Search filters (combinable)
 

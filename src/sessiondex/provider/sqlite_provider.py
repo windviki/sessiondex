@@ -28,10 +28,14 @@ from ..model import MessageRecord, SessionMeta, ToolCall
 from .base import Provider, summarize_input
 
 
+def sqlite_readonly_uri(db_path: Path) -> str:
+    """Return a correctly quoted SQLite URI for native and UNC paths."""
+    return f"{db_path.resolve().as_uri()}?mode=ro"
+
+
 def connect_readonly(db_path: Path, cache_dir: Path | None = None) -> sqlite3.Connection:
     """Open *db_path* read-only, falling back to a recovered snapshot copy."""
-    uri = f"file:{db_path}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=5)
+    conn = sqlite3.connect(sqlite_readonly_uri(db_path), uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA busy_timeout=3000")

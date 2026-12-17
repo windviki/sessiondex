@@ -54,10 +54,13 @@ sessiondex 是**索引层，不是数据湖**：
 | qoder | `~/.qoder-cn/projects/**.jsonl` | Claude 风格 JSONL |
 | opencode | `~/.local/share/opencode/opencode.db` | session/message/part 三表 SQLite |
 | antigravity | `~/.gemini/antigravity-cli/brain/**/transcript_full.jsonl` | 每会话一个步骤 JSONL；`judge` 子 agent 是独立会话 |
-| copilot | VS Code `User/workspaceStorage/*/chatSessions/*.jsonl` + `~/.copilot/session-state/*/events.jsonl` | 补丁流 JSONL（requests → 用户消息 + 助手响应项/工具）；agent-host 事件 JSONL |
+| copilot | VS Code `User/workspaceStorage/*/chatSessions/*.jsonl` + `*.json` + `~/.copilot/session-state/*/events.jsonl` | 补丁流 JSONL 与完整 JSON 快照（requests → 用户消息 + 助手响应项/工具）；agent-host 事件 JSONL |
 
 所有路径可用环境变量覆盖（`SESSIONDEX_<AGENT>_DIR` 等）。八种格式的字段级
-逆向结论见 [docs/data-formats.md](docs/data-formats.md)。
+逆向结论见 [docs/data-formats.md](docs/data-formats.md)。现已适配原生 Windows
+路径、便携版 VS Code、`OPENCODE_DB` 和 `COPILOT_HOME`；Windows 索引默认位于
+`%LOCALAPPDATA%\sessiondex\index.sqlite`。详见
+[Windows 安装与集成指南](docs/windows.md)。
 
 ## 快速开始
 
@@ -70,7 +73,19 @@ sessiondex search "ch011" --agent zcode --from today
 sessiondex serve      # 可选：REST + MCP 服务 http://127.0.0.1:8765
 ```
 
-要求 Python ≥ 3.10，SQLite 需带 FTS5（3.11+ 标配）。
+要求 Python ≥ 3.10，SQLite 需带 FTS5（Python 3.11 通常默认启用）。兼容仅支持
+旧版 FTS5 的 SQLite 3.38，不依赖 `contentless_delete`。
+
+原生 Windows PowerShell 可直接安装运行，无需激活虚拟环境：
+
+```powershell
+python -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -e '.[dev]'
+& .\.venv\Scripts\sessiondex.exe scan
+```
+
+[Windows 指南](docs/windows.md)包含 Git Bash 命令、各 agent 路径、MCP/skill
+注册和验证步骤。
 
 ## 检索条件（可任意组合）
 

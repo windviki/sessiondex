@@ -32,9 +32,9 @@ import orjson
 from . import model, tokenize
 from .model import MessageRecord, SessionMeta
 
-#: bump on incompatible index-format changes; an older index is wiped on
+#: bump on incompatible index/parser-format changes; an older index is wiped on
 #: open (it is fully rebuildable from the agent storage in minutes)
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(
@@ -97,7 +97,7 @@ CREATE INDEX IF NOT EXISTS idx_message_tools_lower ON message_tools(tool_lower, 
 CREATE INDEX IF NOT EXISTS idx_message_tools_agent ON message_tools(agent, tool_name);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   text, reasoning, tools, outputs,
-  content='', contentless_delete=1,
+  content='',
   tokenize='unicode61'
 );
 """

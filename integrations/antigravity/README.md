@@ -19,6 +19,18 @@ Make sure the `sessiondex` CLI is on `PATH` (for example via a symlink):
 ln -sf /path/to/sessiondex/.venv/bin/sessiondex ~/.local/bin/sessiondex
 ```
 
+On Windows, start `agy` from a PowerShell session that contains the venv
+launchers:
+
+```powershell
+$env:Path = "C:\path\to\sessiondex\.venv\Scripts;$env:Path"
+sessiondex version
+```
+
+The absolute `.venv\Scripts\sessiondex.exe` path is recommended for direct MCP
+configuration. See [docs/windows.md](../../docs/windows.md) for storage paths
+and [integrations/mcp.md](../mcp.md) for the direct registration snippet.
+
 ## Validate & Install
 
 ```bash

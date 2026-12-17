@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import orjson
 import pytest
 
 from sessiondex.model import SessionMeta
@@ -77,7 +78,7 @@ def test_kimi_parse(providers, built):
     provider = providers["kimi"]
     meta = provider.discover()[0]
     assert meta.cwd == "/home/user/kimi-demo"
-    main = [s for s in meta.sources if s.endswith("main/wire.jsonl")][0]
+    main = [s for s in meta.sources if Path(s).parent.name == "main"][0]
     out = []
     provider.scan_source(main, meta, None, out.append)
     assert [m.role for m in out] == ["user", "assistant"]
@@ -98,6 +99,88 @@ def test_kimi_parse(providers, built):
     recs = list(provider.iter_messages(meta))
     assistant = next(r for r in recs if r.role == "assistant" and r.tools)
     assert assistant.tools[0].result_preview == "42 bookmarks"
+
+
+def test_kimi_step_protocol_and_incremental_rewind(tmp_path):
+    from sessiondex.provider.kimi import KimiProvider
+
+    wire = tmp_path / "agents" / "main" / "wire.jsonl"
+    wire.parent.mkdir(parents=True)
+    meta = SessionMeta(
+        agent="kimi",
+        session_id="kimi-v2",
+        cwd="C:/work/kimi-v2",
+        file_path=str(wire),
+        sources=[str(wire)],
+    )
+
+    def event(line_type: str, **fields) -> dict:
+        return {
+            "type": "context.append_loop_event",
+            "agentId": "main",
+            "time": 1700000001000,
+            "event": {"type": line_type, "turnId": "turn-1", **fields},
+        }
+
+    initial = [
+        {"type": "profile.bind", "agentId": "main", "modelAlias": "kimi-v2-profile"},
+        {
+            "type": "context.append_message",
+            "agentId": "main",
+            "time": 1700000000000,
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "KIMIV2USER"}],
+            },
+        },
+        event("step.begin", step=1),
+        event(
+            "content.part", step=1, block=0,
+            part={"type": "think", "think": "KIMIV2THINK"},
+        ),
+        event(
+            "content.part", step=1, block=1,
+            part={"type": "text", "text": "KIMIV2TEXT"},
+        ),
+        event(
+            "tool.call", step=1, toolCallId="call-v2-1",
+            name="Bash", args={"command": "pytest"},
+        ),
+    ]
+    wire.write_bytes(b"".join(orjson.dumps(rec) + b"\n" for rec in initial))
+
+    provider = KimiProvider(tmp_path)
+    out = []
+    state = provider.scan_source(str(wire), meta, None, out.append)
+    assert [(rec.role, rec.text) for rec in out] == [("user", "KIMIV2USER")]
+    assert state["rewind_line"] == 3
+
+    remaining = [
+        event("tool.result", toolCallId="call-v2-1", result={"output": "KIMIV2OUTPUT"}),
+        event("step.end", step=1, model="kimi-v2-model"),
+        event("step.begin", step=2),
+        event("tool.call", step=2, toolCallId="call-v2-2", name="Read", args={"path": "C:/work/a.py"}),
+        event("tool.result", toolCallId="call-v2-2", result={"output": "KIMIV2TOOLOUTPUT"}),
+        event("step.end", step=2, model="kimi-v2-model"),
+    ]
+    with wire.open("ab") as fh:
+        fh.write(b"".join(orjson.dumps(rec) + b"\n" for rec in remaining))
+
+    resumed = []
+    state = provider.scan_source(str(wire), meta, state, resumed.append)
+    assert len(resumed) == 2
+    first, second = resumed
+    assert first.text == "KIMIV2TEXT" and first.reasoning == "KIMIV2THINK"
+    assert first.model == "kimi-v2-model"
+    assert first.tools[0].output == "KIMIV2OUTPUT"
+    assert second.text == "" and second.tools[0].name == "Read"
+    assert second.tools[0].output == "KIMIV2TOOLOUTPUT"
+    assert "rewind_line" not in state
+
+    records = list(provider.iter_messages(meta))
+    assert len(records) == 3
+    assert records[1].tools[0].input == {"command": "pytest"}
+    assert provider.read_raw(first.locator)["event"]["type"] == "step.begin"
 
 
 def test_dsh_parse(providers, built):

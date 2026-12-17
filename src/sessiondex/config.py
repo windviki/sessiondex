@@ -1,12 +1,13 @@
 """Path discovery and runtime configuration.
 
-All defaults are derived from the user's home directory at runtime so the
-repository contains no machine-specific paths. Every location can be
-overridden with a ``SESSIONDEX_<NAME>`` environment variable.
+Defaults are derived from the user's home and platform data directories at
+runtime so the repository contains no machine-specific paths. Every location
+can be overridden with a ``SESSIONDEX_<NAME>`` environment variable.
 """
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -74,15 +75,37 @@ def default_provider_paths() -> dict[str, Path]:
         "antigravity": "SESSIONDEX_ANTIGRAVITY_DIR",
         "copilot": "SESSIONDEX_COPILOT_DIR",
     }
+    native_env = {"opencode": "OPENCODE_DB", "copilot": "COPILOT_HOME"}
     for agent, path in paths.items():
         env_val = os.environ.get(env_names[agent])
+        if (
+            agent in native_env
+            and not env_val
+            and not override
+            and not os.environ.get("SESSIONDEX_FAKE_HOME")
+        ):
+            env_val = os.environ.get(native_env[agent])
         resolved[agent] = Path(env_val).expanduser() if env_val else path
     return resolved
 
 
+def _default_cache_dir(home: Path, platform: str | None = None) -> Path:
+    platform = sys.platform if platform is None else platform
+    isolated = bool(os.environ.get("SESSIONDEX_FAKE_HOME"))
+    if platform.startswith("win"):
+        configured = None if isolated else os.environ.get("LOCALAPPDATA")
+        base = Path(configured) if configured else home / "AppData" / "Local"
+    else:
+        configured = None if isolated else os.environ.get("XDG_CACHE_HOME")
+        base = Path(configured) if configured else home / ".cache"
+    return base / APP_NAME
+
+
 def load_config() -> Config:
-    cache_dir = Path(_env("SESSIONDEX_CACHE_DIR", str(_home() / ".cache" / APP_NAME)))
-    index_path = Path(_env("SESSIONDEX_INDEX", str(cache_dir / "index.sqlite")))
+    cache_dir = Path(
+        _env("SESSIONDEX_CACHE_DIR", str(_default_cache_dir(_home())))
+    ).expanduser()
+    index_path = Path(_env("SESSIONDEX_INDEX", str(cache_dir / "index.sqlite"))).expanduser()
     return Config(
         index_path=index_path,
         cache_dir=cache_dir,

@@ -98,6 +98,47 @@ def test_parse_chat_patches(provider, built):
     assert assistant2.tools[0].input_summary == "检查 subagent marker"
 
 
+def test_chat_json_snapshot_with_windows_workspace(tmp_path):
+    from sessiondex.provider.copilot import CopilotProvider
+
+    sid = "chat-json-snapshot"
+    chat = tmp_path / "workspaceStorage" / "abc" / "chatSessions" / f"{sid}.json"
+    chat.parent.mkdir(parents=True)
+    (chat.parent.parent / "workspace.json").write_bytes(orjson.dumps({
+        "folder": "file:///C:/work/My%20Project",
+    }))
+    request = {
+        "requestId": "request_json",
+        "timestamp": 1000,
+        "modelId": "copilot-json-model",
+        "message": {"text": "读取 JSON 快照"},
+        "response": [
+            {"kind": "thinking", "id": "thinking_json", "value": "检查快照格式"},
+            {"value": "JSON snapshot answer"},
+        ],
+    }
+    chat.write_bytes(orjson.dumps({
+        "version": 3,
+        "sessionId": sid,
+        "creationDate": 1000,
+        "customTitle": "JSON 快照会话",
+        "requests": [request],
+    }, option=orjson.OPT_INDENT_2))
+
+    provider = CopilotProvider(tmp_path)
+    meta = _meta(provider, sid)
+    assert meta.title == "JSON 快照会话"
+    assert meta.cwd == "C:/work/My Project"
+    out = _collect(provider, meta)
+    assert [(m.role, m.text) for m in out] == [
+        ("user", "读取 JSON 快照"),
+        ("assistant", "JSON snapshot answer"),
+    ]
+    assert out[1].reasoning == "检查快照格式"
+    assert out[1].model == "copilot-json-model"
+    assert provider.read_raw(out[0].locator)["requestId"] == "request_json"
+
+
 def test_chat_push_patch_rewrites_and_truncates(tmp_path):
     from sessiondex.provider.copilot import CopilotProvider
 

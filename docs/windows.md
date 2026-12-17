@@ -1,0 +1,118 @@
+# Windows installation and agent integration
+
+sessiondex supports native Windows Python and native Windows agent storage. Python
+3.10+ with SQLite FTS5 is sufficient; the test suite also covers Python 3.11
+installations bundled with SQLite 3.38.
+
+## Install from PowerShell
+
+Run these commands in the repository checkout:
+
+```powershell
+python -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -e '.[dev]'
+& .\.venv\Scripts\sessiondex.exe version
+& .\.venv\Scripts\sessiondex.exe scan
+& .\.venv\Scripts\sessiondex.exe status
+```
+
+Activation is optional. To use the shorter `sessiondex` command in the current
+PowerShell session:
+
+```powershell
+$env:Path = "$PWD\.venv\Scripts;$env:Path"
+sessiondex search "启动" --agent kimi --from today
+```
+
+For Git Bash, use the Windows virtual-environment paths explicitly:
+
+```bash
+python -m venv .venv
+.venv/Scripts/python.exe -m pip install -e ".[dev]"
+.venv/Scripts/sessiondex.exe scan
+```
+
+The index defaults to `%LOCALAPPDATA%\sessiondex\index.sqlite` (or
+`%USERPROFILE%\AppData\Local\sessiondex\index.sqlite` when `LOCALAPPDATA` is
+unset). `SESSIONDEX_CACHE_DIR` and `SESSIONDEX_INDEX` override these locations.
+
+## Agent storage discovered on Windows
+
+| agent | Default Windows storage | Override |
+|---|---|---|
+| Claude Code | `%USERPROFILE%\.claude\projects` | `SESSIONDEX_CLAUDE_DIR` points to `.claude` |
+| ZCode | `%USERPROFILE%\.zcode\cli\db\db.sqlite` | `SESSIONDEX_ZCODE_DB` |
+| Kimi Code | `%USERPROFILE%\.kimi-code\sessions` | `SESSIONDEX_KIMI_DIR` points to `.kimi-code` |
+| dsh (DeepSeek) | `%USERPROFILE%\.dsh\sessions` | `SESSIONDEX_DSH_DIR` points to `.dsh` |
+| Qoder | `%USERPROFILE%\.qoder-cn\projects` | `SESSIONDEX_QODER_DIR` points to `.qoder-cn` |
+| OpenCode | `%USERPROFILE%\.local\share\opencode\opencode.db` | `SESSIONDEX_OPENCODE_DB`; OpenCode's own `OPENCODE_DB` is also honored |
+| Antigravity (`agy`) | `%USERPROFILE%\.gemini\antigravity-cli` | `SESSIONDEX_ANTIGRAVITY_DIR` |
+| Copilot CLI | `%USERPROFILE%\.copilot\session-state` | `SESSIONDEX_COPILOT_DIR`; Copilot's own `COPILOT_HOME` is also honored |
+| VS Code Copilot Chat | `%APPDATA%\Code\User\workspaceStorage` | automatic discovery; see below |
+
+VS Code Insiders and VSCodium are discovered under their corresponding
+`%APPDATA%` directories. Portable VS Code is supported through its own
+`VSCODE_PORTABLE` variable at
+`%VSCODE_PORTABLE%\user-data\User\workspaceStorage`.
+
+`SESSIONDEX_COPILOT_DIR` selects a single Copilot root and disables automatic VS
+Code storage discovery. Point it either at the Copilot CLI home (`.copilot`) or
+at a custom VS Code `User` directory containing `workspaceStorage`. Leave it
+unset to discover both Copilot CLI and the standard VS Code locations.
+
+Environment overrides take precedence in this order: `SESSIONDEX_*`, the agent's
+native variable (`OPENCODE_DB` or `COPILOT_HOME`), then the default path. For
+example, in PowerShell:
+
+```powershell
+$env:SESSIONDEX_ZCODE_DB = 'D:\AgentData\zcode\db.sqlite'
+$env:COPILOT_HOME = 'D:\AgentData\copilot'
+& .\.venv\Scripts\sessiondex.exe scan --agent zcode,copilot
+```
+
+Windows drive-letter and UNC `file://` workspace URIs are decoded into usable
+paths. SQLite databases are opened read-only through quoted URIs, including
+paths containing spaces, non-ASCII characters, `#`, or `%`. Exported files and
+metadata are read and written as UTF-8. Redirected CLI output also uses UTF-8,
+so JSON output and MCP stdio work when an agent launches `sessiondex.exe` under
+a legacy Windows locale.
+
+## Connect agents
+
+Use the absolute Windows executable in stdio MCP configurations so agents do not
+depend on an activated shell:
+
+```powershell
+$Sessiondex = (Resolve-Path .\.venv\Scripts\sessiondex.exe).Path
+& $Sessiondex mcp
+```
+
+A JSON configuration can use forward slashes to avoid escaping backslashes:
+
+```json
+{
+  "command": "C:/work/dev/code/sessiondex/.venv/Scripts/sessiondex.exe",
+  "args": ["mcp"]
+}
+```
+
+Stop this foreground MCP example with Ctrl+C after checking that the process
+starts. Register it with each agent using the per-agent snippets in
+[integrations/mcp.md](../integrations/mcp.md). That guide includes the Windows
+VS Code MCP path and current OpenCode V2 and Copilot CLI formats. For the
+natural-language skill and its PowerShell installation example, see
+[integrations/skills.md](../integrations/skills.md).
+
+## Verify an installation
+
+```powershell
+& .\.venv\Scripts\python.exe -m pytest
+& .\.venv\Scripts\sessiondex.exe scan --full
+& .\.venv\Scripts\sessiondex.exe agents --json
+& .\.venv\Scripts\sessiondex.exe search "Windows" --json
+```
+
+The tests build synthetic stores for all eight agent formats. They additionally
+cover Windows drive and UNC paths, native agent directory overrides, portable
+VS Code, Copilot JSON snapshots and JSONL patch streams, UTF-8 metadata,
+special-character SQLite paths, and older FTS5 builds.
