@@ -33,14 +33,22 @@ from typing import Any, Callable, Iterator
 
 import orjson
 
+from .. import model
 from ..config import default_provider_paths
-from ..model import TOOL_OUTPUT_CAP, MessageRecord, SessionMeta, ToolCall
+from ..model import MessageRecord, SessionMeta, ToolCall
 from .base import Provider, file_uri_path, parse_iso_ms, summarize_input
 
 _HEADER_BYTES = 262144
+_TAIL_BYTES = 65536
 _SESSION_ID_RE = re.compile(rb'"sessionId"\s*:\s*"([^"\\]+)"')
 _CREATION_RE = re.compile(rb'"creationDate"\s*:\s*(\d+)')
 _CUSTOM_TITLE_RE = re.compile(rb'"customTitle"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_CUSTOM_TITLE_PATCH_RE = re.compile(
+    rb'"k"\s*:\s*\[\s*"customTitle"\s*\]\s*,\s*"v"\s*:\s*"((?:[^"\\]|\\.)*)"'
+)
+_KIND1_KEY_RE = re.compile(
+    rb'^\{\s*"kind"\s*:\s*1\s*,\s*"k"\s*:\s*(\[[^\]]{1,200}\])'
+)
 
 
 def _home() -> Path:
@@ -50,18 +58,17 @@ def _home() -> Path:
 def _vscode_workspace_storage_dirs(home: Path) -> list[Path]:
     """Default VS Code (and compatible forks) workspaceStorage directories."""
     isolated = bool(os.environ.get("SESSIONDEX_FAKE_HOME"))
-    config_home = home / ".config"
-    appdata = home / "AppData" / "Roaming"
-    if not isolated:
-        config_home = Path(os.environ.get("XDG_CONFIG_HOME", str(config_home)))
-        appdata = Path(os.environ.get("APPDATA", str(appdata)))
+    xdg_config = None if isolated else os.environ.get("XDG_CONFIG_HOME")
+    appdata_env = None if isolated else os.environ.get("APPDATA")
+    config_home = Path(xdg_config).expanduser() if xdg_config else home / ".config"
+    appdata = Path(appdata_env).expanduser() if appdata_env else home / "AppData" / "Roaming"
     dirs: list[Path] = []
     for base in (home / "Library" / "Application Support", config_home, appdata):
         for edition in ("Code", "Code - Insiders", "VSCodium"):
             dirs.append(base / edition / "User" / "workspaceStorage")
     portable = None if isolated else os.environ.get("VSCODE_PORTABLE")
     if portable:
-        dirs.append(Path(portable) / "user-data" / "User" / "workspaceStorage")
+        dirs.append(Path(portable).expanduser() / "user-data" / "User" / "workspaceStorage")
     return list(dict.fromkeys(dirs))
 
 
@@ -69,11 +76,19 @@ def _uri_path(value: Any) -> str:
     return file_uri_path(value)
 
 
+def _normalize_vscode_path(value: Any) -> str:
+    if not isinstance(value, str) or not value:
+        return ""
+    if len(value) >= 3 and value[0] == "/" and value[1].isalpha() and value[2] == ":":
+        return value[1:]
+    return value
+
+
 def _workspace_cwd(chat_file: Path) -> str:
     """cwd from the workspaceStorage/<hash>/workspace.json next to chatSessions/."""
     ws_dir = chat_file.parent.parent
     try:
-        obj = json.loads((ws_dir / "workspace.json").read_text(encoding="utf-8"))
+        obj = json.loads((ws_dir / "workspace.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return ""
     if not isinstance(obj, dict):
@@ -88,7 +103,7 @@ def _workspace_cwd(chat_file: Path) -> str:
 def _parse_workspace_yaml(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return out
     for line in text.splitlines():
@@ -126,8 +141,8 @@ def _uri_from_item(item: dict) -> str:
         if isinstance(uris, dict):
             for value in uris.values():
                 if isinstance(value, dict):
-                    path = value.get("path") or value.get("fsPath")
-                    if isinstance(path, str) and path:
+                    path = _normalize_vscode_path(value.get("path") or value.get("fsPath"))
+                    if path:
                         return path
     return ""
 
@@ -202,8 +217,8 @@ def _make_tool(item: dict, for_index: bool) -> ToolCall:
         args = {"command": str(command)}
         cwd = tsd.get("cwd")
         if isinstance(cwd, dict):
-            path = cwd.get("path") or cwd.get("fsPath")
-            if isinstance(path, str) and path:
+            path = _normalize_vscode_path(cwd.get("path") or cwd.get("fsPath"))
+            if path:
                 args["cwd"] = path
     elif kind == "subagent":
         args = {
@@ -261,8 +276,8 @@ def _make_tool(item: dict, for_index: bool) -> ToolCall:
         output_parts.append(detail_text)
 
     output = "\n".join(p for p in output_parts if p)
-    if for_index and TOOL_OUTPUT_CAP and len(output) > TOOL_OUTPUT_CAP:
-        output = output[:TOOL_OUTPUT_CAP]
+    if for_index and model.TOOL_OUTPUT_CAP and len(output) > model.TOOL_OUTPUT_CAP:
+        output = output[: model.TOOL_OUTPUT_CAP]
     call = ToolCall(
         name=tool_id,
         input_summary=summarize_input(args),
@@ -381,19 +396,42 @@ def _chat_parts(session: dict[str, Any]) -> tuple[dict[str, Any], list[dict]]:
     return meta, [r for r in requests if isinstance(r, dict)]
 
 
+def _should_skip_large_kind1(raw: bytes) -> bool:
+    """Skip huge unrelated kind=1 metadata patches (result, outputBuffer, ...)
+    without dropping large customTitle / requests / message / response updates."""
+    if len(raw) <= 100_000:
+        return False
+    match = _KIND1_KEY_RE.match(raw[:240])
+    if not match:
+        return False
+    try:
+        keys = orjson.loads(match.group(1))
+    except orjson.JSONDecodeError:
+        return False
+    if not isinstance(keys, list) or not keys:
+        return False
+    if keys[0] == "customTitle":
+        return False
+    if keys[0] == "requests":
+        if len(keys) <= 2:
+            return False
+        if keys[2] in ("message", "response", "modelId", "timestamp", "responseTimestamp"):
+            return False
+        return True
+    return True
+
+
 def _parse_patch_chat_file(path: str | Path) -> tuple[dict[str, Any], list[dict]]:
     """Replay the chatSessions JSONL patch stream into its session meta + requests."""
     session: dict[str, Any] = {}
     with open(path, "rb") as fh:
-        for raw in fh:
+        for idx, raw in enumerate(fh):
+            if idx == 0:
+                raw = raw.removeprefix(b"\xef\xbb\xbf")
             if not raw.strip():
                 continue
             # huge unrelated patch lines (request result / outputBuffer / ...)
-            if (
-                len(raw) > 100_000
-                and raw.startswith(b'{"kind":1')
-                and b'"customTitle"' not in raw[:120]
-            ):
+            if _should_skip_large_kind1(raw):
                 continue
             try:
                 op = orjson.loads(raw)
@@ -456,8 +494,9 @@ def _parse_chat_file(path: str | Path) -> tuple[dict[str, Any], list[dict]]:
     if Path(path).suffix.lower() != ".json":
         return _parse_patch_chat_file(path)
     try:
-        session = orjson.loads(Path(path).read_bytes())
-    except orjson.JSONDecodeError:
+        raw = Path(path).read_bytes().removeprefix(b"\xef\xbb\xbf")
+        session = orjson.loads(raw)
+    except (OSError, orjson.JSONDecodeError):
         session = {}
     if not isinstance(session, dict):
         session = {}
@@ -584,7 +623,7 @@ def _iter_events(
     raws: dict[int, dict] = {}
     calls: dict[str, ToolCall] = {}
     cwd = session.cwd
-    model = ""
+    model_name = ""
 
     def add(rec: MessageRecord, raw: dict) -> None:
         records.append(rec)
@@ -593,6 +632,8 @@ def _iter_events(
 
     with open(path, "rb") as fh:
         for line_no, raw in enumerate(fh, 1):
+            if line_no == 1:
+                raw = raw.removeprefix(b"\xef\xbb\xbf")
             if not raw.strip():
                 continue
             try:
@@ -615,20 +656,24 @@ def _iter_events(
                 ctx = data.get("context")
                 if isinstance(ctx, dict) and isinstance(ctx.get("cwd"), str):
                     cwd = ctx["cwd"]
+                    if cwd and not session.cwd:
+                        session.cwd = cwd
                 selected = data.get("selectedModel")
                 if isinstance(selected, str) and selected:
-                    model = selected
+                    model_name = selected
             elif etype == "session.resume":
                 ctx = data.get("context")
                 if isinstance(ctx, dict) and isinstance(ctx.get("cwd"), str):
                     cwd = ctx["cwd"]
+                    if cwd and not session.cwd:
+                        session.cwd = cwd
                 selected = data.get("selectedModel")
                 if isinstance(selected, str) and selected:
-                    model = selected
+                    model_name = selected
             elif etype == "session.model_change":
                 new_model = data.get("newModel")
                 if isinstance(new_model, str) and new_model:
-                    model = new_model
+                    model_name = new_model
             elif etype == "user.message":
                 content = data.get("content")
                 text = content if isinstance(content, str) else ""
@@ -680,7 +725,7 @@ def _iter_events(
                             locator=locator,
                             subagent=session.subagent,
                             cwd=cwd,
-                            model=str(msg_model) if isinstance(msg_model, str) and msg_model else model,
+                            model=str(msg_model) if isinstance(msg_model, str) and msg_model else model_name,
                         ),
                         ev,
                     )
@@ -704,8 +749,8 @@ def _iter_events(
                     if isinstance(message, str):
                         out = f"error: {message}"
                 if out:
-                    if for_index and TOOL_OUTPUT_CAP:
-                        out = out[:TOOL_OUTPUT_CAP]
+                    if for_index and model.TOOL_OUTPUT_CAP:
+                        out = out[: model.TOOL_OUTPUT_CAP]
                     call.output = out
                     call.result_preview = out[:500]
                 if data.get("success") is False or error:
@@ -732,7 +777,7 @@ class CopilotProvider(Provider):
 
     def _extra_chat_stores(self) -> list[Path]:
         """VS Code workspaceStorage roots when using the built-in ~/.copilot default."""
-        if os.environ.get("SESSIONDEX_COPILOT_DIR"):
+        if os.environ.get("SESSIONDEX_COPILOT_DIR") or os.environ.get("SESSIONDEX_PROVIDERS_DIR"):
             return []
         default_root = default_provider_paths().get("copilot")
         if default_root is None:
@@ -746,6 +791,9 @@ class CopilotProvider(Provider):
         dirs = _vscode_workspace_storage_dirs(home)
         # the ~/.copilot default itself is one of the scanned roots already
         return [d for d in dirs if d.is_dir()]
+
+    def has_storage(self) -> bool:
+        return self.root.exists() or bool(self._extra_chat_stores())
 
     def _chat_files(self) -> list[Path]:
         roots: list[Path] = [self.root] + self._extra_chat_stores()
@@ -787,21 +835,31 @@ class CopilotProvider(Provider):
     def _chat_meta(self, path: Path) -> SessionMeta:
         sid, creation, title = "", 0, ""
         try:
+            file_size = path.stat().st_size
             with open(path, "rb") as fh:
                 prefix = fh.read(_HEADER_BYTES)
                 if b'"sessionId"' not in prefix:
                     fh.seek(0)
-                    prefix = fh.readline()
-            m = _SESSION_ID_RE.search(prefix)
+                    first_line = fh.readline()
+                    if b'"sessionId"' in first_line:
+                        prefix = first_line
+                tail = b""
+                if file_size > _HEADER_BYTES:
+                    fh.seek(max(0, file_size - _TAIL_BYTES))
+                    tail = fh.read(_TAIL_BYTES)
+            sample = prefix + b"\n" + tail if tail else prefix
+            m = _SESSION_ID_RE.search(sample)
             if m:
                 sid = m.group(1).decode("utf-8", "replace")
-            m = _CREATION_RE.search(prefix)
+            m = _CREATION_RE.search(sample)
             if m:
                 creation = int(m.group(1))
-            m = _CUSTOM_TITLE_RE.search(prefix)
-            if m:
+            title_matches = list(_CUSTOM_TITLE_PATCH_RE.finditer(sample))
+            if not title_matches:
+                title_matches = list(_CUSTOM_TITLE_RE.finditer(sample))
+            if title_matches:
                 try:
-                    parsed = orjson.loads(b'"' + m.group(1) + b'"')
+                    parsed = orjson.loads(b'"' + title_matches[-1].group(1) + b'"')
                     if isinstance(parsed, str):
                         title = parsed
                 except orjson.JSONDecodeError:
@@ -850,7 +908,26 @@ class CopilotProvider(Provider):
             meta = self._chat_meta(path)
             existing = by_id.get(meta.session_id)
             if existing is not None:
-                existing.sources.extend(meta.sources)
+                # Each VS Code chat file is a complete conversation; when both
+                # a legacy .json snapshot and a migrated .jsonl patch stream
+                # coexist for the same session, pick the newer authoritative
+                # copy (tie-breaking in favor of .jsonl) to avoid duplicates.
+                new_rank = (meta.last_ts, 1 if path.suffix.lower() == ".jsonl" else 0)
+                old_rank = (
+                    existing.last_ts,
+                    1 if Path(existing.file_path).suffix.lower() == ".jsonl" else 0,
+                )
+                if new_rank > old_rank:
+                    if not meta.title and existing.title:
+                        meta.title = existing.title
+                    if not meta.cwd and existing.cwd:
+                        meta.cwd = existing.cwd
+                    by_id[meta.session_id] = meta
+                else:
+                    if not existing.title and meta.title:
+                        existing.title = meta.title
+                    if not existing.cwd and meta.cwd:
+                        existing.cwd = meta.cwd
                 continue
             by_id[meta.session_id] = meta
         for events in self._state_files():
@@ -868,7 +945,14 @@ class CopilotProvider(Provider):
         if Path(path).name == "events.jsonl" or Path(path).parent.name == "session-state":
             yield from _iter_events(path, session, for_index=for_index, include_raw=include_raw)
             return
-        _meta, requests = _parse_chat_file(path)
+        chat_meta, requests = _parse_chat_file(path)
+        if chat_meta.get("title"):
+            session.title = chat_meta["title"]
+        creation = chat_meta.get("creation")
+        if isinstance(creation, int) and creation and (
+            not session.first_ts or creation < session.first_ts
+        ):
+            session.first_ts = creation
         for request_index, request in enumerate(requests):
             yield from _chat_records(
                 path,

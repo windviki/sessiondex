@@ -183,6 +183,76 @@ def test_kimi_step_protocol_and_incremental_rewind(tmp_path):
     assert provider.read_raw(first.locator)["event"]["type"] == "step.begin"
 
 
+def test_kimi_aborted_step_flushes_and_preserves_model_across_resume(tmp_path):
+    from sessiondex.provider.kimi import KimiProvider
+
+    wire = tmp_path / "agents" / "main" / "wire.jsonl"
+    wire.parent.mkdir(parents=True)
+    meta = SessionMeta(
+        agent="kimi",
+        session_id="kimi-aborted",
+        cwd="C:/work/kimi-v2",
+        file_path=str(wire),
+        sources=[str(wire)],
+    )
+
+    def ev(turn_id: str, line_type: str, **fields) -> dict:
+        return {
+            "type": "context.append_loop_event",
+            "agentId": "main",
+            "time": 1700000001000,
+            "event": {"type": line_type, "turnId": turn_id, **fields},
+        }
+
+    # Turn 1 starts a step with ISO startedAt and never gets step.end (aborted)
+    part1 = [
+        {"type": "profile.bind", "agentId": "main", "modelAlias": "kimi-v2-profile"},
+        {
+            "type": "context.append_message",
+            "agentId": "main",
+            "time": 1700000000000,
+            "message": {"role": "user", "content": "TURN1_USER"},
+        },
+        ev("turn-1", "step.begin", step=1, startedAt="2026-10-22T03:00:01Z"),
+        ev("turn-1", "content.part", step=1, part={"type": "text", "text": "ABORTED_STEP_TEXT"}),
+    ]
+    wire.write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in part1))
+
+    provider = KimiProvider(tmp_path)
+    out1 = []
+    state = provider.scan_source(str(wire), meta, None, out1.append)
+    assert [r.text for r in out1] == ["TURN1_USER"]
+    assert state["rewind_line"] == 3
+    assert state["models"] == {"main": "kimi-v2-profile"}
+
+    # Turn 2 arrives: new user turn + completed step without model on step.end + string tool.result
+    part2 = [
+        {
+            "type": "context.append_message",
+            "agentId": "main",
+            "time": 1700000005000,
+            "message": {"role": "user", "content": "TURN2_USER"},
+        },
+        ev("turn-2", "step.begin", step="step-a"),
+        ev("turn-2", "content.part", step="step-a", part={"type": "text", "text": "TURN2_DONE"}),
+        ev("turn-2", "tool.call", step="step-a", toolCallId="c-str", name="Bash", args={"cmd": "ls"}),
+        ev("turn-2", "tool.result", toolCallId="c-str", result="plain string output"),
+        ev("turn-2", "step.end", step="step-a"),
+    ]
+    with wire.open("ab") as fh:
+        fh.write(b"".join(orjson.dumps(r) + b"\n" for r in part2))
+
+    out2 = []
+    state = provider.scan_source(str(wire), meta, state, out2.append)
+    assert [(r.role, r.text, r.model) for r in out2] == [
+        ("assistant", "ABORTED_STEP_TEXT", "kimi-v2-profile"),
+        ("user", "TURN2_USER", "kimi-v2-profile"),
+        ("assistant", "TURN2_DONE", "kimi-v2-profile"),
+    ]
+    assert out2[2].tools[0].output == "plain string output"
+    assert "rewind_line" not in state
+
+
 def test_dsh_parse(providers, built):
     provider = providers["dsh"]
     meta = provider.discover()[0]

@@ -26,7 +26,10 @@ def file_uri_path(value: Any) -> str:
     except (TypeError, ValueError):
         return ""
     if parts.netloc and parts.netloc.lower() != "localhost":
-        return f"//{parts.netloc}{path}"
+        netloc = unquote(parts.netloc)
+        if len(netloc) == 2 and netloc[0].isalpha() and netloc[1] == ":":
+            return f"{netloc}{path}"
+        return f"//{netloc}{path}"
     if len(path) >= 3 and path[0] == "/" and path[1].isalpha() and path[2] == ":":
         path = path[1:]
     return path
@@ -165,6 +168,10 @@ class Provider(abc.ABC):
         account for the -wal sidecar file."""
         st = Path(path).stat()
         return st.st_size, st.st_mtime_ns
+
+    def has_storage(self) -> bool:
+        """Whether any storage root for this provider exists on disk."""
+        return hasattr(self, "root") and self.root.exists()
 
     def emit_title(self) -> bool:
         return True

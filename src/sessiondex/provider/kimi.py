@@ -60,15 +60,17 @@ def _parse_events(
     for_index: bool,
     include_raw: bool,
     marks: dict[str, int] | None = None,
+    initial_models: dict[str, str] | None = None,
+    out_models: dict[str, str] | None = None,
 ) -> Iterator[MessageRecord | tuple[MessageRecord, dict]]:
     """Buffer one wire.jsonl stream so tool calls can attach to messages."""
     pending: list[MessageRecord] = []
     last_assistant: dict[str, MessageRecord] = {}
     last_call: dict[str, ToolCall] = {}
     raw_by_line: dict[int, dict] = {}
-    current_model: dict[str, str] = {}
-    open_steps: dict[tuple[str, str, int], MessageRecord] = {}
-    step_offsets: dict[tuple[str, str, int], tuple[int, int]] = {}
+    current_model: dict[str, str] = dict(initial_models or {})
+    open_steps: dict[tuple[str, str, str], MessageRecord] = {}
+    step_offsets: dict[tuple[str, str, str], tuple[int, int]] = {}
 
     def flush() -> Iterator[MessageRecord | tuple[MessageRecord, dict]]:
         for rec in pending:
@@ -88,8 +90,24 @@ def _parse_events(
         else:
             marks["rewind_offset"], marks["rewind_line"] = 0, 0
 
-    def step_key(event: dict, agent_id: str) -> tuple[str, str, int]:
-        return agent_id, str(event.get("turnId") or ""), int(event.get("step") or 0)
+    def step_key(event: dict, agent_id: str) -> tuple[str, str, str]:
+        step = event.get("step")
+        return agent_id, str(event.get("turnId") or ""), "" if step is None else str(step)
+
+    def close_agent_steps(agent_id: str, *, keep_turn: str | None = None) -> None:
+        stale = [
+            k
+            for k in open_steps
+            if k[0] == agent_id and (keep_turn is None or k[1] != keep_turn)
+        ]
+        if not stale:
+            return
+        for k in stale:
+            rec = open_steps.pop(k, None)
+            step_offsets.pop(k, None)
+            if rec is not None and (rec.text or rec.reasoning or rec.tools):
+                pending.append(rec)
+        update_rewind()
 
     def start_step(
         event: dict,
@@ -99,6 +117,9 @@ def _parse_events(
         offset: int,
         raw: dict,
     ) -> MessageRecord:
+        turn_id = str(event.get("turnId") or "")
+        if turn_id:
+            close_agent_steps(agent_id, keep_turn=turn_id)
         key = step_key(event, agent_id)
         existing = open_steps.get(key)
         if existing is not None:
@@ -106,7 +127,7 @@ def _parse_events(
         record = MessageRecord(
             agent=agent,
             session_id=session.session_id,
-            ts_ms=int(event.get("startedAt") or 0) or ts,
+            ts_ms=parse_iso_ms(event.get("startedAt")) or ts,
             role="assistant",
             locator={"kind": "jsonl", "path": path, "line": line_no},
             subagent=subagent,
@@ -124,6 +145,8 @@ def _parse_events(
     for line_no, offset, raw in lines:
         if marks is not None:
             marks["end_offset"], marks["end_line"] = offset + len(raw), line_no
+        if line_no == 1:
+            raw = raw.removeprefix(b"\xef\xbb\xbf")
         try:
             rec = orjson.loads(raw)
         except orjson.JSONDecodeError:
@@ -131,7 +154,7 @@ def _parse_events(
         if not isinstance(rec, dict):
             continue
         rtype = rec.get("type")
-        ts = int(rec.get("time") or 0)
+        ts = parse_iso_ms(rec.get("time"))
         agent_id = str(rec.get("agentId") or "main")
 
         if rtype in ("profile.bind", "llm.request"):
@@ -141,15 +164,22 @@ def _parse_events(
             continue
 
         if rtype in ("agent.message.appended", "context.append_message"):
-            envelope = rec.get("message") or {}
+            envelope = rec.get("message")
+            if not isinstance(envelope, dict):
+                continue
             msg = (
-                (envelope.get("message") or {})
+                envelope.get("message")
                 if rtype == "agent.message.appended"
                 else envelope
             )
+            if not isinstance(msg, dict):
+                continue
             role = msg.get("role")
             if role not in ("user", "assistant"):
                 continue
+            if role == "user":
+                # A new user turn settles any earlier step that never got step.end.
+                close_agent_steps(agent_id)
             texts: list[str] = []
             thinks: list[str] = []
             content = msg.get("content")
@@ -183,7 +213,9 @@ def _parse_events(
                 last_assistant[agent_id] = record
 
         elif rtype == "context.append_loop_event":
-            event = rec.get("event") or {}
+            event = rec.get("event")
+            if not isinstance(event, dict):
+                continue
             etype = event.get("type")
             has_step = event.get("turnId") is not None or event.get("step") is not None
             key = step_key(event, agent_id)
@@ -223,14 +255,27 @@ def _parse_events(
                 from .. import model
 
                 call = last_call.get(str(event.get("toolCallId") or ""))
-                result = event.get("result") or {}
-                output = str(result.get("output") or "")
+                result = event.get("result")
+                if isinstance(result, dict):
+                    raw_out = result.get("output")
+                    if raw_out is None and result.get("error"):
+                        raw_out = f"error: {result.get('error')}"
+                    output = str(raw_out or "")
+                    is_err = bool(
+                        result.get("isError") or result.get("is_error") or event.get("isError")
+                    )
+                elif isinstance(result, str):
+                    output = result
+                    is_err = bool(event.get("isError"))
+                else:
+                    output = ""
+                    is_err = bool(event.get("isError"))
                 if for_index and model.TOOL_OUTPUT_CAP:
                     output = output[: model.TOOL_OUTPUT_CAP]
                 if call is not None:
                     call.output = output
                     call.result_preview = output[:500]
-                    if result.get("isError") or result.get("is_error") or event.get("isError"):
+                    if is_err:
                         call.is_error = True
                 else:
                     target = last_assistant.get(agent_id)
@@ -256,6 +301,9 @@ def _parse_events(
                         else:
                             last_assistant[agent_id] = previous
                 update_rewind()
+    if out_models is not None:
+        out_models.clear()
+        out_models.update(current_model)
     if not for_index or marks is None:
         pending.extend(
             rec for rec in open_steps.values() if rec.text or rec.reasoning or rec.tools
@@ -275,7 +323,7 @@ class KimiProvider(Provider):
         out: list[SessionMeta] = []
         for state_file in sorted(sessions_root.glob("*/*/state.json")):
             try:
-                data = orjson.loads(state_file.read_bytes())
+                data = orjson.loads(state_file.read_bytes().removeprefix(b"\xef\xbb\xbf"))
             except (OSError, orjson.JSONDecodeError):
                 continue
             if not isinstance(data, dict):
@@ -322,6 +370,12 @@ class KimiProvider(Provider):
             offset, line_no = int(state.get("rewind_offset", 0)), rewind_line - 1
         subagent = self._subagent_flag(path)
         marks: dict[str, int] = {"end_offset": offset, "end_line": line_no}
+        saved_models = state.get("models")
+        models: dict[str, str] = (
+            {str(k): str(v) for k, v in saved_models.items() if isinstance(v, str) and v}
+            if isinstance(saved_models, dict)
+            else {}
+        )
 
         def line_iter():
             nonlocal line_no
@@ -344,6 +398,8 @@ class KimiProvider(Provider):
             for_index=True,
             include_raw=False,
             marks=marks,
+            initial_models=models,
+            out_models=models,
         ):
             if rec.text or rec.reasoning or rec.tools:
                 emit(rec)
@@ -352,6 +408,7 @@ class KimiProvider(Provider):
             "line": marks["end_line"],
             **({"rewind_offset": marks["rewind_offset"], "rewind_line": marks["rewind_line"]}
                if marks.get("rewind_line") else {}),
+            **({"models": models} if models else {}),
         }
 
     def iter_messages(

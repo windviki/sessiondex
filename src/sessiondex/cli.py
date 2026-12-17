@@ -598,7 +598,7 @@ def _configure_windows_stdio() -> None:
     """Use UTF-8 for JSON, exports, and MCP when Windows agents use pipes."""
     if os.name != "nt":
         return
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
             if not stream.isatty():
                 stream.reconfigure(encoding="utf-8")

@@ -15,7 +15,7 @@ APP_NAME = "sessiondex"
 
 
 def _home() -> Path:
-    return Path(os.environ.get("SESSIONDEX_FAKE_HOME", Path.home()))
+    return Path(os.environ.get("SESSIONDEX_FAKE_HOME", Path.home())).expanduser()
 
 
 @dataclass(frozen=True)
@@ -53,7 +53,7 @@ def default_provider_paths() -> dict[str, Path]:
         "copilot": home / ".copilot",
     }
     if override:  # tests / multi-machine setups: SESSIONDEX_PROVIDERS_DIR=<root>
-        root = Path(override)
+        root = Path(override).expanduser()
         paths = {
             "claude": root / "claude",
             "zcode": root / "zcode" / "db.sqlite",
@@ -94,10 +94,10 @@ def _default_cache_dir(home: Path, platform: str | None = None) -> Path:
     isolated = bool(os.environ.get("SESSIONDEX_FAKE_HOME"))
     if platform.startswith("win"):
         configured = None if isolated else os.environ.get("LOCALAPPDATA")
-        base = Path(configured) if configured else home / "AppData" / "Local"
+        base = Path(configured).expanduser() if configured else home / "AppData" / "Local"
     else:
         configured = None if isolated else os.environ.get("XDG_CACHE_HOME")
-        base = Path(configured) if configured else home / ".cache"
+        base = Path(configured).expanduser() if configured else home / ".cache"
     return base / APP_NAME
 
 

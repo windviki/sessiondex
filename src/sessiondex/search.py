@@ -10,6 +10,18 @@ from . import tokenize
 from .index import Index
 
 _CJK_CHAR = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]")
+_WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:/|//)")
+
+
+def _cwd_sql(cwd: str, col: str) -> tuple[str, str]:
+    """Build a SQLite GLOB predicate for *cwd* normalizing Windows slashes
+    and case (drive/UNC/backslash paths) while keeping POSIX paths exact."""
+    norm = cwd.replace("\\", "/")
+    glob = norm if any(c in norm for c in "*?[") else norm + "*"
+    col_norm = f"replace({col}, '\\', '/')"
+    if "\\" in cwd or _WIN_PATH_RE.match(norm):
+        return f"lower({col_norm}) GLOB ?", glob.lower()
+    return f"{col_norm} GLOB ?", glob
 
 
 def has_cjk(s: str) -> bool:
@@ -118,12 +130,12 @@ class Filters:
             else:
                 where.append(
                     f"EXISTS (SELECT 1 FROM json_each({msg_alias}.tools) je"
-                    f" WHERE lower(je.value->>'name') IN ({marks}))"
+                    f" WHERE lower(json_extract(je.value, '$.name')) IN ({marks}))"
                 )
             params.extend(t.lower() for t in self.tools)
         if self.cwd:
-            glob = self.cwd if any(c in self.cwd for c in "*?[") else self.cwd + "*"
-            where.append(f"{sess_alias}.cwd GLOB ?")
+            clause, glob = _cwd_sql(self.cwd, f"{sess_alias}.cwd")
+            where.append(clause)
             params.append(glob)
         if self.session_id:
             where.append(f"{sess_alias}.session_id = ?")
@@ -541,8 +553,8 @@ def list_models(
         where.append(f"m.agent IN ({','.join('?' * len(agents))})")
         params.extend(agents)
     if cwd:
-        glob = cwd if any(c in cwd for c in "*?[") else cwd + "*"
-        where.append("s.cwd GLOB ?")
+        clause, glob = _cwd_sql(cwd, "s.cwd")
+        where.append(clause)
         params.append(glob)
     if ts_from is not None:
         where.append("m.ts_ms >= ?")
@@ -609,9 +621,9 @@ def list_tools(idx: Index, agent: str | None = None) -> list[dict]:
     where, params = ("m.agent = ?", [ag]) if ag else ("1=1", [])
     rows = idx.conn.execute(
         f"""
-        SELECT je.value->>'name' AS name, COUNT(*) AS n
+        SELECT json_extract(je.value, '$.name') AS name, COUNT(*) AS n
         FROM messages m, json_each(m.tools) je
-        WHERE {where} AND je.value->>'name' IS NOT NULL
+        WHERE {where} AND json_extract(je.value, '$.name') IS NOT NULL
         GROUP BY name ORDER BY n DESC LIMIT 500
         """,
         params,

@@ -301,3 +301,9 @@ def test_skill_copies_stay_in_sync():
         / "skills" / "search-sessions" / "SKILL.md"
     )
     assert src.read_bytes() == plugin.read_bytes()
+    manifest = json.loads(
+        (root / "integrations" / "antigravity" / "plugin" / "plugin.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert manifest["version"] == __version__

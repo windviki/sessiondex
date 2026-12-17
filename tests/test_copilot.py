@@ -362,3 +362,181 @@ def test_no_storage(tmp_path):
     from sessiondex.provider.copilot import CopilotProvider
 
     assert CopilotProvider(tmp_path / "nowhere").discover() == []
+
+
+def test_copilot_deduplicates_coexisting_json_and_jsonl_sessions(tmp_path):
+    from sessiondex.provider.copilot import CopilotProvider
+
+    sid = "dup-session-id"
+    chat_dir = tmp_path / "workspaceStorage" / "abc" / "chatSessions"
+    chat_dir.mkdir(parents=True)
+    old_json = chat_dir / f"{sid}.json"
+    new_jsonl = chat_dir / f"{sid}.jsonl"
+
+    old_json.write_bytes(orjson.dumps({
+        "version": 3,
+        "sessionId": sid,
+        "creationDate": 1000,
+        "customTitle": "Snapshot Title",
+        "requests": [{
+            "requestId": "r1",
+            "timestamp": 1000,
+            "message": {"text": "DEDUPMARKER old"},
+            "response": [{"value": "old answer"}],
+        }],
+    }))
+    new_jsonl.write_bytes(orjson.dumps({
+        "kind": 0,
+        "v": {
+            "version": 3,
+            "sessionId": sid,
+            "creationDate": 1000,
+            "requests": [{
+                "requestId": "r1",
+                "timestamp": 1000,
+                "message": {"text": "DEDUPMARKER new"},
+                "response": [{"value": "new answer"}],
+            }],
+        },
+    }) + b"\n")
+    now = time.time_ns()
+    os.utime(old_json, ns=(now - 10_000_000_000, now - 10_000_000_000))
+    os.utime(new_jsonl, ns=(now, now))
+
+    provider = CopilotProvider(tmp_path)
+    metas = provider.discover()
+    assert len(metas) == 1
+    assert metas[0].sources == [str(new_jsonl)]
+    assert metas[0].title == "Snapshot Title"
+
+    index = Index(tmp_path / "index.sqlite")
+    try:
+        scan(index, providers={"copilot": provider})
+        hits = search_mod.search_messages(index, "DEDUPMARKER")
+        assert hits["total"] == 1
+        assert hits["items"][0]["text"] == "DEDUPMARKER new"
+    finally:
+        index.close()
+
+
+def test_copilot_custom_title_patch_large_kind1_and_bom_snapshot(tmp_path):
+    from sessiondex.provider.copilot import CopilotProvider
+
+    chat_dir = tmp_path / "workspaceStorage" / "abc" / "chatSessions"
+    chat_dir.mkdir(parents=True)
+
+    # 1. JSONL with kind=1 customTitle patch, >100KB kind=1 response update, and >100KB result noise
+    sid1 = "patched-title-session"
+    jsonl_path = chat_dir / f"{sid1}.jsonl"
+    big_output = "X" * 105_000 + " LARGEKIND1MARKER"
+    big_result_noise = "Y" * 105_000 + " IGNOREDRESULTNOISE"
+    lines = [
+        {
+            "kind": 0,
+            "v": {
+                "version": 3,
+                "sessionId": sid1,
+                "creationDate": 1000,
+                "requests": [{
+                    "requestId": "r1",
+                    "timestamp": 1000,
+                    "message": {"text": "first prompt"},
+                    "response": [{"value": "placeholder"}],
+                }],
+            },
+        },
+        {"kind": 1, "k": ["requests", 0, "response", 0], "v": {"value": big_output}},
+        {"kind": 1, "k": ["requests", 0, "result"], "v": {"metadata": big_result_noise}},
+        {"kind": 1, "k": ["customTitle"], "v": "动态补丁标题"},
+    ]
+    jsonl_path.write_bytes(b"\xef\xbb\xbf" + b"".join(orjson.dumps(x) + b"\n" for x in lines))
+
+    # 2. >256KB JSON snapshot with UTF-8 BOM and customTitle near the end
+    sid2 = "bom-large-snapshot"
+    json_path = chat_dir / f"{sid2}.json"
+    filler = "Z" * 300_000
+    json_path.write_bytes(b"\xef\xbb\xbf" + orjson.dumps({
+        "version": 3,
+        "requests": [{
+            "requestId": "r1",
+            "timestamp": 2000,
+            "message": {"text": filler + " BOMMARKER"},
+            "response": [{"value": "ok"}],
+        }],
+        "sessionId": sid2,
+        "creationDate": 2000,
+        "customTitle": "末尾快照标题",
+    }))
+
+    provider = CopilotProvider(tmp_path)
+    metas = {m.session_id: m for m in provider.discover()}
+    assert metas[sid1].title == "动态补丁标题"
+    assert metas[sid2].title == "末尾快照标题"
+
+    index = Index(tmp_path / "index.sqlite")
+    try:
+        scan(index, providers={"copilot": provider})
+        assert index.get_session("copilot", sid1)["title"] == "动态补丁标题"
+        assert index.get_session("copilot", sid2)["title"] == "末尾快照标题"
+        assert search_mod.search_messages(index, "LARGEKIND1MARKER")["total"] == 1
+        assert search_mod.search_messages(index, "IGNOREDRESULTNOISE")["total"] == 0
+        assert search_mod.search_messages(index, "BOMMARKER")["total"] == 1
+    finally:
+        index.close()
+
+
+def test_copilot_events_deep_snippet_cwd_enrichment_and_dynamic_cap(tmp_path, monkeypatch):
+    from sessiondex import model
+    from sessiondex.provider.copilot import CopilotProvider
+
+    sid = "state-deep-session"
+    ev = tmp_path / "session-state" / sid / "events.jsonl"
+    ev.parent.mkdir(parents=True)
+    long_output = "head\n" + ("a" * 1600) + "\nDEEPSTATE99 tail"
+    records = [
+        {
+            "type": "session.start",
+            "timestamp": "2026-10-23T10:00:00.000Z",
+            "data": {
+                "sessionId": sid,
+                "selectedModel": "copilot-cli-model",
+                "context": {"cwd": r"C:\work\CopilotCLI"},
+            },
+        },
+        {
+            "type": "assistant.message",
+            "timestamp": "2026-10-23T10:00:02.000Z",
+            "data": {
+                "content": "running tool",
+                "toolRequests": [{"toolCallId": "c1", "name": "bash", "arguments": {"cmd": "ls"}}],
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": "2026-10-23T10:00:03.000Z",
+            "data": {
+                "toolCallId": "c1",
+                "success": True,
+                "result": {"content": long_output},
+            },
+        },
+    ]
+    ev.write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in records))
+
+    provider = CopilotProvider(tmp_path)
+    index = Index(tmp_path / "index.sqlite")
+    try:
+        scan(index, providers={"copilot": provider})
+        # cwd enriched from session.start even without workspace.yaml
+        assert index.get_session("copilot", sid)["cwd"] == r"C:\work\CopilotCLI"
+        # deep hit past 1000-char preview regenerates highlighted snippet from events.jsonl
+        hits = search_mod.search_messages(index, "DEEPSTATE99", cwd="C:/work/copilotcli")
+        assert hits["total"] == 1
+        assert "<mark>DEEPSTATE99</mark>" in hits["items"][0]["snippet"]
+    finally:
+        index.close()
+
+    # model.TOOL_OUTPUT_CAP is read dynamically
+    monkeypatch.setattr(model, "TOOL_OUTPUT_CAP", 12)
+    out = _collect(provider, _meta(provider, sid))
+    assert len(out[0].tools[0].output) == 12

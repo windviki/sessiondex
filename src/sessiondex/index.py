@@ -176,11 +176,12 @@ class Index:
             cur = self.conn.execute(
                 """
                 INSERT INTO message_tools(message_id, agent, tool_name, tool_lower)
-                SELECT m.id, m.agent, je.value->>'name', lower(je.value->>'name')
+                SELECT m.id, m.agent, json_extract(je.value, '$.name'),
+                       lower(json_extract(je.value, '$.name'))
                 FROM messages m, json_each(m.tools) je
                 WHERE m.tools <> '[]'
-                  AND je.value->>'name' IS NOT NULL
-                  AND je.value->>'name' <> ''
+                  AND json_extract(je.value, '$.name') IS NOT NULL
+                  AND json_extract(je.value, '$.name') <> ''
                 """
             )
             self.set_meta("tools_indexed", "1")

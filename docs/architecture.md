@@ -11,8 +11,9 @@
  ~/.dsh/...     ───► │    dsh          │         sources           │
  ~/.qoder-cn/…  ───► │    qoder        │                            │
  ~/.local/...   ───► │    opencode     │                            │
- ~/.gemini/…    ───► │    antigravity  ▼                            │
-                     │              search ◄─── CLI / REST / MCP   │
+ ~/.gemini/…    ───► │    antigravity  │                            │
+ VS Code /      ───► │    copilot      ▼                            │
+ ~/.copilot/…        │              search ◄─── CLI / REST / MCP   │
                      │                 │                           │
                      │               reader ───► original records  │
                      └────────────────────────────────────────────┘
@@ -52,7 +53,9 @@ Two shared bases avoid duplication: `claude_style.py` (claude + qoder) and
 session/message/part schema). Kimi needs its own buffered parser to support
 both legacy message events and step-grouped assistant messages; dsh needs
 zstd stream decompression (multi-frame aware, with a
-bounded LRU cache of decompressed lines).
+bounded LRU cache of decompressed lines); Copilot replays VS Code
+`chatSessions` patch streams / JSON snapshots alongside `~/.copilot/session-state`
+event logs.
 
 SQLite databases are opened `mode=ro` with a `sqlite_master` + `message`
 sanity probe; on `DatabaseError` (stale WAL needing recovery) a snapshot of
@@ -83,7 +86,7 @@ SQLite schema:
 - `message_tools(message_id, agent, tool_name, tool_lower)` — auxiliary lookup
   table indexed on `(tool_lower, message_id)` and `(agent, tool_name)` so
   `tools` listing and `--tool` filters run in milliseconds instead of scanning
-  wide JSON blobs. Backfilled in-place on `scan` for existing v3 indexes.
+  wide JSON blobs. Backfilled in-place on `scan` when missing.
 - `messages_fts` — **contentless** FTS5 table (`content=''`, `unicode61`)
   with four columns (`text`, `reasoning`,
   `tools`, `outputs`) fed *full* pre-tokenized streams. Contentless means only
@@ -142,7 +145,8 @@ snippet.
 
 ### 6. Reader & Exporter (`reader.py`, `exporter.py`)
 
-Takes a locator (`{kind: jsonl|jsonl_zst|sqlite, path|line|db|message_id}`)
+Takes a locator (`{kind: jsonl|jsonl_zst|sqlite|copilot_chat|copilot_events,
+path|line|db|message_id|request_index}`)
 or a session id (exact, unambiguous prefix/suffix, or `agent=auto`) and reads
 the **full original** records via the provider — preserving untruncated text,
 thinking, tool inputs, and tool outputs when reading on demand.

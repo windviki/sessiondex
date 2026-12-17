@@ -1,8 +1,6 @@
 """Provider registry: agent name -> adapter instance."""
 from __future__ import annotations
 
-from pathlib import Path
-
 from ..config import Config, default_provider_paths, load_config
 from .antigravity import AntigravityProvider
 from .base import Provider
@@ -36,12 +34,16 @@ def build_providers(
         if only and agent not in only:
             continue
         path = paths.get(agent)
-        if path is None or not Path(path).exists():
+        if path is None:
             continue
-        if agent in ("zcode", "opencode"):
-            out[agent] = cls(path, cache_dir=(cfg.cache_dir if cfg else None))
-        else:
-            out[agent] = cls(path)
+        provider = (
+            cls(path, cache_dir=(cfg.cache_dir if cfg else None))
+            if agent in ("zcode", "opencode")
+            else cls(path)
+        )
+        if not provider.has_storage():
+            continue
+        out[agent] = provider
     return out
 
 

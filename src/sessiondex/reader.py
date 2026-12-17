@@ -276,16 +276,15 @@ def context_text(
     *locator* (the hit message plus, for JSONL agents, the records right
     after it — where tool outputs live). Used to regenerate snippets for
     hits that fall outside the stored excerpts."""
-    provider = provider_for(agent)
     kind = locator.get("kind")
     out: list[str] = []
     budget = [max_chars]
-    if kind in ("jsonl", "jsonl_zst"):
+    if kind in ("jsonl", "jsonl_zst", "copilot_events"):
         import orjson
 
         path = locator["path"]
         start = int(locator.get("line", 0))
-        if kind == "jsonl":
+        if kind in ("jsonl", "copilot_events"):
             with open(path, "rb") as fh:
                 for idx, raw in enumerate(fh, start=1):
                     if idx < start:

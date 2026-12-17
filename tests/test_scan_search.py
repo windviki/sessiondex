@@ -262,7 +262,7 @@ def test_sessions_keep_timestamps_without_messages(cfg, tmp_path):
         "id": "session_empty1", "cwd": "/home/user/empty",
         "createdAt": 1700000000000, "updatedAt": 1700000600000,
         "agents": {"main": {"type": "main"}},
-    }).decode())
+    }).decode(), encoding="utf-8")
     # wire.jsonl with only a metadata line -> nothing indexable
     (sess_dir / "agents" / "main" / "wire.jsonl").write_bytes(
         _oj.dumps({"type": "metadata", "created_at": 1700000000000}) + b"\n"

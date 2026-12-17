@@ -34,9 +34,11 @@ agent-specific copies:
 ```powershell
 $src = 'integrations\skills\search-sessions\SKILL.md'
 $roots = @(
+  "$HOME\.zcode\skills",
   "$HOME\.claude\skills",
   "$HOME\.kimi-code\skills",
   "$HOME\.config\opencode\skills",
+  "$HOME\.dsh\skills",
   "$HOME\.copilot\skills",
   "$HOME\.agents\skills"
 )

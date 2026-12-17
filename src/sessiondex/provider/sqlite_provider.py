@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any, Callable, Iterator
 
 import orjson
@@ -28,36 +28,56 @@ from ..model import MessageRecord, SessionMeta, ToolCall
 from .base import Provider, summarize_input
 
 
-def sqlite_readonly_uri(db_path: Path) -> str:
+def sqlite_readonly_uri(db_path: Path | PurePath) -> str:
     """Return a correctly quoted SQLite URI for native and UNC paths."""
-    return f"{db_path.resolve().as_uri()}?mode=ro"
+    target: Path | PurePath = db_path.resolve() if isinstance(db_path, Path) else db_path
+    raw = str(target)
+    if raw.startswith("\\\\?\\UNC\\"):
+        target = PureWindowsPath("\\\\" + raw[8:])
+    elif raw.startswith("\\\\?\\"):
+        target = PureWindowsPath(raw[4:])
+    uri = target.as_uri()
+    # SQLite rejects non-empty URI authorities (e.g. file://server/share/...);
+    # UNC paths must use an empty authority (file:////server/share/...).
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        uri = "file:////" + uri[len("file://") :]
+    return f"{uri}?mode=ro"
 
 
 def connect_readonly(db_path: Path, cache_dir: Path | None = None) -> sqlite3.Connection:
     """Open *db_path* read-only, falling back to a recovered snapshot copy."""
-    conn = sqlite3.connect(sqlite_readonly_uri(db_path), uri=True, timeout=5)
-    conn.row_factory = sqlite3.Row
+    conn: sqlite3.Connection | None = None
     try:
+        conn = sqlite3.connect(sqlite_readonly_uri(db_path), uri=True, timeout=5)
+        conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=3000")
         conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
         conn.execute("SELECT rowid FROM message LIMIT 1").fetchall()
         return conn
     except sqlite3.DatabaseError:
-        conn.close()
-    if cache_dir is None:
-        raise
+        if conn is not None:
+            conn.close()
+        if cache_dir is None:
+            raise
     return _open_snapshot(db_path, cache_dir)
 
 
 def _open_snapshot(db_path: Path, cache_dir: Path) -> sqlite3.Connection:
-    snap_dir = cache_dir / "snapshots" / f"{db_path.stem}-{int(db_path.stat().st_mtime)}"
+    st = db_path.stat()
+    wal = db_path.with_name(db_path.name + "-wal")
+    stamp = st.st_mtime_ns
+    wal_size = 0
+    if wal.is_file():
+        wst = wal.stat()
+        stamp = max(stamp, wst.st_mtime_ns)
+        wal_size = wst.st_size
+    snap_dir = cache_dir / "snapshots" / f"{db_path.stem}-{stamp}-{wal_size}"
     snap_dir.mkdir(parents=True, exist_ok=True)
     target = snap_dir / db_path.name
     if not target.exists():
         shutil.copy2(db_path, target)
-    wal = db_path.with_name(db_path.name + "-wal")
-    if wal.is_file():
-        shutil.copy2(wal, target.with_name(target.name + "-wal"))
+        if wal.is_file():
+            shutil.copy2(wal, target.with_name(target.name + "-wal"))
     conn = sqlite3.connect(str(target), timeout=5)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=3000")

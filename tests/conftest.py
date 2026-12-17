@@ -241,7 +241,7 @@ def build_kimi(root: Path) -> dict:
         },
     }
     (sess_dir / "state.json").parent.mkdir(parents=True, exist_ok=True)
-    (sess_dir / "state.json").write_text(json.dumps(state))
+    (sess_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
     wire = [
         {"type": "metadata", "protocol_version": "1.5", "created_at": T0},
         {
@@ -617,7 +617,7 @@ def build_antigravity(root: Path) -> dict:
     )
     annotations = base / "annotations"
     annotations.mkdir(parents=True, exist_ok=True)
-    (annotations / f"{sid}.pbtxt").write_text('title:"Coverage Review (annotation)"\n')
+    (annotations / f"{sid}.pbtxt").write_text('title:"Coverage Review (annotation)"\n', encoding="utf-8")
     # the database the CLI streams a conversation from
     for conv in (sid, judge):
         db = base / "conversations" / f"{conv}.db"
