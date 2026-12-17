@@ -3,8 +3,8 @@
 [English](README.md)
 
 **本地 AI 编程 Agent 会话历史的全文索引与检索服务** —— Claude Code、ZCode、
-Kimi Code、dsh（DeepSeek）、Qoder、OpenCode、Antigravity（`agy`）七家会话，
-一个索引统一检索。
+Kimi Code、dsh（DeepSeek）、Qoder、OpenCode、Antigravity（`agy`）、
+VS Code Copilot 八家会话，一个索引统一检索。
 
 ```bash
 # 「搜索 zcode 今天含有 ch011 的会话」
@@ -19,8 +19,8 @@ sessiondex export zcode <前缀或完整ID> -P dialogue -o /tmp/chat.md # 标准
 
 ## 解决什么问题
 
-每个 CLI agent 都用自己的格式在本地落盘会话记录（JSONL、事件流、zstd 压缩
-JSONL、SQLite……共七种）。想找「上周二那次对话」，只能手工 grep 几百 MB 的
+每个 CLI agent 都用自己的格式在本地落盘会话记录（JSONL、补丁流、事件流、zstd
+压缩 JSONL、SQLite……共八种）。想找「上周二那次对话」，只能手工 grep 几百 MB 的
 文件，或在选择器里翻半天。sessiondex 在这些存储之上建一层**紧凑、增量、中文
 友好的全文索引**，并通过 CLI、REST API 和 MCP 工具暴露出来 —— 任何 agent 都
 能直接调用，而不必自己去扫目录。
@@ -54,8 +54,9 @@ sessiondex 是**索引层，不是数据湖**：
 | qoder | `~/.qoder-cn/projects/**.jsonl` | Claude 风格 JSONL |
 | opencode | `~/.local/share/opencode/opencode.db` | session/message/part 三表 SQLite |
 | antigravity | `~/.gemini/antigravity-cli/brain/**/transcript_full.jsonl` | 每会话一个步骤 JSONL；`judge` 子 agent 是独立会话 |
+| copilot | VS Code `User/workspaceStorage/*/chatSessions/*.jsonl` + `~/.copilot/session-state/*/events.jsonl` | 补丁流 JSONL（requests → 用户消息 + 助手响应项/工具）；agent-host 事件 JSONL |
 
-所有路径可用环境变量覆盖（`SESSIONDEX_<AGENT>_DIR` 等）。七种格式的字段级
+所有路径可用环境变量覆盖（`SESSIONDEX_<AGENT>_DIR` 等）。八种格式的字段级
 逆向结论见 [docs/data-formats.md](docs/data-formats.md)。
 
 ## 快速开始
@@ -138,11 +139,11 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
 - **MCP server** —— stdio（`sessiondex mcp`，零常驻）或 streamable-HTTP
   （`serve` 时挂载在 `/mcp`）。8 个工具：`search_sessions`、`list_sessions`、
   `get_session_messages`、`export_session`、`list_agents`、`list_tools`、
-  `list_models`、`refresh_index`。七个 agent 的注册片段见
+  `list_models`、`refresh_index`。八个 agent 的注册片段见
   [integrations/mcp.md](integrations/mcp.md)。
 - **Agent skill 与插件** —— 自然语言→参数映射与导出工作流指南
   （[integrations/skills/search-sessions/SKILL.md](integrations/skills/search-sessions/SKILL.md)），
-  可装进全部七个 agent 的 skill 目录（安装矩阵见 [integrations/skills.md](integrations/skills.md)），
+  可装进全部八个 agent 的 skill 目录（安装矩阵见 [integrations/skills.md](integrations/skills.md)），
   并提供原生 Antigravity（`agy`）插件包
   （[integrations/antigravity/plugin](integrations/antigravity/README.md)）。
 
@@ -166,7 +167,7 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
 
 ```bash
 uv pip install -e '.[dev]'
-pytest               # 100+ 测试，七种格式全部用合成 fixture
+pytest               # 100+ 测试，八种格式全部用合成 fixture
 ```
 
 测试为每种 agent 格式构造微型假会话库 —— 不需要也不会提交任何真实会话数据。

@@ -25,10 +25,10 @@ def _q(idx, q, **kw):
 
 def test_scan_indexes_all_agents(idx):
     stats = idx.stats()
-    assert stats["sessions"] >= 7
+    assert stats["sessions"] >= 8
     by_agent = {a["agent"]: a for a in stats["agents"]}
     assert set(by_agent) == {"claude", "zcode", "kimi", "dsh", "qoder", "opencode",
-                            "antigravity"}
+                            "antigravity", "copilot"}
     assert all(a["messages"] > 0 for a in by_agent.values())
 
 
@@ -202,7 +202,8 @@ def test_sessions_level_search(idx):
 def test_list_agents_and_tools(idx):
     agents = search_mod.list_agents(idx)
     assert {a["agent"] for a in agents} == {
-        "claude", "zcode", "kimi", "dsh", "qoder", "opencode", "antigravity"
+        "claude", "zcode", "kimi", "dsh", "qoder", "opencode", "antigravity",
+        "copilot"
     }
     tools = {t["tool"]: t["count"] for t in search_mod.list_tools(idx)}
     assert tools["Bash"] >= 2  # claude + kimi

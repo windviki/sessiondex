@@ -2,8 +2,8 @@
 name: search-sessions
 description: >-
   Search, inspect, and export past AI agent session histories (claude / zcode /
-  kimi / dsh / qoder / opencode / antigravity) by keyword, agent kind, date
-  range, role, tool type, model, or working directory via the local sessiondex
+  kimi / dsh / qoder / opencode / antigravity / copilot) by keyword, agent kind,
+  date range, role, tool type, model, or working directory via the local sessiondex
   index. Use whenever the user asks to find, locate, recall, inspect, or export
   a previous conversation or session — e.g. "搜索 zcode 今天含有 ch011 的会话",
   "find the session where we fixed the login bug", "上次关于部署的对话是哪次",
@@ -51,7 +51,8 @@ freely (AND). Only include filters the user actually asked for.
 | "qoder 的" | `qoder` |
 | "opencode / open code 的" | `opencode` |
 | "antigravity / agy 的" | `antigravity` |
-| "所有 agent 都搜" / not mentioned | omit the filter (searches all seven) |
+| "copilot / vs code copilot / copilot chat 的" | `copilot` |
+| "所有 agent 都搜" / not mentioned | omit the filter (searches all eight) |
 | "claude 和 zcode 一起搜" | `--agent claude,zcode` (or repeatable `--agent`) |
 
 ### Date / time range (`--from` / `--to`, inclusive, local timezone)

@@ -103,6 +103,47 @@ install `integrations/skills/search-sessions/SKILL.md` into
 `~/.dsh/skills/` and/or `~/.agents/skills/` (both are scanned). See
 [skills.md](skills.md) for the full per-agent install matrix.
 
+## VS Code Copilot
+
+VS Code's user-level MCP config is `~/Library/Application Support/Code/User/mcp.json`
+(macOS; `~/.config/Code/User/mcp.json` on Linux), under the top-level
+`"servers"` key:
+
+```json
+{
+  "servers": {
+    "sessiondex": {
+      "type": "stdio",
+      "command": "<SESSIONDEX>",
+      "args": ["mcp"]
+    }
+  },
+  "inputs": []
+}
+```
+
+The Copilot agent host / CLI reads `~/.copilot/mcp-config.json` (top-level
+`"mcpServers"`):
+
+```json
+{
+  "mcpServers": {
+    "sessiondex": {
+      "type": "stdio",
+      "command": "<SESSIONDEX>",
+      "args": ["mcp"],
+      "tools": ["*"]
+    }
+  }
+}
+```
+
+Copilot loads agent skills from `~/.agents/skills/` (and workspace
+`.github/skills/`); install `integrations/skills/search-sessions/SKILL.md`
+there for natural-language search/export without MCP. sessiondex indexes
+VS Code Copilot Chat sessions (`workspaceStorage/*/chatSessions/*.jsonl`)
+and Copilot session-state event logs under `agent=copilot`.
+
 ## Antigravity (`agy`)
 
 Antigravity supports native plugins that bundle both the stdio MCP server and

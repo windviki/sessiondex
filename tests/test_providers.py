@@ -27,7 +27,7 @@ def _collect(provider, session):
 
 def test_all_providers_discovered(providers):
     assert set(providers) == {"claude", "zcode", "kimi", "dsh", "qoder", "opencode",
-                            "antigravity"}
+                            "antigravity", "copilot"}
     for name, provider in providers.items():
         sessions = provider.discover()
         assert sessions, f"{name} found no sessions"

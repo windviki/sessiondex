@@ -1,0 +1,227 @@
+"""VS Code Copilot Chat + Copilot session-state provider tests."""
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+
+import orjson
+import pytest
+
+from sessiondex import reader, search as search_mod
+from sessiondex.exporter import export_session
+from sessiondex.index import Index
+from sessiondex.provider import build_providers
+from sessiondex.scanner import scan
+
+
+@pytest.fixture()
+def provider(cfg, built):
+    return build_providers(cfg, only=["copilot"])["copilot"]
+
+
+@pytest.fixture()
+def idx(cfg, built):
+    index = Index(cfg.index_path)
+    scan(index, cfg=cfg, providers=build_providers(cfg, only=["copilot"]))
+    yield index
+    index.close()
+
+
+def _meta(provider, session_id):
+    return next(m for m in provider.discover() if m.session_id == session_id)
+
+
+def _collect(provider, meta):
+    out = []
+    provider.scan_source(meta.sources[0], meta, None, out.append)
+    return out
+
+
+# -- discovery -----------------------------------------------------------------
+
+
+def test_discover_chat_and_state_sessions(provider, built):
+    cp = built["copilot"]
+    metas = {m.session_id: m for m in provider.discover()}
+    assert set(metas) == {cp["session_id"], cp["state_session_id"]}
+    chat = metas[cp["session_id"]]
+    assert chat.title == "Copilot 配置检查"
+    assert chat.cwd == cp["cwd"]
+    assert chat.file_path == cp["chat"]
+    assert chat.subagent is False and chat.sources == [cp["chat"]]
+
+    state = metas[cp["state_session_id"]]
+    assert state.title == "Copilot state session"
+    assert state.cwd == cp["state_cwd"]
+    assert state.file_path == cp["state_events"]
+
+
+# -- chatSessions parsing --------------------------------------------------------
+
+
+def test_parse_chat_patches(provider, built):
+    cp = built["copilot"]
+    meta = _meta(provider, cp["session_id"])
+    out = _collect(provider, meta)
+    assert [m.role for m in out] == ["user", "assistant", "user", "assistant"]
+    user1, assistant1, user2, assistant2 = out
+
+    assert user1.text == "检查 copilotmarker 配置"
+    assert user1.cwd == cp["cwd"]
+    assert user1.locator["kind"] == "copilot_chat"
+    assert user1.locator["request_index"] == 0 and user1.locator["role"] == "user"
+
+    # thinking deduped by id (empty continuation ignored)
+    assert assistant1.reasoning == "先看配置文件\n现在总结"
+    # streamed text chunks joined; the second request stays separate
+    assert "我先检查 copilotmarker 的配置。" in assistant1.text
+    assert "COPILOTTEXT" in assistant1.text
+    assert assistant1.model == "copilot-test-model"
+    assert assistant1.locator["line"] != user1.locator["line"]
+
+    # call_c2 appears twice (in-progress + completed): merged into one tool
+    tool_names = [t.name for t in assistant1.tools]
+    assert tool_names == ["copilot_readFile", "run_in_terminal"]
+    terminal = assistant1.tools[1]
+    assert terminal.call_id == "call_c2"
+    assert terminal.input_summary == "pytest copilotmarker"
+    assert "COPILOTOUT 3 passed" in terminal.output
+    assert terminal.is_error is False
+    read_file = assistant1.tools[0]
+    assert "settings.json" in read_file.input_summary
+
+    # request appended later through kind=2 k=["requests"]
+    assert user2.text == "第二个问题 secondprompt"
+    assert assistant2.text == "第二轮的回复 SECONDTEXT"
+    assert assistant2.tools[0].name == "runSubagent"
+    assert assistant2.tools[0].input_summary == "检查 subagent marker"
+
+
+def test_chat_raw_round_trip(provider, built):
+    cp = built["copilot"]
+    meta = _meta(provider, cp["session_id"])
+    out = _collect(provider, meta)
+    raw = provider.read_raw(out[0].locator)
+    assert raw["requestId"] == "request_1"
+    assert raw["message"]["text"] == "检查 copilotmarker 配置"
+    assert provider.read_raw(out[2].locator)["requestId"] == "request_2"
+    with pytest.raises(KeyError):
+        provider.read_raw({**out[0].locator, "request_index": 99})
+
+
+def test_chat_iter_messages_full_inputs(provider, built):
+    cp = built["copilot"]
+    meta = _meta(provider, cp["session_id"])
+    recs = list(provider.iter_messages(meta))
+    assistant = recs[1]
+    terminal = assistant.tools[1]
+    assert terminal.input == {"command": "pytest copilotmarker", "cwd": cp["cwd"]}
+    assert "COPILOTOUT" in terminal.output
+
+
+# -- session-state events parsing -------------------------------------------------
+
+
+def test_parse_state_events(provider, built):
+    cp = built["copilot"]
+    meta = _meta(provider, cp["state_session_id"])
+    out = _collect(provider, meta)
+    assert [m.role for m in out] == ["user", "assistant", "assistant"]
+    user, tool_step, final = out
+    # transformedContent (system-reminder noise) is not indexed: content only
+    assert user.text == "检查 stateeventsmarker 配置"
+    assert user.cwd == cp["state_cwd"]
+    assert tool_step.reasoning == "STATE_THINK"
+    assert tool_step.model == "copilot-state-model"
+    assert tool_step.tools[0].name == "view"
+    assert "a.py" in tool_step.tools[0].input_summary
+    assert tool_step.tools[0].output == "STATEOUT file content"
+    assert final.text == "STATE_FINAL 完成"
+    raw = provider.read_raw(user.locator)
+    assert raw["type"] == "user.message"
+
+
+# -- index / search / export -----------------------------------------------------
+
+
+def test_index_search_and_export(idx, built, cfg):
+    cp = built["copilot"]
+    hits = search_mod.search_messages(idx, "copilotmarker", agents=["copilot"])
+    assert hits["total"] >= 1
+    assert {h["role"] for h in hits["items"]} == {"user", "assistant"}
+    assert all(h["agent"] == "copilot" for h in hits["items"])
+
+    # tool output is indexed by default and filterable by tool name
+    out_hits = search_mod.search_messages(
+        idx, "COPILOTOUT", agents=["copilot"], fields=["outputs"]
+    )
+    assert out_hits["total"] == 1
+    by_tool = search_mod.search_messages(idx, None, tools=["run_in_terminal"])
+    assert {h["session"]["session_id"] for h in by_tool["items"]} == {cp["session_id"]}
+
+    # state-state session is searchable too, with cwd filter and model
+    state_hits = search_mod.search_messages(
+        idx, "stateeventsmarker", agents=["copilot"]
+    )
+    assert state_hits["total"] >= 1
+    assert state_hits["items"][0]["session"]["cwd"] == cp["state_cwd"]
+    assert any(
+        m["model"] == "copilot-state-model"
+        for m in search_mod.list_models(idx, agents=["copilot"])
+    )
+
+    detail = reader.session_messages(idx, "copilot", cp["session_id"])
+    assert detail is not None and detail["total"] == 4
+    assert detail["session"]["title"] == "Copilot 配置检查"
+
+    # full export carries untruncated tool input/output
+    full = export_session(
+        idx, "copilot", cp["session_id"], fmt="json", parts="full", cfg=cfg
+    )
+    assert full is not None
+    tool = next(
+        t
+        for m in full["data"]["messages"]
+        for t in (m.get("tools") or [])
+        if t["name"] == "run_in_terminal"
+    )
+    assert tool["input"]["command"] == "pytest copilotmarker"
+    assert "COPILOTOUT 3 passed" in tool["output"]
+
+
+def test_incremental_rescan_after_chat_append(cfg, built, idx):
+    cp = built["copilot"]
+    chat = Path(cp["chat"])
+    new_request = {
+        "kind": 2,
+        "k": ["requests"],
+        "v": [
+            {
+                "requestId": "request_3",
+                "timestamp": 1761100000000,
+                "modelId": "copilot-test-model",
+                "message": {"text": "新增请求 INCREMENTALCOPILOT"},
+                "response": [{"value": "新增回复"}],
+            }
+        ],
+    }
+    with open(chat, "ab") as fh:
+        fh.write(orjson.dumps(new_request) + b"\n")
+    os.utime(chat, ns=(0, time.time_ns() + 1_000_000_000))
+    scan_idx = Index(cfg.index_path)
+    try:
+        scan(scan_idx, cfg=cfg, providers=build_providers(cfg, only=["copilot"]))
+        hits = search_mod.search_messages(scan_idx, "INCREMENTALCOPILOT")
+        assert hits["total"] == 1
+        assert hits["items"][0]["role"] == "user"
+        # old content still present exactly once after the source re-parse
+        assert search_mod.search_messages(scan_idx, "copilotmarker")["total"] == 2
+    finally:
+        scan_idx.close()
+
+
+def test_no_storage(tmp_path):
+    from sessiondex.provider.copilot import CopilotProvider
+
+    assert CopilotProvider(tmp_path / "nowhere").discover() == []

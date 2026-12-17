@@ -1,0 +1,860 @@
+"""VS Code Copilot / Copilot CLI session provider.
+
+Two local stores are covered:
+
+* **VS Code Copilot Chat** — one JSONL patch stream per conversation under
+  ``<workspaceStorage>/<hash>/chatSessions/<uuid>.jsonl`` (macOS:
+  ``~/Library/Application Support/Code/User/workspaceStorage/...``; Linux:
+  ``~/.config/Code/User/workspaceStorage/...``).  Each line is a patch op
+  (``kind`` 0 = initial state, 1 = set, 2 = append).  A conversation is
+  rebuilt by replaying the ops: ``requests[]`` holds the user ``message`` and
+  the assistant ``response`` items (thinking, streamed text chunks, tool
+  invocations).  The workspace folder comes from the sibling
+  ``workspace.json``.
+* **Copilot agent host / CLI events** — ``~/.copilot/session-state/<uuid>/``
+  with a sibling ``workspace.yaml`` and an append-only ``events.jsonl``
+  (``session.start``, ``user.message``, ``assistant.message``,
+  ``tool.execution_complete``, ...).
+
+Everything is opened read-only.  Chat patch streams are replay-oriented, so a
+changed source is re-parsed in full; unchanged files are skipped by the
+scanner watermark.  Large unrelated patch lines (e.g. a request's
+``result``/``outputBuffer`` metadata) are skipped without JSON parsing.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any, Callable, Iterator
+from urllib.parse import unquote, urlsplit
+
+import orjson
+
+from ..config import default_provider_paths
+from ..model import TOOL_OUTPUT_CAP, MessageRecord, SessionMeta, ToolCall
+from .base import Provider, parse_iso_ms, summarize_input
+
+_HEADER_BYTES = 262144
+_SESSION_ID_RE = re.compile(rb'"sessionId"\s*:\s*"([^"\\]+)"')
+_CREATION_RE = re.compile(rb'"creationDate"\s*:\s*(\d+)')
+_CUSTOM_TITLE_RE = re.compile(rb'"customTitle"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def _home() -> Path:
+    return Path(os.environ.get("SESSIONDEX_FAKE_HOME", Path.home()))
+
+
+def _vscode_workspace_storage_dirs(home: Path) -> list[Path]:
+    """Default VS Code (and compatible forks) workspaceStorage directories."""
+    dirs: list[Path] = []
+    for base in (
+        home / "Library" / "Application Support",
+        home / ".config",
+        home / "AppData" / "Roaming",
+    ):
+        for edition in ("Code", "Code - Insiders", "VSCodium"):
+            dirs.append(base / edition / "User" / "workspaceStorage")
+    return dirs
+
+
+def _uri_path(value: Any) -> str:
+    if not isinstance(value, str) or not value.startswith("file://"):
+        return ""
+    try:
+        return unquote(urlsplit(value).path)
+    except ValueError:
+        return ""
+
+
+def _workspace_cwd(chat_file: Path) -> str:
+    """cwd from the workspaceStorage/<hash>/workspace.json next to chatSessions/."""
+    ws_dir = chat_file.parent.parent
+    try:
+        obj = json.loads((ws_dir / "workspace.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    for key in ("folder", "workspace"):
+        cwd = _uri_path(obj.get(key))
+        if cwd:
+            return cwd
+    return ""
+
+
+def _parse_workspace_yaml(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        if ":" not in line or line.lstrip().startswith("#"):
+            continue
+        key, value = line.split(":", 1)
+        out[key.strip()] = value.strip().strip('"').strip("'")
+    return out
+
+
+def _text_of(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        v = value.get("value")
+        if isinstance(v, str):
+            return v
+    return ""
+
+
+def _tool_message_text(item: dict) -> str:
+    for key in ("pastTenseMessage", "invocationMessage"):
+        text = _text_of(item.get(key))
+        if text:
+            return text
+    return ""
+
+
+def _uri_from_item(item: dict) -> str:
+    for key in ("pastTenseMessage", "invocationMessage"):
+        msg = item.get(key)
+        if not isinstance(msg, dict):
+            continue
+        uris = msg.get("uris")
+        if isinstance(uris, dict):
+            for value in uris.values():
+                if isinstance(value, dict):
+                    path = value.get("path") or value.get("fsPath")
+                    if isinstance(path, str) and path:
+                        return path
+    return ""
+
+
+def _inline_ref_text(item: dict) -> str:
+    ref = item.get("inlineReference")
+    if not isinstance(ref, dict):
+        return ""
+    name = ref.get("name")
+    if isinstance(name, str) and name:
+        return name
+    loc = ref.get("location")
+    if isinstance(loc, dict):
+        uri = loc.get("uri")
+        if isinstance(uri, dict):
+            path = uri.get("path") or uri.get("fsPath")
+            if isinstance(path, str) and path:
+                return Path(path).name or path
+    path = ref.get("path") or ref.get("fsPath")
+    if isinstance(path, str) and path:
+        return Path(path).name or path
+    return ""
+
+
+def _result_details_text(details: list) -> str:
+    lines: list[str] = []
+    for entry in details[:5000]:
+        if isinstance(entry, str):
+            lines.append(entry)
+            continue
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("fsPath") or entry.get("path")
+        if not path and isinstance(entry.get("uri"), dict):
+            path = entry["uri"].get("fsPath") or entry["uri"].get("path")
+        rng = entry.get("range")
+        if isinstance(path, str) and path:
+            if isinstance(rng, dict) and rng.get("startLineNumber") is not None:
+                lines.append(f"{path}:{rng.get('startLineNumber')}")
+            else:
+                lines.append(path)
+    return "\n".join(lines)
+
+
+def _make_tool(item: dict, for_index: bool) -> ToolCall:
+    tsd = item.get("toolSpecificData")
+    if not isinstance(tsd, dict):
+        tsd = {}
+    kind = tsd.get("kind")
+    tool_id = str(item.get("toolId") or kind or "tool")
+    call_id = str(item.get("toolCallId") or "")
+    args: Any = None
+    if kind == "terminal":
+        cmd = tsd.get("commandLine")
+        command = ""
+        if isinstance(cmd, dict):
+            command = (
+                cmd.get("forDisplay") or cmd.get("original") or cmd.get("toolEdited") or ""
+            )
+        args = {"command": str(command)}
+        cwd = tsd.get("cwd")
+        if isinstance(cwd, dict):
+            path = cwd.get("path") or cwd.get("fsPath")
+            if isinstance(path, str) and path:
+                args["cwd"] = path
+    elif kind == "subagent":
+        args = {
+            "prompt": str(tsd.get("prompt") or ""),
+            "description": str(tsd.get("description") or ""),
+            "name": str(tsd.get("agentName") or ""),
+        }
+    elif kind == "todoList":
+        todos = tsd.get("todoList") or []
+        titles = [
+            str(t.get("title") or "")
+            for t in todos
+            if isinstance(t, dict) and t.get("title")
+        ]
+        args = {"name": "; ".join(titles)}
+    elif kind == "input":
+        raw = tsd.get("rawInput")
+        args = raw if raw is not None else {}
+    else:
+        path = _uri_from_item(item)
+        text = _tool_message_text(item)
+        if path:
+            args = {"file_path": path}
+            if text:
+                args["description"] = text
+        elif text:
+            args = text
+
+    if isinstance(args, dict) and not any(args.values()):
+        args = _tool_message_text(item) or None
+    if args is None:
+        fallback = _tool_message_text(item)
+        if fallback:
+            args = fallback
+
+    output_parts: list[str] = []
+    is_error = bool(item.get("resultError"))
+    if kind == "terminal":
+        state = tsd.get("terminalCommandState")
+        code = state.get("exitCode") if isinstance(state, dict) else None
+        out_obj = tsd.get("terminalCommandOutput")
+        text = out_obj.get("text") if isinstance(out_obj, dict) else ""
+        text = text if isinstance(text, str) else ""
+        if text.strip() or code in (None, 0):
+            if text:
+                output_parts.append(text.rstrip("\n"))
+        if code not in (None, 0):
+            output_parts.append(f"exit code {code}")
+            is_error = True
+    details = item.get("resultDetails")
+    if isinstance(details, list):
+        detail_text = _result_details_text(details)
+        if detail_text:
+            output_parts.append(detail_text)
+    elif isinstance(details, str) and details:
+        output_parts.append(details)
+
+    output = "\n".join(p for p in output_parts if p)
+    if for_index and TOOL_OUTPUT_CAP and len(output) > TOOL_OUTPUT_CAP:
+        output = output[:TOOL_OUTPUT_CAP]
+    call = ToolCall(
+        name=tool_id,
+        input_summary=summarize_input(args),
+        input=None if for_index else args,
+        call_id=call_id,
+        is_error=is_error,
+    )
+    if output:
+        call.output = output
+        call.result_preview = output[:500]
+    return call
+
+
+def _merge_tool(existing: ToolCall, newer: ToolCall) -> None:
+    if newer.input_summary:
+        existing.input_summary = newer.input_summary
+    if newer.input is not None:
+        existing.input = newer.input
+    if newer.output:
+        existing.output = newer.output
+        existing.result_preview = newer.result_preview
+    if newer.is_error:
+        existing.is_error = True
+
+
+def _extract_response(
+    items: Any, for_index: bool
+) -> tuple[str, str, list[ToolCall], int]:
+    reasoning_parts: list[str] = []
+    seen_thinking_ids: set[str] = set()
+    text_parts: list[str] = []
+    text_len = 0
+    tools: list[ToolCall] = []
+    call_map: dict[str, ToolCall] = {}
+    last_ts = 0
+
+    def add_text(chunk: str) -> None:
+        nonlocal text_len
+        if not chunk:
+            return
+        # VS Code may re-emit a retried response into an appended patch:
+        # drop a chunk that is just a verbatim replay of everything so far.
+        if text_parts and len(chunk) == text_len and chunk == "".join(text_parts):
+            return
+        text_parts.append(chunk)
+        text_len += len(chunk)
+
+    if not isinstance(items, list):
+        return "", "", [], 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        if kind == "thinking":
+            value = item.get("value")
+            if not isinstance(value, str) or not value:
+                continue
+            tid = item.get("id")
+            if isinstance(tid, str) and tid:
+                if tid in seen_thinking_ids:
+                    continue
+                seen_thinking_ids.add(tid)
+            if reasoning_parts and reasoning_parts[-1] == value:
+                continue
+            reasoning_parts.append(value)
+        elif kind == "inlineReference":
+            add_text(_inline_ref_text(item))
+        elif kind == "toolInvocationSerialized":
+            call = _make_tool(item, for_index)
+            cid = call.call_id
+            if cid and cid in call_map:
+                _merge_tool(call_map[cid], call)
+            else:
+                if cid:
+                    call_map[cid] = call
+                tools.append(call)
+            ts = item.get("completedAt") or item.get("startedAt")
+            if isinstance(ts, (int, float)) and int(ts) > last_ts:
+                last_ts = int(ts)
+        elif kind in (None, "value"):
+            value = item.get("value")
+            if isinstance(value, str):
+                add_text(value)
+
+    return "".join(text_parts), "\n".join(reasoning_parts), tools, last_ts
+
+
+def _parse_chat_file(path: str | Path) -> tuple[dict[str, Any], list[dict]]:
+    """Replay the chatSessions JSONL patch stream into its session meta + requests."""
+    meta: dict[str, Any] = {"session_id": "", "creation": 0, "title": ""}
+    requests: list[dict] = []
+    with open(path, "rb") as fh:
+        for raw in fh:
+            if not raw.strip():
+                continue
+            # huge unrelated patch lines (request result / outputBuffer / ...)
+            if (
+                len(raw) > 100_000
+                and raw.startswith(b'{"kind":1')
+                and b'"customTitle"' not in raw[:120]
+            ):
+                continue
+            try:
+                op = orjson.loads(raw)
+            except orjson.JSONDecodeError:
+                continue
+            if not isinstance(op, dict):
+                continue
+            kind = op.get("kind")
+            if kind == 0:
+                v = op.get("v")
+                if not isinstance(v, dict):
+                    continue
+                sid = v.get("sessionId")
+                if isinstance(sid, str):
+                    meta["session_id"] = sid
+                cd = v.get("creationDate")
+                if isinstance(cd, (int, float)):
+                    meta["creation"] = int(cd)
+                title = v.get("customTitle")
+                if isinstance(title, str):
+                    meta["title"] = title
+                reqs = v.get("requests")
+                if isinstance(reqs, list):
+                    requests = [r for r in reqs if isinstance(r, dict)]
+            elif kind == 1:
+                k = op.get("k")
+                if (
+                    isinstance(k, list)
+                    and len(k) == 1
+                    and k[0] == "customTitle"
+                    and isinstance(op.get("v"), str)
+                ):
+                    meta["title"] = op["v"]
+            elif kind == 2:
+                k = op.get("k")
+                v = op.get("v")
+                if not isinstance(k, list) or not isinstance(v, list):
+                    continue
+                if k == ["requests"]:
+                    requests.extend(r for r in v if isinstance(r, dict))
+                elif (
+                    len(k) == 3
+                    and k[0] == "requests"
+                    and k[2] == "response"
+                    and isinstance(k[1], int)
+                    and 0 <= k[1] < len(requests)
+                ):
+                    resp = requests[k[1]].get("response")
+                    if not isinstance(resp, list):
+                        resp = []
+                        requests[k[1]]["response"] = resp
+                    resp.extend(v)
+    return meta, requests
+
+
+def _user_text(message: dict) -> str:
+    text = message.get("text")
+    if isinstance(text, str):
+        return text
+    parts = message.get("parts")
+    if isinstance(parts, list):
+        chunks = [
+            p.get("text", "")
+            for p in parts
+            if isinstance(p, dict) and isinstance(p.get("text"), str)
+        ]
+        return "\n".join(c for c in chunks if c)
+    return ""
+
+
+def _chat_records(
+    path: str,
+    request: dict,
+    request_index: int,
+    session: SessionMeta,
+    *,
+    for_index: bool,
+    include_raw: bool,
+) -> list[Any]:
+    message = request.get("message")
+    user_text = _user_text(message if isinstance(message, dict) else {})
+    ts = request.get("timestamp")
+    ts = int(ts) if isinstance(ts, (int, float)) else 0
+    ts = ts or session.first_ts
+    model = str(request.get("modelId") or "")
+    text, reasoning, tools, tool_ts = _extract_response(
+        request.get("response"), for_index
+    )
+    records: list[MessageRecord] = []
+    base_line = (request_index + 1) * 10
+    if user_text.strip():
+        records.append(
+            MessageRecord(
+                agent="copilot",
+                session_id=session.session_id,
+                ts_ms=ts,
+                role="user",
+                text=user_text,
+                locator={
+                    "kind": "copilot_chat",
+                    "path": path,
+                    "line": base_line,
+                    "request_index": request_index,
+                    "role": "user",
+                },
+                subagent=session.subagent,
+                cwd=session.cwd,
+            )
+        )
+    if text or reasoning or tools:
+        assistant_ts = max(ts, tool_ts) if (ts or tool_ts) else 0
+        records.append(
+            MessageRecord(
+                agent="copilot",
+                session_id=session.session_id,
+                ts_ms=assistant_ts,
+                role="assistant",
+                text=text,
+                reasoning=reasoning,
+                tools=tools,
+                locator={
+                    "kind": "copilot_chat",
+                    "path": path,
+                    "line": base_line + 1,
+                    "request_index": request_index,
+                    "role": "assistant",
+                },
+                subagent=session.subagent,
+                cwd=session.cwd,
+                model=model,
+            )
+        )
+    if include_raw:
+        return [(rec, request) for rec in records]
+    return records
+
+
+def _events_reasoning(data: dict) -> str:
+    text = data.get("reasoningText")
+    if isinstance(text, str) and text:
+        return text
+    blocks = data.get("reasoningBlocks")
+    if isinstance(blocks, dict):
+        blocks = blocks.get("blocks")
+    if isinstance(blocks, list):
+        out: list[str] = []
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            summary = block.get("summary")
+            if isinstance(summary, list):
+                for entry in summary:
+                    if isinstance(entry, dict) and isinstance(entry.get("text"), str):
+                        if entry["text"]:
+                            out.append(entry["text"])
+        return "\n".join(out)
+    return ""
+
+
+def _iter_events(
+    path: str,
+    session: SessionMeta,
+    *,
+    for_index: bool,
+    include_raw: bool,
+) -> Iterator[Any]:
+    records: list[MessageRecord] = []
+    raws: dict[int, dict] = {}
+    calls: dict[str, ToolCall] = {}
+    cwd = session.cwd
+    model = ""
+
+    def add(rec: MessageRecord, raw: dict) -> None:
+        records.append(rec)
+        if include_raw:
+            raws[id(rec)] = raw
+
+    with open(path, "rb") as fh:
+        for line_no, raw in enumerate(fh, 1):
+            if not raw.strip():
+                continue
+            try:
+                ev = orjson.loads(raw)
+            except orjson.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            etype = ev.get("type")
+            data = ev.get("data")
+            if not isinstance(data, dict):
+                data = {}
+            ts = parse_iso_ms(ev.get("timestamp")) or session.first_ts
+            locator = {
+                "kind": "copilot_events",
+                "path": path,
+                "line": line_no,
+            }
+            if etype == "session.start":
+                ctx = data.get("context")
+                if isinstance(ctx, dict) and isinstance(ctx.get("cwd"), str):
+                    cwd = ctx["cwd"]
+                selected = data.get("selectedModel")
+                if isinstance(selected, str) and selected:
+                    model = selected
+            elif etype == "session.resume":
+                ctx = data.get("context")
+                if isinstance(ctx, dict) and isinstance(ctx.get("cwd"), str):
+                    cwd = ctx["cwd"]
+                selected = data.get("selectedModel")
+                if isinstance(selected, str) and selected:
+                    model = selected
+            elif etype == "session.model_change":
+                new_model = data.get("newModel")
+                if isinstance(new_model, str) and new_model:
+                    model = new_model
+            elif etype == "user.message":
+                content = data.get("content")
+                text = content if isinstance(content, str) else ""
+                if text.strip():
+                    add(
+                        MessageRecord(
+                            agent="copilot",
+                            session_id=session.session_id,
+                            ts_ms=ts,
+                            role="user",
+                            text=text,
+                            locator=locator,
+                            subagent=session.subagent,
+                            cwd=cwd,
+                        ),
+                        ev,
+                    )
+            elif etype == "assistant.message":
+                content = data.get("content")
+                text = content if isinstance(content, str) else ""
+                reasoning = _events_reasoning(data)
+                tools: list[ToolCall] = []
+                requests = data.get("toolRequests")
+                if isinstance(requests, list):
+                    for req in requests:
+                        if not isinstance(req, dict):
+                            continue
+                        args = req.get("arguments")
+                        call = ToolCall(
+                            name=str(req.get("name") or ""),
+                            input_summary=summarize_input(args),
+                            input=None if for_index else args,
+                            call_id=str(req.get("toolCallId") or ""),
+                        )
+                        tools.append(call)
+                        if call.call_id:
+                            calls[call.call_id] = call
+                if text or reasoning or tools:
+                    msg_model = data.get("model")
+                    add(
+                        MessageRecord(
+                            agent="copilot",
+                            session_id=session.session_id,
+                            ts_ms=ts,
+                            role="assistant",
+                            text=text,
+                            reasoning=reasoning,
+                            tools=tools,
+                            locator=locator,
+                            subagent=session.subagent,
+                            cwd=cwd,
+                            model=str(msg_model) if isinstance(msg_model, str) and msg_model else model,
+                        ),
+                        ev,
+                    )
+            elif etype == "tool.execution_complete":
+                call = calls.get(str(data.get("toolCallId") or ""))
+                if call is None:
+                    continue
+                result = data.get("result")
+                out = ""
+                if isinstance(result, dict):
+                    content = result.get("content")
+                    if isinstance(content, str):
+                        out = content
+                    elif content is not None:
+                        out = str(content)
+                elif isinstance(result, str):
+                    out = result
+                error = data.get("error")
+                if not out and isinstance(error, dict):
+                    message = error.get("message")
+                    if isinstance(message, str):
+                        out = f"error: {message}"
+                if out:
+                    if for_index and TOOL_OUTPUT_CAP:
+                        out = out[:TOOL_OUTPUT_CAP]
+                    call.output = out
+                    call.result_preview = out[:500]
+                if data.get("success") is False or error:
+                    call.is_error = True
+
+    for rec in records:
+        if include_raw:
+            yield rec, raws.get(id(rec), {})  # type: ignore[misc]
+        else:
+            yield rec
+
+
+class CopilotProvider(Provider):
+    name = "copilot"
+    kind = "jsonl"
+    supports_append = False
+
+    def __init__(self, root: Path | str | None = None):
+        if root is None:
+            root = default_provider_paths()["copilot"]
+        super().__init__(root)
+
+    # -- discovery ---------------------------------------------------------
+
+    def _extra_chat_stores(self) -> list[Path]:
+        """VS Code workspaceStorage roots when using the built-in ~/.copilot default."""
+        if os.environ.get("SESSIONDEX_COPILOT_DIR"):
+            return []
+        default_root = default_provider_paths().get("copilot")
+        if default_root is None:
+            return []
+        try:
+            if Path(self.root).resolve() != Path(default_root).resolve():
+                return []
+        except OSError:
+            return []
+        home = _home()
+        dirs = _vscode_workspace_storage_dirs(home)
+        # the ~/.copilot default itself is one of the scanned roots already
+        return [d for d in dirs if d.is_dir()]
+
+    def _chat_files(self) -> list[Path]:
+        roots: list[Path] = [self.root] + self._extra_chat_stores()
+        files: list[Path] = []
+        seen: set[str] = set()
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for pattern in (
+                "chatSessions/*.jsonl",
+                "*/chatSessions/*.jsonl",
+                "workspaceStorage/*/chatSessions/*.jsonl",
+                "workspaceStorage/chatSessions/*.jsonl",
+            ):
+                for path in sorted(root.glob(pattern)):
+                    if not path.is_file():
+                        continue
+                    key = str(path.resolve())
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    files.append(path)
+        return files
+
+    def _state_files(self) -> list[Path]:
+        dirs = [self.root / "session-state"]
+        if self.root.name == "session-state":
+            dirs.append(self.root)
+        files: list[Path] = []
+        for directory in dirs:
+            if not directory.is_dir():
+                continue
+            for path in sorted(directory.glob("*/events.jsonl")):
+                if path.is_file():
+                    files.append(path)
+        return files
+
+    def _chat_meta(self, path: Path) -> SessionMeta:
+        sid, creation, title = "", 0, ""
+        try:
+            with open(path, "rb") as fh:
+                prefix = fh.read(_HEADER_BYTES)
+                if b'"sessionId"' not in prefix:
+                    fh.seek(0)
+                    prefix = fh.readline()
+            m = _SESSION_ID_RE.search(prefix)
+            if m:
+                sid = m.group(1).decode("utf-8", "replace")
+            m = _CREATION_RE.search(prefix)
+            if m:
+                creation = int(m.group(1))
+            m = _CUSTOM_TITLE_RE.search(prefix)
+            if m:
+                try:
+                    parsed = orjson.loads(b'"' + m.group(1) + b'"')
+                    if isinstance(parsed, str):
+                        title = parsed
+                except orjson.JSONDecodeError:
+                    pass
+        except OSError:
+            pass
+        if not sid:
+            sid = path.stem
+        try:
+            mtime = int(path.stat().st_mtime * 1000)
+        except OSError:
+            mtime = 0
+        return SessionMeta(
+            agent=self.name,
+            session_id=sid,
+            title=title,
+            cwd=_workspace_cwd(path),
+            file_path=str(path),
+            first_ts=creation or mtime,
+            last_ts=mtime,
+            subagent=False,
+            sources=[str(path)],
+        )
+
+    def _state_meta(self, events: Path) -> SessionMeta:
+        info = _parse_workspace_yaml(events.parent / "workspace.yaml")
+        try:
+            mtime = int(events.stat().st_mtime * 1000)
+        except OSError:
+            mtime = 0
+        return SessionMeta(
+            agent=self.name,
+            session_id=info.get("id") or events.parent.name,
+            title=info.get("name") or "",
+            cwd=info.get("cwd") or "",
+            file_path=str(events),
+            first_ts=parse_iso_ms(info.get("created_at")) or mtime,
+            last_ts=parse_iso_ms(info.get("updated_at")) or mtime,
+            subagent=False,
+            sources=[str(events)],
+        )
+
+    def discover(self) -> list[SessionMeta]:
+        by_id: dict[str, SessionMeta] = {}
+        for path in self._chat_files():
+            meta = self._chat_meta(path)
+            existing = by_id.get(meta.session_id)
+            if existing is not None:
+                existing.sources.extend(meta.sources)
+                continue
+            by_id[meta.session_id] = meta
+        for events in self._state_files():
+            meta = self._state_meta(events)
+            if meta.session_id in by_id:
+                continue
+            by_id[meta.session_id] = meta
+        return list(by_id.values())
+
+    # -- record iteration ----------------------------------------------------
+
+    def _iter_source(
+        self, path: str, session: SessionMeta, *, for_index: bool, include_raw: bool
+    ) -> Iterator[Any]:
+        if Path(path).name == "events.jsonl" or Path(path).parent.name == "session-state":
+            yield from _iter_events(path, session, for_index=for_index, include_raw=include_raw)
+            return
+        _meta, requests = _parse_chat_file(path)
+        for request_index, request in enumerate(requests):
+            yield from _chat_records(
+                path,
+                request,
+                request_index,
+                session,
+                for_index=for_index,
+                include_raw=include_raw,
+            )
+
+    def scan_source(
+        self,
+        path: str,
+        session: SessionMeta,
+        state: dict | None,
+        emit: Callable[[MessageRecord], None],
+    ) -> dict:
+        for record in self._iter_source(
+            path, session, for_index=True, include_raw=False
+        ):
+            emit(record)
+        return {}
+
+    def iter_messages(
+        self, session: SessionMeta, include_raw: bool = False
+    ) -> Iterator[MessageRecord | tuple[MessageRecord, dict]]:
+        for source in session.sources or (
+            [session.file_path] if session.file_path else []
+        ):
+            yield from self._iter_source(
+                source, session, for_index=False, include_raw=include_raw
+            )
+
+    def read_raw(self, locator: dict[str, Any]) -> dict[str, Any]:
+        kind = locator.get("kind")
+        path = locator.get("path")
+        if not path:
+            raise KeyError("locator missing path")
+        if kind == "copilot_chat":
+            _meta, requests = _parse_chat_file(path)
+            idx = int(locator.get("request_index", -1))
+            if 0 <= idx < len(requests):
+                return requests[idx]
+            raise KeyError(f"request {idx} not found in {path}")
+        if kind in ("copilot_events", "jsonl"):
+            want = int(locator.get("line", 0))
+            with open(path, "rb") as fh:
+                for line_no, raw in enumerate(fh, 1):
+                    if line_no == want:
+                        return orjson.loads(raw)
+            raise KeyError(f"line {want} not found in {path}")
+        raise KeyError(f"unknown copilot locator kind: {kind!r}")

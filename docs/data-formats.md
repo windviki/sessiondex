@@ -111,6 +111,44 @@ with `text` / `reasoning` / `tool` (`data.tool` is the tool name,
   on disk, so a transcript without a database is skipped whenever the
   summaries database is readable and does not list it.
 
+## VS Code Copilot Chat — `User/workspaceStorage/<hash>/chatSessions/<uuid>.jsonl`
+
+- One JSONL **patch stream** per conversation; the workspace folder comes from
+  the sibling `workspaceStorage/<hash>/workspace.json` (`folder` / `workspace`
+  `file://` URI, percent-decoded). On macOS the user root is
+  `~/Library/Application Support/Code/User`, on Linux `~/.config/Code/User`.
+- Each line is an op: `{"kind":0,"v":{…}}` is the initial state (`sessionId`,
+  `creationDate`, optional `customTitle`, `requests[]`); `{"kind":1,"k":[…],"v":…}`
+  sets a path (e.g. `customTitle`); `{"kind":2,"k":[…],"v":[…]}` appends to an
+  array — `["requests"]` adds a conversation turn, `["requests", i, "response"]`
+  appends response items to turn `i`.
+- A request has `timestamp` (epoch ms), `modelId`, `message` (`text`, `parts`)
+  and a `response` item list: `thinking` (`value`, `id`; an empty continuation
+  repeats the same id), streamed text as `{"value": "…"}` chunks (interleaved
+  with `inlineReference`), and `toolInvocationSerialized` entries (`toolId`,
+  `toolCallId`, `invocationMessage`/`pastTenseMessage`,
+  `toolSpecificData{kind: terminal|subagent|todoList|input}` carrying the
+  command, `terminalCommandOutput.text`, exit code and `resultDetails`).
+  A retried response can re-append items, so tool calls are merged by
+  `toolCallId` and thinking blocks deduped by `id`.
+- Unexpected large `kind:1` lines (request `result` metadata, token counters,
+  `outputBuffer`) are skipped without parsing.
+
+## Copilot agent host / CLI — `~/.copilot/session-state/<uuid>/`
+
+- `workspace.yaml` (`id`, `cwd`, `name`, `created_at`, `updated_at`) plus an
+  append-only `events.jsonl` whose records are
+  `{"type", "data", "id", "timestamp", "parentId"}`:
+  - `session.start` / `session.resume` → `context.cwd`, `selectedModel`.
+  - `session.model_change` → `newModel`.
+  - `user.message` → `content` (the real prompt; `transformedContent` carries
+    harness reminders and is not indexed).
+  - `assistant.message` → `content`, `reasoningText` (or `reasoningBlocks`),
+    `model`, and `toolRequests[]` (`toolCallId`, `name`, `arguments`).
+  - `tool.execution_complete` → `toolCallId`, `success`, `result.content` /
+    `error.message`, attached back to the issuing tool call.
+- Empty autopilot continuation `user.message` records are skipped.
+
 ## Read-only access notes for SQLite agents
 
 ZCode / OpenCode databases are opened with `file:…?mode=ro`. A read-only open can fail

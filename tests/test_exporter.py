@@ -136,6 +136,7 @@ def test_extract_full_across_all_providers(idx, built, cfg):
         ("zcode", built["zcode"]["session_id"], "Read", "ERROR at ch011"),
         ("opencode", built["opencode"]["session_id"], "Read", "ERROR at ch011"),
         ("antigravity", built["antigravity"]["session_id"], "run_command", "AGYOUT7e2a"),
+        ("copilot", built["copilot"]["session_id"], "run_in_terminal", "COPILOTOUT"),
     ]
     for agent, sid, tool_name, expected_out in checks:
         data = exporter.extract_session(idx, agent, sid, parts="full", cfg=cfg)

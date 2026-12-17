@@ -74,7 +74,8 @@ def test_mcp_search_and_read(scanned):
 
     agents = json.loads(_call(mcp, "list_agents", {}))
     assert {a["agent"] for a in agents} == {
-        "claude", "zcode", "kimi", "dsh", "qoder", "opencode", "antigravity"
+        "claude", "zcode", "kimi", "dsh", "qoder", "opencode", "antigravity",
+        "copilot"
     }
 
     tools = json.loads(_call(mcp, "list_tools", {"agent": "qoder"}))
@@ -278,7 +279,7 @@ def test_cli_export_and_enhancements(scanned, built, monkeypatch, tmp_path):
     assert s_body["total"] == 1 and s_body["items"][0]["agent"] == "qoder"
 
     r = runner.invoke(cli_app, ["agents", "--json"])
-    assert r.exit_code == 0 and len(json.loads(r.stdout)) == 7
+    assert r.exit_code == 0 and len(json.loads(r.stdout)) == 8
 
     r = runner.invoke(cli_app, ["tools", "--json"])
     assert r.exit_code == 0 and any(t["tool"] == "Bash" for t in json.loads(r.stdout))
@@ -287,7 +288,7 @@ def test_cli_export_and_enhancements(scanned, built, monkeypatch, tmp_path):
     r = runner.invoke(cli_app, ["scan", "--full", "--agent", "claude", "--quiet"])
     assert r.exit_code == 0, r.output
     r = runner.invoke(cli_app, ["agents", "--json"])
-    assert len(json.loads(r.stdout)) == 7
+    assert len(json.loads(r.stdout)) == 8
 
 
 def test_skill_copies_stay_in_sync():

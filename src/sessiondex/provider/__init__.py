@@ -7,6 +7,7 @@ from ..config import Config, default_provider_paths, load_config
 from .antigravity import AntigravityProvider
 from .base import Provider
 from .claude import ClaudeProvider
+from .copilot import CopilotProvider
 from .dsh import DshProvider
 from .kimi import KimiProvider
 from .opencode import OpencodeProvider
@@ -21,6 +22,7 @@ PROVIDER_CLASSES: dict[str, type[Provider]] = {
     "qoder": QoderProvider,
     "opencode": OpencodeProvider,
     "antigravity": AntigravityProvider,
+    "copilot": CopilotProvider,
 }
 
 

@@ -17,6 +17,7 @@ import zstandard
 from sessiondex.config import Config
 
 T0 = 1730000000000  # fixed epoch ms base (2024-10-27)
+T1 = T0 + 726 * 86400 * 1000  # 2026-10-23 (Copilot fixture base)
 
 
 def _config(tmp_path: Path) -> Config:
@@ -36,6 +37,7 @@ def _config(tmp_path: Path) -> Config:
             "qoder": root / "qoder",
             "opencode": root / "opencode" / "opencode.db",
             "antigravity": root / "antigravity",
+            "copilot": root / "copilot",
         },
     )
 
@@ -642,6 +644,203 @@ def build_antigravity(root: Path) -> dict:
             "db": str(db)}
 
 
+# -- VS Code Copilot / Copilot agent host -----------------------------------------
+
+
+def build_copilot(root: Path) -> dict:
+    """A VS Code Copilot Chat patch stream plus a Copilot session-state event log."""
+    import orjson as _oj
+
+    base = root / "copilot"
+    sid = "66666666-aaaa-4bbb-8ccc-000000000006"
+    state_sid = "77777777-aaaa-4bbb-8ccc-000000000007"
+    cwd = "/home/user/copilot-proj"
+    ws = base / "workspaceStorage" / "abc123"
+    chat = ws / "chatSessions" / f"{sid}.jsonl"
+    chat.parent.mkdir(parents=True, exist_ok=True)
+    (ws / "workspace.json").write_text(
+        json.dumps({"folder": "file:///home/user/copilot-proj"}), encoding="utf-8"
+    )
+    settings = {"path": "/home/user/copilot-proj/settings.json", "scheme": "file"}
+    lines = [
+        {
+            "kind": 0,
+            "v": {
+                "version": 3,
+                "creationDate": T1 - 1000,
+                "customTitle": "Copilot 配置检查",
+                "sessionId": sid,
+                "requests": [
+                    {
+                        "requestId": "request_1",
+                        "timestamp": T1,
+                        "modelId": "copilot-test-model",
+                        "message": {"text": "检查 copilotmarker 配置"},
+                        "response": [
+                            {"kind": "thinking", "value": "先看配置文件", "id": "th1"},
+                            {"kind": "thinking", "value": "", "id": "th1"},
+                            {"value": "我先检查 copilotmarker 的配置。 "},
+                            {
+                                "kind": "toolInvocationSerialized",
+                                "toolId": "copilot_readFile",
+                                "toolCallId": "call_c1",
+                                "invocationMessage": {
+                                    "value": "Reading [](file:///home/user/copilot-proj/settings.json)",
+                                    "uris": {
+                                        "file:///home/user/copilot-proj/settings.json": settings
+                                    },
+                                },
+                                "pastTenseMessage": {
+                                    "value": "Read [](file:///home/user/copilot-proj/settings.json)"
+                                },
+                                "isComplete": True,
+                            },
+                            {
+                                "kind": "toolInvocationSerialized",
+                                "toolId": "run_in_terminal",
+                                "toolCallId": "call_c2",
+                                "invocationMessage": {"value": "Running `pytest copilotmarker`"},
+                                "isComplete": False,
+                            },
+                        ],
+                    }
+                ],
+            },
+        },
+        # a later patch completes call_c2 (duplicate toolCallId -> must merge),
+        # adds another thinking block and the final answer text
+        {
+            "kind": 2,
+            "k": ["requests", 0, "response"],
+            "v": [
+                {
+                    "kind": "toolInvocationSerialized",
+                    "toolId": "run_in_terminal",
+                    "toolCallId": "call_c2",
+                    "invocationMessage": {"value": "Running `pytest copilotmarker`"},
+                    "pastTenseMessage": {"value": "Ran `pytest copilotmarker`"},
+                    "isComplete": True,
+                    "completedAt": T1 + 5000,
+                    "toolSpecificData": {
+                        "kind": "terminal",
+                        "commandLine": {
+                            "original": "pytest copilotmarker",
+                            "forDisplay": "pytest copilotmarker",
+                        },
+                        "cwd": {"path": cwd, "scheme": "file"},
+                        "terminalCommandState": {"exitCode": 0},
+                        "terminalCommandOutput": {"text": "COPILOTOUT 3 passed"},
+                    },
+                },
+                {"kind": "thinking", "value": "现在总结", "id": "th2"},
+                {"value": "配置检查完成：COPILOTTEXT 一切正常。"},
+            ],
+        },
+        # a second request appended to the conversation
+        {
+            "kind": 2,
+            "k": ["requests"],
+            "v": [
+                {
+                    "requestId": "request_2",
+                    "timestamp": T1 + 60000,
+                    "modelId": "copilot-test-model",
+                    "message": {"text": "第二个问题 secondprompt"},
+                    "response": [
+                        {
+                            "kind": "toolInvocationSerialized",
+                            "toolId": "runSubagent",
+                            "toolCallId": "call_sub",
+                            "invocationMessage": {"value": "检查子任务"},
+                            "isComplete": True,
+                            "toolSpecificData": {
+                                "kind": "subagent",
+                                "description": "探索",
+                                "agentName": "Explore",
+                                "prompt": "检查 subagent marker",
+                            },
+                        },
+                        {"value": "第二轮的回复 SECONDTEXT"},
+                    ],
+                }
+            ],
+        },
+    ]
+    _write_lines(chat, lines)
+
+    state_dir = base / "session-state" / state_sid
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "workspace.yaml").write_text(
+        "id: 77777777-aaaa-4bbb-8ccc-000000000007\n"
+        "cwd: /home/user/copilot-cli-proj\n"
+        "name: Copilot state session\n"
+        "created_at: 2026-10-23T10:00:00.000Z\n"
+        "updated_at: 2026-10-23T10:05:00.000Z\n",
+        encoding="utf-8",
+    )
+    ev = state_dir / "events.jsonl"
+    _write_lines(
+        ev,
+        [
+            {
+                "type": "session.start",
+                "timestamp": "2026-10-23T10:00:00.000Z",
+                "data": {
+                    "sessionId": state_sid,
+                    "selectedModel": "copilot-state-model",
+                    "context": {"cwd": "/home/user/copilot-cli-proj"},
+                },
+            },
+            {
+                "type": "user.message",
+                "timestamp": "2026-10-23T10:00:01.000Z",
+                "data": {
+                    "content": "检查 stateeventsmarker 配置",
+                    "transformedContent": "<system_reminder>noise</system_reminder>\n检查 stateeventsmarker 配置",
+                },
+            },
+            {
+                "type": "assistant.message",
+                "timestamp": "2026-10-23T10:00:02.000Z",
+                "data": {
+                    "model": "copilot-state-model",
+                    "content": "读取 stateeventsmarker 状态中",
+                    "reasoningText": "STATE_THINK",
+                    "toolRequests": [
+                        {
+                            "toolCallId": "call_s1",
+                            "name": "view",
+                            "arguments": {"path": "/home/user/copilot-cli-proj/a.py"},
+                        }
+                    ],
+                },
+            },
+            {
+                "type": "tool.execution_complete",
+                "timestamp": "2026-10-23T10:00:03.000Z",
+                "data": {
+                    "toolCallId": "call_s1",
+                    "success": True,
+                    "result": {"content": "STATEOUT file content"},
+                },
+            },
+            {
+                "type": "assistant.message",
+                "timestamp": "2026-10-23T10:00:04.000Z",
+                "data": {"model": "copilot-state-model", "content": "STATE_FINAL 完成"},
+            },
+        ],
+    )
+    return {
+        "session_id": sid,
+        "state_session_id": state_sid,
+        "chat": str(chat),
+        "state_events": str(ev),
+        "cwd": cwd,
+        "state_cwd": "/home/user/copilot-cli-proj",
+    }
+
+
 # -- pytest fixtures ------------------------------------------------------------------
 
 
@@ -655,6 +854,7 @@ def agents_root(tmp_path: Path) -> Path:
     build_zcode(root)
     build_opencode(root)
     build_antigravity(root)
+    build_copilot(root)
     return root
 
 
@@ -674,4 +874,5 @@ def built(tmp_path: Path) -> dict:
         "zcode": build_zcode(root),
         "opencode": build_opencode(root),
         "antigravity": build_antigravity(root),
+        "copilot": build_copilot(root),
     }

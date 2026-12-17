@@ -42,7 +42,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
         version=__version__,
         instructions=(
             "Search, inspect, and export local AI coding-agent session histories "
-            "(claude/zcode/kimi/dsh/qoder/opencode/antigravity). Search first, then "
+            "(claude/zcode/kimi/dsh/qoder/opencode/antigravity/copilot). Search first, then "
             "use export_session (with format='outline' for large sessions, parts= to "
             "pick specific fields, or output_path= to write transcripts directly to disk) "
             "or get_session_messages for targeted slices."
@@ -85,7 +85,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
 
         q: keywords (CJK supported), multiple terms ANDed; empty = filter only.
         agent: comma-separated names: claude, zcode, kimi, dsh, qoder, opencode,
-            antigravity (the agy CLI).
+            antigravity (the agy CLI), copilot (VS Code Copilot Chat / Copilot CLI).
         role: "user" or "assistant" (filters OUT the other role).
         date_from/date_to: "today", "yesterday", "-2h", "-7d", "YYYY-MM-DD" or ISO datetime.
         tool: comma-separated tool names (e.g. Bash, Read, Edit).

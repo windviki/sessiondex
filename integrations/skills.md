@@ -2,7 +2,7 @@
 
 The same skill file (`integrations/skills/search-sessions/SKILL.md`) works
 everywhere — it is a directory bundle with `name`/`description` frontmatter,
-the convention all seven agents understand. Install it into each agent's
+the convention all eight agents understand. Install it into each agent's
 user-scope skill directory:
 
 | agent | skill directory | note |
@@ -14,9 +14,10 @@ user-scope skill directory:
 | dsh (DeepSeek) | `~/.dsh/skills/` and `~/.agents/skills/` | both are scanned (ranks 400/500) |
 | qoder | `~/.agents/skills/` | loads the home `.agents/skills` compatibility dir |
 | Antigravity (`agy`) | `agy plugin install integrations/antigravity/plugin` (or `~/.gemini/config/skills/`) | native plugin bundles MCP + skill |
+| copilot (VS Code Copilot Chat) | `~/.agents/skills/` | workspace `.github/skills/` also works |
 
-`~/.agents/skills/` is the cross-agent convention — zcode, dsh and qoder all
-read it, so one copy covers three agents.
+`~/.agents/skills/` is the cross-agent convention — zcode, dsh, qoder and
+VS Code Copilot all read it, so one copy covers four agents.
 
 ```bash
 SRC=integrations/skills/search-sessions/SKILL.md

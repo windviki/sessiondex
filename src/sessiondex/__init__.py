@@ -7,4 +7,4 @@ and reads full content on demand from the source of truth.
 
 __version__ = "0.4.0"
 
-AGENTS = ("claude", "zcode", "kimi", "dsh", "qoder", "opencode", "antigravity")
+AGENTS = ("claude", "zcode", "kimi", "dsh", "qoder", "opencode", "antigravity", "copilot")
