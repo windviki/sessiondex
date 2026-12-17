@@ -119,16 +119,19 @@ with `text` / `reasoning` / `tool` (`data.tool` is the tool name,
   `~/Library/Application Support/Code/User`, on Linux `~/.config/Code/User`.
 - Each line is an op: `{"kind":0,"v":{…}}` is the initial state (`sessionId`,
   `creationDate`, optional `customTitle`, `requests[]`); `{"kind":1,"k":[…],"v":…}`
-  sets a path (e.g. `customTitle`); `{"kind":2,"k":[…],"v":[…]}` appends to an
-  array — `["requests"]` adds a conversation turn, `["requests", i, "response"]`
-  appends response items to turn `i`.
-- A request has `timestamp` (epoch ms), `modelId`, `message` (`text`, `parts`)
-  and a `response` item list: `thinking` (`value`, `id`; an empty continuation
+  sets a path (e.g. `customTitle`); `{"kind":2,"k":[…],"v":[…],"i":n}`
+  truncates an array at optional index `i` before appending `v` — `["requests"]`
+  adds or rewrites conversation turns, `["requests", i, "response"]` updates
+  response items for turn `i`; `{"kind":3,"k":[…]}` deletes a property.
+- A request has `timestamp` (epoch ms), optional `responseTimestamp`, `modelId`,
+  `message` (`text`, `parts`) and a `response` item list: `thinking` (`value`
+  as a string or string array, `id`; an empty continuation
   repeats the same id), streamed text as `{"value": "…"}` chunks (interleaved
   with `inlineReference`), and `toolInvocationSerialized` entries (`toolId`,
   `toolCallId`, `invocationMessage`/`pastTenseMessage`,
   `toolSpecificData{kind: terminal|subagent|todoList|input}` carrying the
-  command, `terminalCommandOutput.text`, exit code and `resultDetails`).
+  command, terminal output and exit code; `resultDetails` stores URI arrays or
+  an `{input, output, isError}` object).
   A retried response can re-append items, so tool calls are merged by
   `toolCallId` and thinking blocks deduped by `id`.
 - Unexpected large `kind:1` lines (request `result` metadata, token counters,

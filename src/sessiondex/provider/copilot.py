@@ -6,8 +6,9 @@ Two local stores are covered:
   ``<workspaceStorage>/<hash>/chatSessions/<uuid>.jsonl`` (macOS:
   ``~/Library/Application Support/Code/User/workspaceStorage/...``; Linux:
   ``~/.config/Code/User/workspaceStorage/...``).  Each line is a patch op
-  (``kind`` 0 = initial state, 1 = set, 2 = append).  A conversation is
-  rebuilt by replaying the ops: ``requests[]`` holds the user ``message`` and
+  (``kind`` 0 = initial state, 1 = set, 2 = push/truncate, 3 = delete).
+  A conversation is rebuilt by replaying the ops: ``requests[]`` holds the
+  user ``message`` and
   the assistant ``response`` items (thinking, streamed text chunks, tool
   invocations).  The workspace folder comes from the sibling
   ``workspace.json``.
@@ -151,7 +152,13 @@ def _inline_ref_text(item: dict) -> str:
     return ""
 
 
-def _result_details_text(details: list) -> str:
+def _result_details_text(details: Any) -> str:
+    if isinstance(details, dict):
+        details = details.get("output")
+    if isinstance(details, (str, dict)):
+        details = [details]
+    if not isinstance(details, list):
+        return ""
     lines: list[str] = []
     for entry in details[:5000]:
         if isinstance(entry, str):
@@ -159,15 +166,21 @@ def _result_details_text(details: list) -> str:
             continue
         if not isinstance(entry, dict):
             continue
-        path = entry.get("fsPath") or entry.get("path")
-        if not path and isinstance(entry.get("uri"), dict):
-            path = entry["uri"].get("fsPath") or entry["uri"].get("path")
-        rng = entry.get("range")
-        if isinstance(path, str) and path:
-            if isinstance(rng, dict) and rng.get("startLineNumber") is not None:
-                lines.append(f"{path}:{rng.get('startLineNumber')}")
-            else:
-                lines.append(path)
+        for key in ("value", "text"):
+            text = entry.get(key)
+            if isinstance(text, str) and text:
+                lines.append(text)
+                break
+        else:
+            path = entry.get("fsPath") or entry.get("path")
+            if not path and isinstance(entry.get("uri"), dict):
+                path = entry["uri"].get("fsPath") or entry["uri"].get("path")
+            rng = entry.get("range")
+            if isinstance(path, str) and path:
+                if isinstance(rng, dict) and rng.get("startLineNumber") is not None:
+                    lines.append(f"{path}:{rng.get('startLineNumber')}")
+                else:
+                    lines.append(path)
     return "\n".join(lines)
 
 
@@ -227,7 +240,10 @@ def _make_tool(item: dict, for_index: bool) -> ToolCall:
             args = fallback
 
     output_parts: list[str] = []
-    is_error = bool(item.get("resultError"))
+    details = item.get("resultDetails")
+    is_error = bool(item.get("resultError")) or (
+        isinstance(details, dict) and bool(details.get("isError"))
+    )
     if kind == "terminal":
         state = tsd.get("terminalCommandState")
         code = state.get("exitCode") if isinstance(state, dict) else None
@@ -240,13 +256,9 @@ def _make_tool(item: dict, for_index: bool) -> ToolCall:
         if code not in (None, 0):
             output_parts.append(f"exit code {code}")
             is_error = True
-    details = item.get("resultDetails")
-    if isinstance(details, list):
-        detail_text = _result_details_text(details)
-        if detail_text:
-            output_parts.append(detail_text)
-    elif isinstance(details, str) and details:
-        output_parts.append(details)
+    detail_text = _result_details_text(details)
+    if detail_text:
+        output_parts.append(detail_text)
 
     output = "\n".join(p for p in output_parts if p)
     if for_index and TOOL_OUTPUT_CAP and len(output) > TOOL_OUTPUT_CAP:
@@ -298,14 +310,21 @@ def _extract_response(
         text_parts.append(chunk)
         text_len += len(chunk)
 
+    if isinstance(items, str):
+        return items, "", [], 0
     if not isinstance(items, list):
         return "", "", [], 0
     for item in items:
+        if isinstance(item, str):
+            add_text(item)
+            continue
         if not isinstance(item, dict):
             continue
         kind = item.get("kind")
         if kind == "thinking":
             value = item.get("value")
+            if isinstance(value, list):
+                value = "\n".join(v for v in value if isinstance(v, str) and v)
             if not isinstance(value, str) or not value:
                 continue
             tid = item.get("id")
@@ -330,18 +349,27 @@ def _extract_response(
             ts = item.get("completedAt") or item.get("startedAt")
             if isinstance(ts, (int, float)) and int(ts) > last_ts:
                 last_ts = int(ts)
-        elif kind in (None, "value"):
+        elif kind in (None, "value", "markdownContent"):
             value = item.get("value")
+            if not isinstance(value, str) and isinstance(item.get("content"), dict):
+                value = item["content"].get("value")
             if isinstance(value, str):
                 add_text(value)
 
     return "".join(text_parts), "\n".join(reasoning_parts), tools, last_ts
 
 
+def _child(value: Any, key: Any) -> Any:
+    if isinstance(value, dict) and isinstance(key, str):
+        return value.get(key)
+    if isinstance(value, list) and isinstance(key, int) and 0 <= key < len(value):
+        return value[key]
+    return None
+
+
 def _parse_chat_file(path: str | Path) -> tuple[dict[str, Any], list[dict]]:
     """Replay the chatSessions JSONL patch stream into its session meta + requests."""
-    meta: dict[str, Any] = {"session_id": "", "creation": 0, "title": ""}
-    requests: list[dict] = []
+    session: dict[str, Any] = {}
     with open(path, "rb") as fh:
         for raw in fh:
             if not raw.strip():
@@ -361,53 +389,69 @@ def _parse_chat_file(path: str | Path) -> tuple[dict[str, Any], list[dict]]:
                 continue
             kind = op.get("kind")
             if kind == 0:
-                v = op.get("v")
-                if not isinstance(v, dict):
-                    continue
-                sid = v.get("sessionId")
-                if isinstance(sid, str):
-                    meta["session_id"] = sid
-                cd = v.get("creationDate")
-                if isinstance(cd, (int, float)):
-                    meta["creation"] = int(cd)
-                title = v.get("customTitle")
-                if isinstance(title, str):
-                    meta["title"] = title
-                reqs = v.get("requests")
-                if isinstance(reqs, list):
-                    requests = [r for r in reqs if isinstance(r, dict)]
-            elif kind == 1:
-                k = op.get("k")
-                if (
-                    isinstance(k, list)
-                    and len(k) == 1
-                    and k[0] == "customTitle"
-                    and isinstance(op.get("v"), str)
-                ):
-                    meta["title"] = op["v"]
-            elif kind == 2:
-                k = op.get("k")
-                v = op.get("v")
-                if not isinstance(k, list) or not isinstance(v, list):
-                    continue
-                if k == ["requests"]:
-                    requests.extend(r for r in v if isinstance(r, dict))
-                elif (
-                    len(k) == 3
-                    and k[0] == "requests"
-                    and k[2] == "response"
-                    and isinstance(k[1], int)
-                    and 0 <= k[1] < len(requests)
-                ):
-                    resp = requests[k[1]].get("response")
-                    if not isinstance(resp, list):
-                        resp = []
-                        requests[k[1]]["response"] = resp
-                    resp.extend(v)
-    return meta, requests
+                value = op.get("v")
+                if isinstance(value, dict):
+                    session = value
+                continue
+            keys = op.get("k")
+            if not isinstance(keys, list) or not keys:
+                continue
+            node: Any = session
+            for key in keys[:-1]:
+                node = _child(node, key)
+                if node is None:
+                    break
+            else:
+                last = keys[-1]
+                value = op.get("v")
+                if kind == 1:
+                    if isinstance(node, dict) and isinstance(last, str):
+                        node[last] = value
+                    elif (
+                        isinstance(node, list)
+                        and isinstance(last, int)
+                        and 0 <= last < len(node)
+                    ):
+                        node[last] = value
+                elif kind == 2:
+                    target = _child(node, last)
+                    if target is None and isinstance(node, dict) and isinstance(last, str):
+                        target = []
+                        node[last] = target
+                    if isinstance(target, list):
+                        start = op.get("i")
+                        if isinstance(start, int) and 0 <= start <= len(target):
+                            del target[start:]
+                        if isinstance(value, list):
+                            target.extend(value)
+                elif kind == 3:
+                    if isinstance(node, dict) and isinstance(last, str):
+                        node[last] = None
+                    elif (
+                        isinstance(node, list)
+                        and isinstance(last, int)
+                        and 0 <= last < len(node)
+                    ):
+                        node[last] = None
+
+    creation = session.get("creationDate")
+    title = session.get("customTitle")
+    requests = session.get("requests")
+    meta = {
+        "session_id": str(session.get("sessionId") or ""),
+        "creation": int(creation) if isinstance(creation, (int, float)) else 0,
+        "title": title if isinstance(title, str) else "",
+    }
+    if not isinstance(requests, list):
+        requests = []
+    return meta, [r for r in requests if isinstance(r, dict)]
 
 
-def _user_text(message: dict) -> str:
+def _user_text(message: Any) -> str:
+    if isinstance(message, str):
+        return message
+    if not isinstance(message, dict):
+        return ""
     text = message.get("text")
     if isinstance(text, str):
         return text
@@ -431,11 +475,12 @@ def _chat_records(
     for_index: bool,
     include_raw: bool,
 ) -> list[Any]:
-    message = request.get("message")
-    user_text = _user_text(message if isinstance(message, dict) else {})
+    user_text = _user_text(request.get("message"))
     ts = request.get("timestamp")
     ts = int(ts) if isinstance(ts, (int, float)) else 0
     ts = ts or session.first_ts
+    response_ts = request.get("responseTimestamp")
+    response_ts = int(response_ts) if isinstance(response_ts, (int, float)) else 0
     model = str(request.get("modelId") or "")
     text, reasoning, tools, tool_ts = _extract_response(
         request.get("response"), for_index
@@ -462,7 +507,7 @@ def _chat_records(
             )
         )
     if text or reasoning or tools:
-        assistant_ts = max(ts, tool_ts) if (ts or tool_ts) else 0
+        assistant_ts = max(ts, response_ts, tool_ts) if (ts or response_ts or tool_ts) else 0
         records.append(
             MessageRecord(
                 agent="copilot",

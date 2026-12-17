@@ -98,6 +98,102 @@ def test_parse_chat_patches(provider, built):
     assert assistant2.tools[0].input_summary == "检查 subagent marker"
 
 
+def test_chat_push_patch_rewrites_and_truncates(tmp_path):
+    from sessiondex.provider.copilot import CopilotProvider
+
+    sid = "chat-push-patch"
+    chat = tmp_path / "workspaceStorage" / "abc" / "chatSessions" / f"{sid}.jsonl"
+    chat.parent.mkdir(parents=True)
+    requests = [
+        {
+            "requestId": "request_1",
+            "timestamp": 1000,
+            "message": {"text": "original prompt"},
+            "response": [{"value": "keep"}, {"value": "stale"}],
+        },
+        {
+            "requestId": "request_2",
+            "timestamp": 2000,
+            "message": {"text": "replaced prompt"},
+            "response": [{"value": "replaced response"}],
+        },
+    ]
+    replacement = {
+        "requestId": "request_3",
+        "timestamp": 3000,
+        "message": {"text": "kept prompt"},
+        "response": [{"value": "kept response"}],
+    }
+    discarded = {
+        "requestId": "request_4",
+        "timestamp": 4000,
+        "message": {"text": "discarded prompt"},
+        "response": [{"value": "discarded response"}],
+    }
+    lines = [
+        {"kind": 0, "v": {"sessionId": sid, "creationDate": 1000, "requests": requests}},
+        {"kind": 2, "k": ["requests", 0, "response"], "i": 1, "v": [{"value": "REWRITTEN"}]},
+        {"kind": 2, "k": ["requests"], "i": 1, "v": [replacement, discarded]},
+        {"kind": 2, "k": ["requests"], "i": 2},
+    ]
+    chat.write_bytes(b"".join(orjson.dumps(line) + b"\n" for line in lines))
+
+    provider = CopilotProvider(tmp_path)
+    meta = _meta(provider, sid)
+    out = _collect(provider, meta)
+    assert [m.text for m in out] == [
+        "original prompt", "keepREWRITTEN", "kept prompt", "kept response"
+    ]
+
+
+def test_chat_vscode_result_details_and_thinking_arrays(tmp_path):
+    from sessiondex.provider.copilot import CopilotProvider
+
+    sid = "chat-real-response-shapes"
+    chat = tmp_path / "workspaceStorage" / "abc" / "chatSessions" / f"{sid}.jsonl"
+    chat.parent.mkdir(parents=True)
+    request = {
+        "requestId": "request_1",
+        "timestamp": 1000,
+        "responseTimestamp": 9000,
+        "message": {"text": "run tests"},
+        "response": [
+            {"kind": "thinking", "id": "thinking_1", "value": ["THINK_A", "THINK_B"]},
+            {
+                "kind": "toolInvocationSerialized",
+                "toolCallId": "call_1",
+                "toolId": "run_in_terminal",
+                "toolSpecificData": {
+                    "kind": "terminal",
+                    "commandLine": {"original": "pytest"},
+                },
+                "resultDetails": {
+                    "input": "pytest",
+                    "output": [
+                        {"type": "embed", "value": "RESULT_A"},
+                        {"type": "text", "text": "RESULT_B"},
+                    ],
+                    "isError": True,
+                },
+            },
+            {"kind": "markdownContent", "value": "finished"},
+        ],
+    }
+    chat.write_bytes(orjson.dumps({
+        "kind": 0,
+        "v": {"sessionId": sid, "creationDate": 1000, "requests": [request]},
+    }) + b"\n")
+
+    provider = CopilotProvider(tmp_path)
+    out = _collect(provider, _meta(provider, sid))
+    assistant = out[1]
+    assert assistant.reasoning == "THINK_A\nTHINK_B"
+    assert assistant.text == "finished"
+    assert assistant.ts_ms == 9000
+    assert assistant.tools[0].output == "RESULT_A\nRESULT_B"
+    assert assistant.tools[0].is_error is True
+
+
 def test_chat_raw_round_trip(provider, built):
     cp = built["copilot"]
     meta = _meta(provider, cp["session_id"])
