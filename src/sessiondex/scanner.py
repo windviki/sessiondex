@@ -196,7 +196,7 @@ def prune_missing_sources(idx: Index, cfg: Config | None = None) -> int:
     for row in rows:
         src = str(row["path"])
         if not Path(src).exists():
-            idx.delete_messages_for_src(src)
+            idx.delete_messages_for_src(src, commit=False)
             idx.conn.execute("DELETE FROM sources WHERE path=?", (src,))
             removed += 1
     if removed:

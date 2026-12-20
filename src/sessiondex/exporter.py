@@ -261,8 +261,10 @@ def _clip(text: str, max_chars: int | None) -> tuple[str, bool]:
 def _iso(ms: int | None) -> str | None:
     if not ms:
         return None
-    return _dt.datetime.fromtimestamp(ms / 1000).astimezone().isoformat(
-        timespec="seconds"
+    return (
+        _dt.datetime.fromtimestamp(ms / 1000, tz=_dt.timezone.utc)
+        .astimezone()
+        .isoformat(timespec="seconds")
     )
 
 

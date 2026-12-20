@@ -328,3 +328,53 @@ def test_resumed_scan_state(provider, built, tmp_path):
     assert "AGYNEAR4b1c" in out[0].tools[0].output
     assert "AGYOUT7e2a" in out[0].tools[1].output
     assert state == {"offset": path.stat().st_size, "line": 3}  # nothing left open
+
+
+def test_antigravity_discovers_desktop_dir_without_cli_dir(tmp_path, monkeypatch):
+    from sessiondex.provider import build_providers
+
+    fake_home = tmp_path / "fake-home"
+    desktop = fake_home / ".gemini" / "antigravity"
+    conv_id = "desktop-conv-1"
+    transcript = desktop / "brain" / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_bytes(
+        b"\xef\xbb\xbf"
+        + orjson.dumps({
+            "type": "USER_INPUT",
+            "created_at": "2026-10-23T09:00:00Z",
+            "content": "<USER_REQUEST>\nDesktop prompt\n</USER_REQUEST>",
+        })
+        + b"\n"
+    )
+    (desktop / "conversations").mkdir()
+    (desktop / "conversations" / f"{conv_id}.db").write_bytes(b"")
+
+    monkeypatch.setenv("SESSIONDEX_FAKE_HOME", str(fake_home))
+    monkeypatch.delenv("SESSIONDEX_PROVIDERS_DIR", raising=False)
+    monkeypatch.delenv("SESSIONDEX_ANTIGRAVITY_DIR", raising=False)
+    assert not (fake_home / ".gemini" / "antigravity-cli").exists()
+
+    providers = build_providers(only=["antigravity"])
+    assert "antigravity" in providers
+    metas = providers["antigravity"].discover()
+    assert [m.session_id for m in metas] == [conv_id]
+    assert providers["antigravity"].read_raw({"path": str(transcript), "line": 1})["type"] == "USER_INPUT"
+
+    # When both CLI and Desktop directories exist, duplicate conversation IDs are deduped
+    cli_transcript = (
+        fake_home / ".gemini" / "antigravity-cli" / "brain" / conv_id
+        / ".system_generated" / "logs" / "transcript_full.jsonl"
+    )
+    cli_transcript.parent.mkdir(parents=True)
+    cli_transcript.write_bytes(transcript.read_bytes())
+    cli_convs = fake_home / ".gemini" / "antigravity-cli" / "conversations"
+    cli_convs.mkdir(parents=True)
+    (cli_convs / f"{conv_id}.db").write_bytes(b"")
+    assert len(build_providers(only=["antigravity"])["antigravity"].discover()) == 1
+
+    # SESSIONDEX_PROVIDERS_DIR isolates from ~/.gemini/antigravity
+    isolated = tmp_path / "isolated-providers"
+    (isolated / "antigravity").mkdir(parents=True)
+    monkeypatch.setenv("SESSIONDEX_PROVIDERS_DIR", str(isolated))
+    assert build_providers(only=["antigravity"])["antigravity"].discover() == []

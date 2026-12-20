@@ -163,7 +163,6 @@ def make_snippet(text: str, query: str | None, width: int = 160) -> str:
     """HTML snippet of *text* around the first query match, ``<mark>``-ed."""
     if not text:
         return ""
-    escaped = html.escape(text)
     if query:
         terms = tokenize.tokenize(query)
         patterns = []
@@ -174,23 +173,31 @@ def make_snippet(text: str, query: str | None, width: int = 160) -> str:
                 patterns.append(rf"\b{re.escape(term)}")
         if patterns:
             rx = re.compile("|".join(patterns), re.IGNORECASE)
-            m = rx.search(escaped)
+            m = rx.search(text)
             if m:
                 start = max(0, m.start() - width // 2)
-                end = min(len(escaped), start + width)
-                segment = escaped[start:end]
-                segment = rx.sub(lambda mm: f"<mark>{mm.group(0)}</mark>", segment)
+                end = min(len(text), start + width)
+                segment = text[start:end]
+                parts: list[str] = []
+                last = 0
+                for mm in rx.finditer(segment):
+                    parts.append(html.escape(segment[last : mm.start()]))
+                    parts.append(f"<mark>{html.escape(mm.group(0))}</mark>")
+                    last = mm.end()
+                parts.append(html.escape(segment[last:]))
                 prefix = "…" if start > 0 else ""
-                suffix = "…" if end < len(escaped) else ""
-                return f"{prefix}{segment}{suffix}"
-    return escaped[:width] + ("…" if len(escaped) > width else "")
+                suffix = "…" if end < len(text) else ""
+                return f"{prefix}{''.join(parts)}{suffix}"
+    return html.escape(text[:width]) + ("…" if len(text) > width else "")
 
 
 def _iso(ms: int | None) -> str | None:
     if not ms:
         return None
     return (
-        _dt.datetime.fromtimestamp(ms / 1000).astimezone().isoformat(timespec="seconds")
+        _dt.datetime.fromtimestamp(ms / 1000, tz=_dt.timezone.utc)
+        .astimezone()
+        .isoformat(timespec="seconds")
     )
 
 
@@ -496,8 +503,6 @@ def search_sessions(
             g["best"] = score
             g["best_msg_id"] = mid
             g["best_pref"] = is_pref
-        elif score < g["best"]:
-            g["best"] = score
         if ts_ms > g["latest"]:
             g["latest"] = ts_ms
 

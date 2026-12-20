@@ -53,7 +53,7 @@ sessiondex 是**索引层，不是数据湖**：
 | dsh | `~/.dsh/sessions/**/session.v4.jsonl.zstd` | zstd 压缩的信封记录 |
 | qoder | `~/.qoder-cn/projects/**.jsonl` | Claude 风格 JSONL |
 | opencode | `~/.local/share/opencode/opencode.db` | session/message/part 三表 SQLite |
-| antigravity | `~/.gemini/antigravity-cli/brain/**/transcript_full.jsonl` | 每会话一个步骤 JSONL；`judge` 子 agent 是独立会话 |
+| antigravity | `~/.gemini/antigravity-cli/brain/**/transcript_full.jsonl` + `~/.gemini/antigravity/brain/**/transcript_full.jsonl` | 每会话一个步骤 JSONL；`judge` 子 agent 是独立会话 |
 | copilot | VS Code `User/workspaceStorage/*/chatSessions/*.jsonl` + `*.json` + `~/.copilot/session-state/*/events.jsonl` | 补丁流 JSONL 与完整 JSON 快照（requests → 用户消息 + 助手响应项/工具）；agent-host 事件 JSONL |
 
 所有路径可用环境变量覆盖（`SESSIONDEX_<AGENT>_DIR` 等）。八种格式的字段级

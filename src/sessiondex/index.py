@@ -211,9 +211,13 @@ class Index:
                                  subagent, first_ts, last_ts)
             VALUES(?,?,?,?,?,?,?,?,?)
             ON CONFLICT(agent, session_id) DO UPDATE SET
-              title=excluded.title, cwd=excluded.cwd, file_path=excluded.file_path,
-              sources=excluded.sources, subagent=excluded.subagent,
-              first_ts=excluded.first_ts, last_ts=excluded.last_ts
+              title=CASE WHEN excluded.title <> '' THEN excluded.title ELSE sessions.title END,
+              cwd=CASE WHEN excluded.cwd <> '' THEN excluded.cwd ELSE sessions.cwd END,
+              file_path=CASE WHEN excluded.file_path <> '' THEN excluded.file_path ELSE sessions.file_path END,
+              sources=CASE WHEN excluded.sources <> '[]' THEN excluded.sources ELSE sessions.sources END,
+              subagent=CASE WHEN excluded.subagent <> 0 THEN excluded.subagent ELSE sessions.subagent END,
+              first_ts=CASE WHEN excluded.first_ts <> 0 THEN excluded.first_ts ELSE sessions.first_ts END,
+              last_ts=CASE WHEN excluded.last_ts <> 0 THEN excluded.last_ts ELSE sessions.last_ts END
             """,
             (
                 meta.agent,

@@ -157,10 +157,14 @@ def _parse_events(
         ts = parse_iso_ms(rec.get("time"))
         agent_id = str(rec.get("agentId") or "main")
 
-        if rtype in ("profile.bind", "llm.request"):
+        if rtype in ("profile.bind", "llm.request", "usage.record"):
             alias = rec.get("modelAlias") or rec.get("model") or ""
             if isinstance(alias, str) and alias:
                 current_model[agent_id] = alias
+                if rtype == "usage.record":
+                    for k, open_rec in open_steps.items():
+                        if k[0] == agent_id and not open_rec.model:
+                            open_rec.model = alias
             continue
 
         if rtype in ("agent.message.appended", "context.append_message"):
@@ -344,6 +348,7 @@ class KimiProvider(Provider):
                 SessionMeta(
                     agent=self.name,
                     session_id=str(data.get("id") or session_dir.name),
+                    title=str(data.get("title") or ""),
                     cwd=str(data.get("cwd") or ""),
                     file_path=str(session_dir),
                     first_ts=parse_iso_ms(data.get("createdAt")),
@@ -428,5 +433,7 @@ class KimiProvider(Provider):
     def read_raw(self, locator: dict[str, Any]) -> dict[str, Any]:
         for idx, _offset, raw in _iter_wire_lines(locator["path"]):
             if idx == int(locator.get("line", 0)):
+                if idx == 1:
+                    raw = raw.removeprefix(b"\xef\xbb\xbf")
                 return orjson.loads(raw)
         raise KeyError(f"line {locator.get('line')} not found in {locator['path']}")

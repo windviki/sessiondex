@@ -19,7 +19,6 @@ the whole (small) file; decompressed copies are kept in a bounded LRU cache.
 """
 from __future__ import annotations
 
-import json
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -53,9 +52,11 @@ def _decompress_lines(path: str) -> list[bytes]:
                 break
             chunks.append(chunk)
     lines = b"".join(chunks).splitlines()
+    global _cache_bytes
+    if path in _cache:
+        _cache_bytes -= sum(len(x) for x in _cache[path][1])
     _cache[path] = (fp, lines)
     _cache.move_to_end(path)
-    global _cache_bytes
     _cache_bytes += sum(len(x) for x in lines)
     while _cache_bytes > _DECOMP_CACHE_MAX_BYTES and len(_cache) > 1:
         _, (_, old) = _cache.popitem(last=False)
@@ -267,4 +268,7 @@ class DshProvider(Provider):
 
     def read_raw(self, locator: dict[str, Any]) -> dict[str, Any]:
         lines = _decompress_lines(locator["path"])
-        return orjson.loads(lines[int(locator.get("line", 0)) - 1])
+        want = int(locator.get("line", 0))
+        if want < 1 or want > len(lines):
+            raise KeyError(f"line {want} not found in {locator['path']}")
+        return orjson.loads(lines[want - 1])

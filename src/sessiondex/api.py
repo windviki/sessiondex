@@ -6,9 +6,10 @@ SESSIONDEX_TOKEN to require ``Authorization: Bearer <token>``.
 """
 from __future__ import annotations
 
+import hmac
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Iterator, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -50,14 +51,23 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         mcp_instance = None
         mcp_http = None
 
-    lifespan = None
-    if mcp_instance is not None and hasattr(mcp_instance, "session_manager"):
-        from contextlib import asynccontextmanager
+    idx = Index(cfg.index_path)
+    idx_lock = threading.Lock()
+    stop_event = threading.Event()
+    state = {"last_scan": None, "scanning": False}
 
-        @asynccontextmanager
-        async def lifespan(_app):  # noqa: F811
-            async with mcp_instance.session_manager.run():
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            if mcp_instance is not None and hasattr(mcp_instance, "session_manager"):
+                async with mcp_instance.session_manager.run():
+                    yield
+            else:
                 yield
+        finally:
+            stop_event.set()
+            with idx_lock:
+                idx.close()
 
     app = FastAPI(
         title="sessiondex",
@@ -65,9 +75,6 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         description="Local full-text search & export over AI coding-agent session histories.",
         lifespan=lifespan,
     )
-    idx = Index(cfg.index_path)
-    idx_lock = threading.Lock()
-    state = {"last_scan": None, "scanning": False}
 
     @contextmanager
     def _dedicated_idx() -> Iterator[Index]:
@@ -95,7 +102,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
     if start_background_scan and cfg.scan_interval > 0:
 
         def _bg_loop() -> None:
-            while True:
+            while not stop_event.is_set():
                 try:
                     with idx_lock:
                         busy = state["scanning"]
@@ -103,7 +110,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                         _do_scan(full=False)
                 except Exception:  # noqa: BLE001 - keep the loop alive
                     pass
-                time.sleep(max(cfg.scan_interval, 1))
+                stop_event.wait(max(cfg.scan_interval, 1))
 
         threading.Thread(target=_bg_loop, daemon=True, name="sessiondex-scan").start()
 
@@ -111,7 +118,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
     async def auth(request: Request, call_next):
         if cfg.token and not request.url.path.startswith("/api/health"):
             header = request.headers.get("authorization", "")
-            if header != f"Bearer {cfg.token}":
+            if not hmac.compare_digest(header, f"Bearer {cfg.token}"):
                 return Response(status_code=401, content="unauthorized")
         return await call_next(request)
 

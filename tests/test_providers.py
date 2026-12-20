@@ -332,3 +332,71 @@ def test_claude_iter_messages_attaches_tool_output_before_yielding(providers):
     assert second.tools[0].output == "boot ok"
     assert second.tools[0].result_preview == "boot ok"
     assert second.tools[0].input == {"command": "cat ch011.log | head -50"}
+
+
+def test_kimi_reads_state_title_and_usage_record_model(tmp_path):
+    from sessiondex.provider.kimi import KimiProvider
+
+    session_dir = tmp_path / "sessions" / "wm_test" / "session_kimi_title"
+    wire = session_dir / "agents" / "main" / "wire.jsonl"
+    wire.parent.mkdir(parents=True)
+    (session_dir / "state.json").write_bytes(
+        orjson.dumps({
+            "id": "session_kimi_title",
+            "title": "Kimi 状态标题",
+            "cwd": "C:/work/kimi-proj",
+            "createdAt": "2026-10-22T03:00:00Z",
+            "updatedAt": "2026-10-22T03:01:00Z",
+            "agents": {"main": {}},
+        })
+    )
+    events = [
+        {
+            "type": "context.append_message",
+            "agentId": "main",
+            "time": "2026-10-22T03:00:01Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": "hello kimi"}]},
+        },
+        {
+            "type": "context.append_loop_event",
+            "agentId": "main",
+            "time": "2026-10-22T03:00:02Z",
+            "event": {"type": "step.begin", "turnId": "t1", "step": 1},
+        },
+        {
+            "type": "usage.record",
+            "agentId": "main",
+            "model": "kimi-code/k3.1-pro",
+            "time": "2026-10-22T03:00:03Z",
+        },
+        {
+            "type": "context.append_loop_event",
+            "agentId": "main",
+            "time": "2026-10-22T03:00:04Z",
+            "event": {"type": "content.part", "turnId": "t1", "step": 1, "part": {"type": "text", "text": "hi"}},
+        },
+        {
+            "type": "context.append_loop_event",
+            "agentId": "main",
+            "time": "2026-10-22T03:00:05Z",
+            "event": {"type": "step.end", "turnId": "t1", "step": 1},
+        },
+    ]
+    wire.write_bytes(b"\xef\xbb\xbf" + b"".join(orjson.dumps(e) + b"\n" for e in events))
+
+    provider = KimiProvider(tmp_path)
+    meta = provider.discover()[0]
+    assert meta.title == "Kimi 状态标题"
+    out = []
+    provider.scan_source(str(wire), meta, None, out.append)
+    assert out[1].model == "kimi-code/k3.1-pro"
+    assert provider.read_raw({"path": str(wire), "line": 1})["type"] == "context.append_message"
+
+
+def test_dsh_read_raw_out_of_bounds_raises_keyerror(providers, built):
+    provider = providers["dsh"]
+    meta = provider.discover()[0]
+    with pytest.raises(KeyError):
+        provider.read_raw({"path": meta.file_path, "line": 0})
+    with pytest.raises(KeyError):
+        provider.read_raw({"path": meta.file_path, "line": 9999})

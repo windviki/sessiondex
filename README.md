@@ -54,7 +54,7 @@ sessiondex is an **index layer, not a data lake**:
 | dsh | `~/.dsh/sessions/**/session.v4.jsonl.zstd` | zstd-compressed envelopes |
 | qoder | `~/.qoder-cn/projects/**.jsonl` | Claude-style JSONL |
 | opencode | `~/.local/share/opencode/opencode.db` | `session`/`message`/`part` SQLite |
-| antigravity | `~/.gemini/antigravity-cli/brain/**/transcript_full.jsonl` | per-conversation step JSONL; `judge` subagents are conversations of their own |
+| antigravity | `~/.gemini/antigravity-cli/brain/**/transcript_full.jsonl` + `~/.gemini/antigravity/brain/**/transcript_full.jsonl` | per-conversation step JSONL; `judge` subagents are conversations of their own |
 | copilot | VS Code `User/workspaceStorage/*/chatSessions/*.jsonl` + `*.json` + `~/.copilot/session-state/*/events.jsonl` | patch-stream JSONL and complete JSON snapshots (requests → user message + assistant response items/tools); agent-host event JSONL |
 
 All locations are overridable (`SESSIONDEX_<AGENT>_DIR`, …) — see

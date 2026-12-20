@@ -30,11 +30,12 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Callable, Iterator
+from urllib.parse import unquote, urlsplit
 
 import orjson
 
 from .. import model
-from ..config import default_provider_paths
+from ..config import _home, default_provider_paths
 from ..model import MessageRecord, SessionMeta, ToolCall
 from .base import Provider, file_uri_path, parse_iso_ms, summarize_input
 
@@ -49,10 +50,6 @@ _CUSTOM_TITLE_PATCH_RE = re.compile(
 _KIND1_KEY_RE = re.compile(
     rb'^\{\s*"kind"\s*:\s*1\s*,\s*"k"\s*:\s*(\[[^\]]{1,200}\])'
 )
-
-
-def _home() -> Path:
-    return Path(os.environ.get("SESSIONDEX_FAKE_HOME", Path.home()))
 
 
 def _vscode_workspace_storage_dirs(home: Path) -> list[Path]:
@@ -94,7 +91,13 @@ def _workspace_cwd(chat_file: Path) -> str:
     if not isinstance(obj, dict):
         return ""
     for key in ("folder", "workspace"):
-        cwd = _uri_path(obj.get(key))
+        val = obj.get(key)
+        cwd = _uri_path(val)
+        if not cwd and isinstance(val, str) and val.lower().startswith("vscode-remote://"):
+            try:
+                cwd = _normalize_vscode_path(unquote(urlsplit(val).path))
+            except (TypeError, ValueError):
+                cwd = ""
         if cwd:
             return cwd
     return ""
@@ -1002,6 +1005,8 @@ class CopilotProvider(Provider):
             with open(path, "rb") as fh:
                 for line_no, raw in enumerate(fh, 1):
                     if line_no == want:
+                        if line_no == 1:
+                            raw = raw.removeprefix(b"\xef\xbb\xbf")
                         return orjson.loads(raw)
             raise KeyError(f"line {want} not found in {path}")
         raise KeyError(f"unknown copilot locator kind: {kind!r}")

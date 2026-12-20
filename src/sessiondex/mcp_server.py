@@ -173,6 +173,8 @@ def build_mcp(cfg: Config | None = None) -> Any:
         subagent: Optional[bool] = None,
         tool: Optional[str] = None,
         grep: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
         around_message_id: Optional[int] = None,
         context: int = 3,
         start: Optional[int] = None,
@@ -195,17 +197,20 @@ def build_mcp(cfg: Config | None = None) -> Any:
             or comma-separated parts ("text,thinking,tools,tool_inputs,tool_outputs,raw").
             Use parts="full" or parts="text,tool_outputs" instead of include_raw=true
             to read complete tool inputs/outputs cleanly without giant raw payloads.
+        date_from/date_to: optional time window within the session.
         start/end: 0-based index slice [start:end]; tail: last N matching messages.
         around_message_id + context: center a window around a search hit id.
         grep: regex/substring filter inside the session.
         strip_reminders: remove injected system reminders and skill catalogs.
         """
         try:
+            ts_from, ts_to = _dates(date_from, date_to)
             eff_ctx = max(0, min(context, 50)) if (around_message_id is not None or grep) else 0
             with _open_idx() as idx:
                 result = reader.session_messages(
                     idx, agent, session_id,
                     role=role, subagent=subagent, tools=_csv(tool), grep=grep,
+                    ts_from=ts_from, ts_to=ts_to,
                     around_message_id=around_message_id,
                     context=eff_ctx,
                     start=start, end=end,

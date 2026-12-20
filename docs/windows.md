@@ -46,7 +46,7 @@ unset). `SESSIONDEX_CACHE_DIR` and `SESSIONDEX_INDEX` override these locations.
 | dsh (DeepSeek) | `%USERPROFILE%\.dsh\sessions` | `SESSIONDEX_DSH_DIR` points to `.dsh` |
 | Qoder | `%USERPROFILE%\.qoder-cn\projects` | `SESSIONDEX_QODER_DIR` points to `.qoder-cn` |
 | OpenCode | `%USERPROFILE%\.local\share\opencode\opencode.db` | `SESSIONDEX_OPENCODE_DB`; OpenCode's own `OPENCODE_DB` is also honored |
-| Antigravity (`agy`) | `%USERPROFILE%\.gemini\antigravity-cli` | `SESSIONDEX_ANTIGRAVITY_DIR` |
+| Antigravity (`agy`) | `%USERPROFILE%\.gemini\antigravity-cli` and `%USERPROFILE%\.gemini\antigravity` | `SESSIONDEX_ANTIGRAVITY_DIR` |
 | Copilot CLI | `%USERPROFILE%\.copilot\session-state` | `SESSIONDEX_COPILOT_DIR`; Copilot's own `COPILOT_HOME` is also honored |
 | VS Code Copilot Chat | `%APPDATA%\Code\User\workspaceStorage` | automatic discovery; see below |
 

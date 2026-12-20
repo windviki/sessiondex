@@ -540,3 +540,16 @@ def test_copilot_events_deep_snippet_cwd_enrichment_and_dynamic_cap(tmp_path, mo
     monkeypatch.setattr(model, "TOOL_OUTPUT_CAP", 12)
     out = _collect(provider, _meta(provider, sid))
     assert len(out[0].tools[0].output) == 12
+
+
+def test_copilot_vscode_remote_workspace_cwd(tmp_path):
+    from sessiondex.provider.copilot import _workspace_cwd
+
+    ws_dir = tmp_path / "workspaceStorage" / "remote1"
+    chat_dir = ws_dir / "chatSessions"
+    chat_dir.mkdir(parents=True)
+    (ws_dir / "workspace.json").write_text(
+        '{"folder": "vscode-remote://ssh-remote%2Bcoder@example.com/home/coder/my%20proj"}',
+        encoding="utf-8",
+    )
+    assert _workspace_cwd(chat_dir / "s1.jsonl") == "/home/coder/my proj"

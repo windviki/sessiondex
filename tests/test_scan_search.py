@@ -391,3 +391,81 @@ def test_prune_removes_deleted_source_and_messages(cfg, built):
     scan(index, cfg=cfg, providers=build_providers(cfg), prune=True)
     assert _q(index, "优惠券", agents=["qoder"])["total"] == 0
     index.close()
+
+
+def test_incremental_scan_preserves_enriched_cwd_and_title(cfg, built):
+    index = Index(cfg.index_path)
+    try:
+        scan(index, cfg=cfg, providers=build_providers(cfg))
+        claude_sid = built["claude"]["session_id"]
+        dsh_sid = built["dsh"]["session_id"]
+        copilot_state_sid = built["copilot"]["state_session_id"]
+        assert index.get_session("claude", claude_sid)["cwd"] == "/home/user/proj"
+        assert index.get_session("dsh", dsh_sid)["cwd"] == "/home/user/dsh-proj"
+        assert index.get_session("copilot", copilot_state_sid)["cwd"]
+        claude_title = index.get_session("claude", claude_sid)["title"]
+        assert claude_title
+
+        # Second unchanged incremental scan skips sources; enriched cwd/title must survive
+        scan(index, cfg=cfg, providers=build_providers(cfg))
+        assert index.get_session("claude", claude_sid)["cwd"] == "/home/user/proj"
+        assert index.get_session("claude", claude_sid)["title"] == claude_title
+        assert index.get_session("dsh", dsh_sid)["cwd"] == "/home/user/dsh-proj"
+        assert index.get_session("copilot", copilot_state_sid)["cwd"]
+    finally:
+        index.close()
+
+
+def test_make_snippet_no_false_entity_match_or_split():
+    # Searching "quot" must not highlight HTML-escaped &quot;
+    raw = 'say "hello" & <world>'
+    snip = search_mod.make_snippet(raw, "quot", width=40)
+    assert "<mark>" not in snip
+    assert "&quot;" in snip and "&amp;" in snip and "&lt;world&gt;" in snip
+
+    # Highlighting near entities never splits an HTML entity
+    snip2 = search_mod.make_snippet('prefix ' + ('"' * 20) + ' needle ' + ('&' * 20), "needle", width=16)
+    assert "<mark>needle</mark>" in snip2
+    assert "&qu" not in snip2.replace("&quot;", "")
+
+
+def test_search_sessions_prefer_does_not_corrupt_best_score(tmp_path):
+    from sessiondex.model import MessageRecord, SessionMeta
+
+    index = Index(tmp_path / "index.sqlite")
+    try:
+        s1 = index.upsert_session(SessionMeta(agent="claude", session_id="s1"))
+        # Non-preferred assistant hit with VERY high keyword density (better BM25)
+        index.upsert_message(
+            MessageRecord(
+                agent="claude", session_id="s1", role="assistant", ts_ms=1_700_000_001_000,
+                text="ranktoken ranktoken ranktoken ranktoken ranktoken",
+                locator={"kind": "jsonl", "path": "/tmp/s1.jsonl", "line": 1},
+            ),
+            s1,
+        )
+        # Preferred user hit with lower density
+        user_mid = index.upsert_message(
+            MessageRecord(
+                agent="claude", session_id="s1", role="user", ts_ms=1_700_000_002_000,
+                text="ranktoken please fix this long unrelated filler sentence",
+                locator={"kind": "jsonl", "path": "/tmp/s1.jsonl", "line": 2},
+            ),
+            s1,
+        )
+        s2 = index.upsert_session(SessionMeta(agent="claude", session_id="s2"))
+        # Session 2 has a BETTER preferred user hit, and no non-preferred decoy
+        index.upsert_message(
+            MessageRecord(
+                agent="claude", session_id="s2", role="user", ts_ms=1_700_000_003_000,
+                text="ranktoken ranktoken ranktoken",
+                locator={"kind": "jsonl", "path": "/tmp/s2.jsonl", "line": 1},
+            ),
+            s2,
+        )
+        res = search_mod.search_sessions(index, "ranktoken", prefer=["user"])
+        # s2's preferred hit beats s1's preferred hit (s1's assistant decoy must not poison g["best"])
+        assert [it["session_id"] for it in res["items"]] == ["s2", "s1"]
+        assert res["items"][1]["best_message_id"] == user_mid
+    finally:
+        index.close()

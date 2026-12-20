@@ -34,6 +34,7 @@ lists it.
 """
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -41,7 +42,7 @@ from typing import Any, Callable, Iterator
 
 import orjson
 
-from ..config import default_provider_paths
+from ..config import _home, default_provider_paths
 from ..model import MessageRecord, SessionMeta, ToolCall
 from .base import Provider, file_uri_path, parse_iso_ms, summarize_input
 from .sqlite_provider import sqlite_readonly_uri
@@ -149,6 +150,8 @@ def _parse_transcript(
 
     for line_no, offset, raw in lines:
         marks["end_offset"], marks["end_line"] = offset + len(raw), line_no
+        if line_no == 1:
+            raw = raw.removeprefix(b"\xef\xbb\xbf")
         try:
             rec = orjson.loads(raw)
         except orjson.JSONDecodeError:
@@ -265,15 +268,46 @@ class AntigravityProvider(Provider):
             root = default_provider_paths()["antigravity"]
         super().__init__(root)
 
+    def _extra_roots(self) -> list[Path]:
+        """Also discover ~/.gemini/antigravity when using the default CLI root."""
+        if os.environ.get("SESSIONDEX_ANTIGRAVITY_DIR") or os.environ.get(
+            "SESSIONDEX_PROVIDERS_DIR"
+        ):
+            return []
+        default_root = default_provider_paths().get("antigravity")
+        if default_root is None:
+            return []
+        try:
+            if Path(self.root).resolve() != Path(default_root).resolve():
+                return []
+        except OSError:
+            return []
+        alt = _home() / ".gemini" / "antigravity"
+        if not alt.is_dir():
+            return []
+        try:
+            if alt.resolve() == Path(self.root).resolve():
+                return []
+        except OSError:
+            return []
+        return [alt]
+
+    def _roots(self) -> list[Path]:
+        return [self.root] + self._extra_roots()
+
+    def has_storage(self) -> bool:
+        return self.root.exists() or bool(self._extra_roots())
+
     def _logs_dir(self, conv_dir: Path) -> Path:
         return conv_dir / ".system_generated" / "logs"
 
-    def _summaries(self) -> dict[str, dict] | None:
+    def _summaries(self, root: Path | None = None) -> dict[str, dict] | None:
         """Per-conversation title / workspace / parent link, or None when the
         database cannot be read. It belongs to a running CLI, so it is opened
         read-only and any failure (locked, missing, a newer schema) just
         yields no metadata."""
-        db = self.root / "conversation_summaries.db"
+        base = self.root if root is None else root
+        db = base / "conversation_summaries.db"
         if not db.is_file():
             return None
         try:
@@ -299,17 +333,24 @@ class AntigravityProvider(Provider):
             for row in rows
         }
 
-    def _exists(self, conv_id: str, summaries: dict[str, dict] | None) -> bool:
+    def _exists(
+        self,
+        conv_id: str,
+        summaries: dict[str, dict] | None,
+        root: Path | None = None,
+    ) -> bool:
         """Whether the CLI still lists the conversation. The database it
         streams steps from is the certain sign; the summaries list is the
         fallback for a conversation whose database has not been created yet."""
-        if (self.root / "conversations" / f"{conv_id}.db").is_file():
+        base = self.root if root is None else root
+        if (base / "conversations" / f"{conv_id}.db").is_file():
             return True
         return summaries is None or conv_id in summaries
 
-    def _annotation_title(self, conv_id: str) -> str:
+    def _annotation_title(self, conv_id: str, root: Path | None = None) -> str:
+        base = self.root if root is None else root
         try:
-            text = (self.root / "annotations" / f"{conv_id}.pbtxt").read_text(
+            text = (base / "annotations" / f"{conv_id}.pbtxt").read_text(
                 encoding="utf-8", errors="replace"
             )
         except OSError:
@@ -323,39 +364,62 @@ class AntigravityProvider(Provider):
             return match.group(1)
 
     def discover(self) -> list[SessionMeta]:
-        brain = self.root / "brain"
-        if not brain.is_dir():
-            return []
-        summaries = self._summaries()
-        out: list[SessionMeta] = []
-        for conv_dir in sorted(brain.iterdir()):
-            if not conv_dir.is_dir() or not self._exists(conv_dir.name, summaries):
+        by_id: dict[str, tuple[int, SessionMeta]] = {}
+        for root in self._roots():
+            brain = root / "brain"
+            if not brain.is_dir():
                 continue
-            logs = self._logs_dir(conv_dir)
-            # the clipped transcript only stands in when the full one is absent
-            source = next(
-                (
-                    logs / name
-                    for name in ("transcript_full.jsonl", "transcript.jsonl")
-                    if (logs / name).is_file()
-                ),
-                None,
-            )
-            if source is None:
-                continue
-            info = (summaries or {}).get(conv_dir.name, {})
-            out.append(
-                SessionMeta(
+            summaries = self._summaries(root)
+            for conv_dir in sorted(brain.iterdir()):
+                if not conv_dir.is_dir() or not self._exists(
+                    conv_dir.name, summaries, root
+                ):
+                    continue
+                logs = self._logs_dir(conv_dir)
+                # the clipped transcript only stands in when the full one is absent
+                source = next(
+                    (
+                        logs / name
+                        for name in ("transcript_full.jsonl", "transcript.jsonl")
+                        if (logs / name).is_file()
+                    ),
+                    None,
+                )
+                if source is None:
+                    continue
+                try:
+                    mtime_ns = source.stat().st_mtime_ns
+                except OSError:
+                    mtime_ns = 0
+                info = (summaries or {}).get(conv_dir.name, {})
+                meta = SessionMeta(
                     agent=self.name,
                     session_id=conv_dir.name,
-                    title=info.get("title") or self._annotation_title(conv_dir.name),
+                    title=info.get("title")
+                    or self._annotation_title(conv_dir.name, root),
                     cwd=info.get("cwd", ""),
                     file_path=str(source),
                     subagent=bool(info.get("subagent")),
                     sources=[str(source)],
                 )
-            )
-        return out
+                existing = by_id.get(conv_dir.name)
+                if existing is None or mtime_ns > existing[0]:
+                    if existing is not None:
+                        if not meta.title and existing[1].title:
+                            meta.title = existing[1].title
+                        if not meta.cwd and existing[1].cwd:
+                            meta.cwd = existing[1].cwd
+                        if not meta.subagent and existing[1].subagent:
+                            meta.subagent = existing[1].subagent
+                    by_id[conv_dir.name] = (mtime_ns, meta)
+                else:
+                    if not existing[1].title and meta.title:
+                        existing[1].title = meta.title
+                    if not existing[1].cwd and meta.cwd:
+                        existing[1].cwd = meta.cwd
+                    if not existing[1].subagent and meta.subagent:
+                        existing[1].subagent = meta.subagent
+        return [item[1] for item in by_id.values()]
 
     def scan_source(
         self,
@@ -413,5 +477,7 @@ class AntigravityProvider(Provider):
         want = int(locator.get("line", 0))
         for line_no, _offset, raw in _read_lines(path, 0, 0):
             if line_no == want:
+                if line_no == 1:
+                    raw = raw.removeprefix(b"\xef\xbb\xbf")
                 return orjson.loads(raw)
         raise KeyError(f"line {want} not found in {path}")

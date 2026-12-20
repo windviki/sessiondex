@@ -210,9 +210,9 @@ def session_messages(
                 if t.get("result_preview"):
                     t["result_preview"], _ = _clip(t["result_preview"], max_tool_output_chars)
         item["ts"] = (
-            _dt.datetime.fromtimestamp(rec.ts_ms / 1000).astimezone().isoformat(
-                timespec="seconds"
-            )
+            _dt.datetime.fromtimestamp(rec.ts_ms / 1000, tz=_dt.timezone.utc)
+            .astimezone()
+            .isoformat(timespec="seconds")
             if rec.ts_ms
             else None
         )
@@ -291,6 +291,8 @@ def context_text(
                         continue
                     if idx > start + 80 or budget[0] <= 0:
                         break
+                    if idx == 1:
+                        raw = raw.removeprefix(b"\xef\xbb\xbf")
                     try:
                         _walk_strings(orjson.loads(raw), out, budget)
                     except orjson.JSONDecodeError:

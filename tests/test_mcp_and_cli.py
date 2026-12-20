@@ -307,3 +307,71 @@ def test_skill_copies_stay_in_sync():
         )
     )
     assert manifest["version"] == __version__
+
+
+def test_cli_show_with_rich_markup_brackets_and_json_no_ansi(scanned, built, monkeypatch):
+    for k, v in _env_for(scanned).items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    # Write a message containing Rich-like invalid closing markup tags
+    claude_file = built["claude"]["main"]
+    with open(claude_file, "ab") as fh:
+        fh.write(
+            (
+                json.dumps({
+                    "type": "user",
+                    "timestamp": "2026-10-22T12:00:00Z",
+                    "cwd": "/home/user/proj",
+                    "sessionId": built["claude"]["session_id"],
+                    "message": {
+                        "role": "user",
+                        "content": "[bold]bracket[/invalid] MARKUPTEST",
+                    },
+                })
+                + "\n"
+            ).encode("utf-8")
+        )
+    r = runner.invoke(cli_app, ["scan", "--agent", "claude", "--quiet"])
+    assert r.exit_code == 0, r.output
+
+    sid = built["claude"]["session_id"]
+    r_show = runner.invoke(cli_app, ["show", "claude", sid, "--main-only", "--tail", "1"])
+    assert r_show.exit_code == 0, r_show.output
+    assert "[bold]bracket[/invalid] MARKUPTEST" in r_show.output
+
+    r_json = runner.invoke(cli_app, ["search", "MARKUPTEST", "--json"])
+    assert r_json.exit_code == 0, r_json.output
+    assert "\x1b[" not in r_json.stdout
+    assert json.loads(r_json.stdout)["total"] == 1
+
+
+def test_cli_serve_passes_asgi_app(scanned, monkeypatch):
+    import fastapi
+    import uvicorn
+
+    for k, v in _env_for(scanned).items():
+        monkeypatch.setenv(k, v)
+    captured = {}
+
+    def fake_run(target, **kwargs):
+        captured["target"] = target
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+    r = runner.invoke(cli_app, ["serve", "--no-scan", "--port", "18999"])
+    assert r.exit_code == 0, r.output
+    assert isinstance(captured["target"], fastapi.FastAPI)
+    assert captured["kwargs"]["port"] == 18999
+
+
+def test_mcp_get_session_messages_date_filter(scanned, built):
+    mcp = build_mcp(scanned)
+    sid = built["claude"]["session_id"]
+    empty = json.loads(_call(mcp, "get_session_messages", {
+        "agent": "claude", "session_id": sid, "date_from": "2099-01-01",
+    }))
+    assert empty["returned"] == 0
+    bad = json.loads(_call(mcp, "get_session_messages", {
+        "agent": "claude", "session_id": sid, "date_from": "not-a-date",
+    }))
+    assert "error" in bad

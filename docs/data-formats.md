@@ -34,8 +34,9 @@ input is usually a plain string content.
 
 ## Kimi Code — `~/.kimi-code/sessions/wd_<name>_<hash>/session_<uuid>/`
 
-- `state.json`: `{id, cwd, createdAt, updatedAt, agents{main, agent-N}}` —
-  timestamps are epoch ms **or** ISO strings depending on version.
+- `state.json`: `{id, title, cwd, createdAt, updatedAt, agents{main, agent-N}}` —
+  timestamps are epoch ms **or** ISO strings depending on version. `title` is
+  used when present.
 - Per agent stream `agents/<agentId>/wire.jsonl` (event protocol ~1.5):
   - `agent.message.appended` → `message.message.{role, content[]}` (text
     blocks `{"type":"text"}`, thinking blocks use the key **`think`**);
@@ -46,8 +47,8 @@ input is usually a plain string content.
   - Newer streams use `context.append_message` with a direct `{role, content}`
     payload for user messages. Assistant work is grouped by `turnId` and
     `step`: `step.begin`, `content.part` (`part.text` / `part.think`), tool
-    events, then `step.end` (which carries the model). Tool-only steps are
-    indexed too.
+    events, then `step.end` (model may appear on `profile.bind`, `llm.request`,
+    `usage.record`, or `step.end`). Tool-only steps are indexed too.
 - Legacy tool calls attach to the most recent assistant message. Step-based
   calls attach to their own step; incremental scans retain a rewind marker
   until `step.end` so results appended later are not lost.
@@ -89,7 +90,12 @@ with `text` / `reasoning` / `tool` (`data.tool` is the tool name,
 sessiondex honors OpenCode's `OPENCODE_DB` override as well as
 `SESSIONDEX_OPENCODE_DB`.
 
-## Antigravity CLI (`agy`) — `~/.gemini/antigravity-cli/`
+## Antigravity (`agy`) — `~/.gemini/antigravity-cli/` and `~/.gemini/antigravity/`
+
+Both the CLI directory (`~/.gemini/antigravity-cli`) and the Desktop/App
+directory (`~/.gemini/antigravity`) share the same layout and are discovered
+by default when `SESSIONDEX_ANTIGRAVITY_DIR` / `SESSIONDEX_PROVIDERS_DIR` are
+not set (deduplicated by conversation id).
 
 - One directory per conversation under `brain/<conversation-uuid>/`, so
   every `invoke_subagent` child (e.g. a `judge`) is a session of its own.
@@ -127,7 +133,8 @@ sessiondex honors OpenCode's `OPENCODE_DB` override as well as
   directly, including pretty-printed JSON, while patch streams are replayed.
 - The workspace folder comes from
   the sibling `workspaceStorage/<hash>/workspace.json` (`folder` / `workspace`
-  `file://` URI, percent-decoded). On Windows the user root is
+  `file://` URI, percent-decoded; `vscode-remote://` URIs also decode to their
+  remote path). On Windows the user root is
   `%APPDATA%\Code\User` (with corresponding Insiders/VSCodium editions), on
   macOS `~/Library/Application Support/Code/User`, and on Linux
   `~/.config/Code/User`. Portable VS Code is discovered via

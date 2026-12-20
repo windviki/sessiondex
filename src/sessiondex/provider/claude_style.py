@@ -35,6 +35,8 @@ def parse_claude_line(
     with no indexable content, e.g. pure tool_result carriers in index mode)
     while the tool lists are still populated so callers can attach outputs.
     """
+    if line_no == 1 and isinstance(raw, bytes):
+        raw = raw.removeprefix(b"\xef\xbb\xbf")
     try:
         rec = orjson.loads(raw)
     except orjson.JSONDecodeError:
@@ -285,5 +287,7 @@ class ClaudeStyleProvider(Provider):
         with open(path, "rb") as fh:
             for idx, raw in enumerate(fh, start=1):
                 if idx == want:
+                    if idx == 1:
+                        raw = raw.removeprefix(b"\xef\xbb\xbf")
                     return orjson.loads(raw)
         raise KeyError(f"line {want} not found in {path}")

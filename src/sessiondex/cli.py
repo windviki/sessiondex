@@ -69,6 +69,11 @@ def _parse_dates(date_from: Optional[str], date_to: Optional[str]):
         raise typer.Exit(2) from None
 
 
+def _print_json(data: object) -> None:
+    """Write clean UTF-8 JSON directly to stdout (no Rich wrapping or ANSI)."""
+    sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2, default=str) + "\n")
+
+
 @app.command()
 def scan(
     full: bool = typer.Option(False, "--full", help="rebuild the index (or specified agents) from scratch"),
@@ -157,9 +162,9 @@ def search(
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(2) from None
     if as_json:
-        console.print_json(json.dumps(result, ensure_ascii=False))
+        _print_json(result)
         return
-    table = Table(title=f"{result['total']} match(es) for {q!r}")
+    table = Table(title=f"{result['total']} match(es) for {rich_escape(repr(q))}")
     table.add_column("id", style="dim", justify="right")
     table.add_column("ts", style="dim")
     table.add_column("agent")
@@ -171,11 +176,11 @@ def search(
         table.add_row(
             str(item["id"]),
             (item["ts"] or "")[:19],
-            item["agent"],
+            rich_escape(item["agent"]),
             "[blue]user[/blue]" if item["role"] == "user" else "[green]agent[/green]",
-            item.get("model") or "-",
-            (item["session"]["session_id"] or "")[-30:],
-            _MARK.sub("", item["snippet"]).replace("\n", " "),
+            rich_escape(item.get("model") or "-"),
+            rich_escape((item["session"]["session_id"] or "")[-30:]),
+            rich_escape(_MARK.sub("", item["snippet"]).replace("\n", " ")),
         )
     console.print(table)
 
@@ -229,7 +234,7 @@ def sessions_cmd(
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(2) from None
     if as_json:
-        console.print_json(json.dumps(result, ensure_ascii=False))
+        _print_json(result)
         return
     table = Table(title=f"{result['total']} session(s)")
     table.add_column("agent")
@@ -241,9 +246,13 @@ def sessions_cmd(
     table.add_column("title", max_width=40, overflow="ellipsis")
     for s in result["items"]:
         table.add_row(
-            s["agent"], s["session_id"][-36:], (s["last_ts"] or "")[:19],
-            str(s["matched_messages"]), ", ".join(s.get("models") or []) or "-",
-            s["cwd"], _MARK.sub("", s["title"] or ""),
+            rich_escape(s["agent"]),
+            rich_escape(s["session_id"][-36:]),
+            (s["last_ts"] or "")[:19],
+            str(s["matched_messages"]),
+            rich_escape(", ".join(s.get("models") or []) or "-"),
+            rich_escape(s["cwd"]),
+            rich_escape(_MARK.sub("", s["title"] or "")),
         )
     console.print(table)
 
@@ -318,11 +327,11 @@ def show(
         if output is not None:
             manifest = {k: v for k, v in res.items() if k not in ("content", "data", "outline")}
             if as_json:
-                console.print_json(json.dumps(manifest, ensure_ascii=False))
+                _print_json(manifest)
             else:
                 console.print(
                     f"[green]wrote[/green] {res['returned']} item(s) "
-                    f"({res['bytes']} bytes, {res['format']}) -> {res['path']}"
+                    f"({res['bytes']} bytes, {res['format']}) -> {rich_escape(str(res['path']))}"
                 )
             return
         sys.stdout.write(res["content"])
@@ -350,12 +359,13 @@ def show(
         err.print(f"[red]session not found: {agent}/{session_id}[/red]")
         raise typer.Exit(1)
     if as_json:
-        console.print_json(json.dumps(result, ensure_ascii=False))
+        _print_json(result)
         return
     sess = result["session"]
     console.print(
-        f"[bold]{result['agent']}[/bold]/{result['session_id']}\n"
-        f"  title: {sess['title'] or '-'}\n  cwd: {sess['cwd'] or '-'}"
+        f"[bold]{rich_escape(result['agent'])}[/bold]/{rich_escape(result['session_id'])}\n"
+        f"  title: {rich_escape(sess['title'] or '-')}\n"
+        f"  cwd: {rich_escape(sess['cwd'] or '-')}"
         f"  messages: {result['total']} (showing {result['returned']})"
     )
     for m in result["messages"]:
@@ -363,17 +373,24 @@ def show(
         idx_tag = f"[#{m['index']}] " if "index" in m else ""
         head = (
             f"{idx_tag}{who} {(m['ts'] or '')[:19]} "
-            f"[magenta]{m.get('model') or '-'}[/magenta] "
-            f"#{m['locator'].get('line', m['locator'].get('message_id', ''))}"
+            f"[magenta]{rich_escape(m.get('model') or '-')}[/magenta] "
+            f"#{rich_escape(str(m['locator'].get('line', m['locator'].get('message_id', ''))))}"
         )
         console.rule(head)
         thinking = m.get("thinking") or m.get("reasoning") or ""
         text = m.get("text") or (thinking[:400] + ("…" if len(thinking) > 400 else ""))
-        console.print(text or "[dim](tool call)[/dim]")
+        if text:
+            console.print(text, markup=False)
+        else:
+            console.print("[dim](tool call)[/dim]")
         for t in m.get("tools") or []:
-            console.print(f"  [magenta]{t['name']}[/magenta] {t.get('input_summary', '')[:120]}")
-            if t.get("output"):
-                console.print(f"    [dim]{t['output'][:200]}[/dim]")
+            console.print(
+                f"  [magenta]{rich_escape(t['name'])}[/magenta]"
+                f" {rich_escape(str(t.get('input_summary', '')[:120]))}"
+            )
+            out = t.get("output") or t.get("result_preview") or ""
+            if out:
+                console.print(f"    [dim]{rich_escape(str(out)[:200])}[/dim]")
 
 
 @app.command("export")
@@ -456,12 +473,12 @@ def export_cmd(
     if output is not None:
         manifest = {k: v for k, v in res.items() if k not in ("content", "data", "outline")}
         if as_json:
-            sys.stdout.write(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+            _print_json(manifest)
         else:
             console.print(
-                f"[green]exported[/green] {res['agent']}/{res['session_id']} "
+                f"[green]exported[/green] {rich_escape(res['agent'])}/{rich_escape(res['session_id'])} "
                 f"({res['returned']}/{res['total']} items, {res['format']}, "
-                f"parts={','.join(res['parts'])}, {res['bytes']} bytes) -> {res['path']}"
+                f"parts={','.join(res['parts'])}, {res['bytes']} bytes) -> {rich_escape(str(res['path']))}"
             )
         return
 
@@ -480,7 +497,7 @@ def status(as_json: bool = typer.Option(False, "--json")) -> None:
         agents_list = search_mod.list_agents(idx)
     if as_json:
         st["agents"] = agents_list
-        console.print_json(json.dumps(st, ensure_ascii=False, default=str))
+        _print_json(st)
         return
     table = Table(title="sessiondex index")
     table.add_column("agent")
@@ -514,7 +531,7 @@ def models(
             ts_from=ts_from, ts_to=ts_to,
         )
     if as_json:
-        console.print_json(json.dumps({"items": rows}, ensure_ascii=False))
+        _print_json({"items": rows})
         return
     table = Table(title="models")
     table.add_column("model", style="cyan")
@@ -523,7 +540,7 @@ def models(
     table.add_column("first", style="dim")
     table.add_column("last", style="dim")
     for r in rows:
-        table.add_row(r["model"], str(r["messages"]), str(r["sessions"]),
+        table.add_row(rich_escape(r["model"]), str(r["messages"]), str(r["sessions"]),
                       (r["first_ts"] or "")[:19], (r["last_ts"] or "")[:19])
     console.print(table)
 
@@ -534,11 +551,11 @@ def agents(as_json: bool = typer.Option(False, "--json")) -> None:
     with _open_index() as idx:
         items = search_mod.list_agents(idx)
     if as_json:
-        console.print_json(json.dumps(items, ensure_ascii=False))
+        _print_json(items)
         return
     for a in items:
         console.print(
-            f"{a['agent']:<12} sessions={a['sessions']:<6} messages={a['messages']:<8}"
+            f"{rich_escape(a['agent']):<12} sessions={a['sessions']:<6} messages={a['messages']:<8}"
             f" last={a['last_activity']}"
         )
 
@@ -553,10 +570,10 @@ def tools(
     with _open_index() as idx:
         items = search_mod.list_tools(idx, agent)[:limit]
     if as_json:
-        console.print_json(json.dumps(items, ensure_ascii=False))
+        _print_json(items)
         return
     for t in items:
-        console.print(f"{t['tool']:<30} {t['count']}")
+        console.print(f"{rich_escape(t['tool']):<30} {t['count']}")
 
 
 @app.command()
@@ -568,13 +585,13 @@ def serve(
     """Run the local HTTP (+MCP) search service."""
     import uvicorn
 
-    from .api import app_factory
+    from .api import create_app
 
     if no_scan:
         os.environ["SESSIONDEX_SCAN_INTERVAL"] = "0"
     cfg = load_config()
     uvicorn.run(
-        app_factory,
+        create_app(cfg, start_background_scan=not no_scan),
         host=host or cfg.host,
         port=port or cfg.port,
         log_level="info",
