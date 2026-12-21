@@ -1,11 +1,13 @@
-"""Command-line interface: scan / search / sessions / show / export / models / serve / status / mcp."""
+"""Command-line interface: scan / search / sessions / show / export / models / serve / web / stop / config / status / mcp."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
 import sys
 import time
+import webbrowser
 from contextlib import contextmanager
 from typing import Iterator, Optional
 
@@ -14,8 +16,8 @@ from rich.console import Console
 from rich.markup import escape as rich_escape
 from rich.table import Table
 
-from . import __version__, exporter, reader, search as search_mod
-from .config import load_config
+from . import __version__, daemon, exporter, reader, search as search_mod
+from .config import default_config_path, load_config, write_default_config
 from .index import Index
 from .scanner import scan_config
 
@@ -489,7 +491,9 @@ def export_cmd(
 
 @app.command()
 def status(as_json: bool = typer.Option(False, "--json")) -> None:
-    """Show index statistics and last scan time."""
+    """Show index statistics, config path, and local HTTP/Web server status."""
+    cfg = load_config()
+    srv = daemon.server_status(cfg, probe=True)
     with _open_index() as idx:
         st = idx.stats()
         st["last_scan"] = time.strftime(
@@ -498,6 +502,9 @@ def status(as_json: bool = typer.Option(False, "--json")) -> None:
         agents_list = search_mod.list_agents(idx)
     if as_json:
         st["agents"] = agents_list
+        st["server"] = srv
+        st["config_path"] = str(cfg.config_path) if cfg.config_path else None
+        st["web_enabled"] = cfg.web_enabled
         _print_json(st)
         return
     table = Table(title="sessiondex index")
@@ -514,6 +521,17 @@ def status(as_json: bool = typer.Option(False, "--json")) -> None:
         f"path: {rich_escape(str(st['index_path']))}  size: {st['index_size_bytes']/1e6:.1f}MB"
         f"  tool-index: {t_idx}  last scan: {st['last_scan'] or '-'}"
     )
+    if srv["running"]:
+        web_note = "Web UI on" if srv["web_enabled"] else "Web UI off (API/MCP only)"
+        pid_note = f"  pid={srv['pid']}" if srv.get("pid") else ""
+        console.print(
+            f"server: [green]running[/green] at {rich_escape(srv['url'])} ({web_note}){pid_note}"
+        )
+    else:
+        cfg_note = "enabled" if cfg.web_enabled else "disabled in config"
+        console.print(
+            f"server: [dim]stopped[/dim] (web UI {cfg_note}; start with `sessiondex web` or `sessiondex serve`)"
+        )
 
 
 @app.command()
@@ -581,22 +599,207 @@ def tools(
 def serve(
     host: Optional[str] = typer.Option(None, "--host"),
     port: Optional[int] = typer.Option(None, "--port"),
+    web: Optional[bool] = typer.Option(
+        None, "--web/--no-web",
+        help="enable or disable the embedded Web UI at / (overrides config.toml and SESSIONDEX_WEB)",
+    ),
     no_scan: bool = typer.Option(False, "--no-scan", help="disable background scanning"),
+    detach: bool = typer.Option(False, "--detach", "-d", help="run in the background as a local daemon"),
 ) -> None:
-    """Run the local HTTP (+MCP) search service."""
+    """Run the local HTTP (+Web UI +MCP) search service."""
     import uvicorn
 
     from .api import create_app
 
-    if no_scan:
-        os.environ["SESSIONDEX_SCAN_INTERVAL"] = "0"
     cfg = load_config()
-    uvicorn.run(
-        create_app(cfg, start_background_scan=not no_scan),
-        host=host or cfg.host,
-        port=port or cfg.port,
-        log_level="info",
+    eff_host = host or cfg.host
+    eff_port = port if port is not None else cfg.port
+    eff_web = cfg.web_enabled if web is None else bool(web)
+    eff_interval = 0 if no_scan else cfg.scan_interval
+    eff_cfg = dataclasses.replace(
+        cfg,
+        host=eff_host,
+        port=eff_port,
+        web_enabled=eff_web,
+        scan_interval=eff_interval,
     )
+
+    if detach:
+        try:
+            info = daemon.spawn_detached(
+                eff_cfg,
+                host=eff_host,
+                port=eff_port,
+                web_enabled=eff_web,
+                no_scan=no_scan,
+            )
+        except RuntimeError as exc:
+            err.print(f"[red]{rich_escape(str(exc))}[/red]")
+            raise typer.Exit(1) from None
+        web_note = "Web UI + REST + MCP" if info["web_enabled"] else "REST + MCP (Web UI disabled)"
+        console.print(
+            f"[green]sessiondex server running[/green] ({web_note}) at {rich_escape(info['url'])}"
+            f"  pid={info['pid']}  log={rich_escape(info['log_path'])}"
+        )
+        return
+
+    url = daemon.server_url(eff_host, eff_port)
+    if eff_web:
+        err.print(f"[green]sessiondex Web UI[/green] -> {rich_escape(url)}  (REST: /api, MCP: /mcp)")
+    else:
+        err.print(
+            f"[yellow]sessiondex API/MCP[/yellow] -> {rich_escape(url)}api/health"
+            "  (Web UI disabled; enable via config.toml [web] enabled = true or --web)"
+        )
+    daemon.write_server_state(eff_cfg, host=eff_host, port=eff_port, web_enabled=eff_web)
+    try:
+        uvicorn.run(
+            create_app(eff_cfg, start_background_scan=not no_scan),
+            host=eff_host,
+            port=eff_port,
+            log_level="info",
+        )
+    finally:
+        daemon.clear_server_state(eff_cfg, pid=os.getpid())
+
+
+@app.command()
+def web(
+    host: Optional[str] = typer.Option(None, "--host"),
+    port: Optional[int] = typer.Option(None, "--port"),
+    detach: bool = typer.Option(False, "--detach", "-d", help="start in the background and return immediately"),
+    open_browser: bool = typer.Option(False, "--open", "-o", help="open the Web UI in your default browser"),
+    no_scan: bool = typer.Option(False, "--no-scan", help="disable background scanning"),
+    force: bool = typer.Option(False, "--force", help="host Web UI even if [web] enabled = false in config.toml"),
+) -> None:
+    """Start (or connect to) the local Web UI for human session search and browsing."""
+    cfg = load_config()
+    if not cfg.web_enabled and not force:
+        cfg_loc = cfg.config_path or default_config_path()
+        err.print(
+            "[yellow]Web UI hosting is disabled in configuration[/yellow]"
+            f" ({rich_escape(str(cfg_loc))} or SESSIONDEX_WEB=0).\n"
+            "Set `[web] enabled = true` in config.toml, unset SESSIONDEX_WEB, or pass `--force`."
+        )
+        raise typer.Exit(1)
+
+    eff_host = host or cfg.host
+    eff_port = port if port is not None else cfg.port
+    eff_cfg = dataclasses.replace(cfg, host=eff_host, port=eff_port, web_enabled=True)
+
+    srv = daemon.server_status(eff_cfg, probe=True)
+    if srv["running"] and srv["port"] == eff_port and srv["web_enabled"]:
+        console.print(f"[green]sessiondex Web UI already running[/green] -> {rich_escape(srv['url'])}")
+        if open_browser:
+            webbrowser.open(srv["url"])
+        return
+
+    if detach:
+        try:
+            info = daemon.spawn_detached(
+                eff_cfg,
+                host=eff_host,
+                port=eff_port,
+                web_enabled=True,
+                no_scan=no_scan,
+            )
+        except RuntimeError as exc:
+            err.print(f"[red]{rich_escape(str(exc))}[/red]")
+            raise typer.Exit(1) from None
+        console.print(
+            f"[green]sessiondex Web UI running[/green] -> {rich_escape(info['url'])}"
+            f"  pid={info['pid']}"
+        )
+        if open_browser:
+            webbrowser.open(info["url"])
+        return
+
+    if open_browser:
+        import threading
+
+        url = daemon.server_url(eff_host, eff_port)
+
+        def _open_when_ready() -> None:
+            for _ in range(30):
+                if daemon.probe_health(eff_host, eff_port, timeout=0.3) is not None:
+                    webbrowser.open(url)
+                    return
+                time.sleep(0.15)
+
+        threading.Thread(target=_open_when_ready, daemon=True).start()
+
+    serve(host=eff_host, port=eff_port, web=True, no_scan=no_scan, detach=False)
+
+
+@app.command()
+def stop() -> None:
+    """Stop a background server started with `sessiondex serve --detach` or `sessiondex web --detach`."""
+    cfg = load_config()
+    ok, msg = daemon.stop_server(cfg)
+    if ok:
+        console.print(f"[green]{rich_escape(msg)}[/green]")
+    else:
+        err.print(f"[yellow]{rich_escape(msg)}[/yellow]")
+        raise typer.Exit(1)
+
+
+@app.command("config")
+def config_cmd(
+    init: bool = typer.Option(False, "--init", help="write a starter config.toml"),
+    no_web: bool = typer.Option(
+        False, "--no-web", help="with --init: write [web] enabled = false (disable local Web UI hosting)"
+    ),
+    force: bool = typer.Option(False, "--force", help="with --init: overwrite an existing config.toml"),
+    show_path: bool = typer.Option(False, "--path", help="print only the config file path"),
+    as_json: bool = typer.Option(False, "--json", help="print resolved config as JSON"),
+) -> None:
+    """Inspect or initialize the sessiondex TOML configuration file."""
+    target = default_config_path()
+    if show_path:
+        sys.stdout.write(str(target) + "\n")
+        return
+    if init:
+        try:
+            written = write_default_config(target, web_enabled=not no_web, overwrite=force)
+        except FileExistsError as exc:
+            err.print(f"[yellow]{rich_escape(str(exc))}[/yellow] (pass --force to overwrite)")
+            raise typer.Exit(1) from None
+        console.print(
+            f"[green]wrote[/green] {rich_escape(str(written))}"
+            f" (web.enabled={'false' if no_web else 'true'})"
+        )
+        return
+
+    cfg = load_config()
+    payload = {
+        "config_path": str(target),
+        "config_exists": target.is_file(),
+        "server": {
+            "host": cfg.host,
+            "port": cfg.port,
+            "scan_interval": cfg.scan_interval,
+            "token_set": bool(cfg.token),
+        },
+        "web": {
+            "enabled": cfg.web_enabled,
+        },
+        "index": {
+            "cache_dir": str(cfg.cache_dir),
+            "path": str(cfg.index_path),
+        },
+        "providers": {k: str(v) for k, v in cfg.providers.items()},
+    }
+    if as_json:
+        _print_json(payload)
+        return
+    exists_tag = "[green]loaded[/green]" if target.is_file() else "[dim]not created (run `sessiondex config --init`)[/dim]"
+    console.print(f"config file: {rich_escape(str(target))} ({exists_tag})")
+    console.print(
+        f"server: host={rich_escape(cfg.host)}  port={cfg.port}"
+        f"  scan_interval={cfg.scan_interval}s  token={'set' if cfg.token else 'none'}"
+    )
+    console.print(f"web UI: {'[green]enabled[/green]' if cfg.web_enabled else '[yellow]disabled[/yellow]'}")
+    console.print(f"index:  {rich_escape(str(cfg.index_path))}")
 
 
 @app.command()

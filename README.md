@@ -73,8 +73,30 @@ uv venv && uv pip install -e '.[dev]'   # or: python -m venv && .venv/bin/pip in
 
 sessiondex scan       # incremental index of all discovered agents
 sessiondex search "ch011" --agent zcode --from today
-sessiondex serve      # optional: REST API + MCP at http://127.0.0.1:8765
+sessiondex web        # local Web UI + REST API + MCP at http://127.0.0.1:8765/
+sessiondex serve -d   # or run detached in the background (`sessiondex stop` to stop)
 ```
+
+### Local Web UI & configuration (`config.toml`)
+
+`sessiondex web` / `sessiondex serve` hosts a zero-build, offline-ready single-page
+Web UI at `http://127.0.0.1:8765/` (also compatible with code-server `/proxy/<port>/`)
+for fast human search, workspace/project browsing, turn-outline navigation, diff-highlighted
+tool inspection, activity heatmaps, keyword clouds, and one-click session export across
+all 8 agents.
+
+Hosting the Web UI is **optional** and controlled via a TOML config file
+(`~/.config/sessiondex/config.toml` on macOS/Linux, `%APPDATA%\sessiondex\config.toml` on
+Windows; override with `SESSIONDEX_CONFIG`):
+
+```bash
+sessiondex config --init            # create starter config.toml (web.enabled = true)
+sessiondex config --init --no-web   # create config.toml with Web UI hosting disabled
+sessiondex serve --no-web           # or disable per-run (or set SESSIONDEX_WEB=0)
+sessiondex status                   # inspect index stats and running server URL
+```
+
+Precedence: CLI flags > `SESSIONDEX_*` environment variables > `config.toml` > defaults.
 
 Python ≥ 3.10 with a SQLite build that includes FTS5 (standard on 3.11+).
 SQLite 3.38 is supported; the index does not require `contentless_delete`.
@@ -150,13 +172,20 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
 
 ## Interfaces
 
+- **Web UI** — embedded zero-dependency SPA hosted at `http://127.0.0.1:8765/`
+  by `sessiondex web` or `sessiondex serve` (opt-out via `[web] enabled = false`
+  in `config.toml`, `SESSIONDEX_WEB=0`, or `--no-web`). Supports all 8 agents,
+  workspace grouping, combinable filters, jump-to-match highlighting, turn outline,
+  edit diffs, raw record inspection, insights heatmap/keyword cloud, and direct export.
 - **CLI** — `scan` / `search` / `sessions` / `models` / `show` / `export` /
-  `status` / `agents` / `tools` / `serve` / `mcp` (all list/search commands
+  `status` / `agents` / `tools` / `serve` (`--detach`, `--web/--no-web`) /
+  `web` / `stop` / `config` / `mcp` (all list/search commands
   take `--json`; `show`/`export` accept unambiguous session-id prefixes and
   `auto` agent resolution).
 - **REST API** — FastAPI on `127.0.0.1:8765` (bind/token configurable), live
   OpenAPI docs at `/docs`. Endpoints: `/api/search`, `/api/sessions`,
-  `/api/sessions/{agent}/{id}/messages`, `/api/sessions/{agent}/{id}/export`,
+  `/api/sessions/{agent}/{id}/messages`, `/api/sessions/{agent}/{id}/outline`,
+  `/api/sessions/{agent}/{id}/export`, `/api/workspaces`, `/api/insights`,
   `/api/agents`, `/api/tools`, `/api/models`, `/api/scan`, `/api/health`,
   `/api/messages/read`. Details in [docs/api.md](docs/api.md).
 - **MCP server** — stdio (`sessiondex mcp`) or streamable-HTTP (`/mcp` while

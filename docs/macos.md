@@ -37,6 +37,22 @@ The index defaults to `~/.cache/sessiondex/index.sqlite` (or
 Running `sessiondex scan --full` rebuilds the index and runs `VACUUM` + WAL
 checkpointing so freed pages are reclaimed on disk.
 
+## Local Web UI & configuration (`config.toml`)
+
+Start the embedded local Web UI for human search and browsing:
+
+```bash
+sessiondex config --init            # writes ~/.config/sessiondex/config.toml (web.enabled = true)
+sessiondex web --open               # launches http://127.0.0.1:8765/ and opens your browser
+sessiondex serve --detach           # or run in the background (check with `sessiondex status`)
+sessiondex stop                     # stop a detached background server
+```
+
+To keep REST/MCP only and disable hosting the Web UI page, set `[web] enabled = false`
+in `~/.config/sessiondex/config.toml` (or initialize with `sessiondex config --init --no-web`,
+set `SESSIONDEX_WEB=0`, or pass `sessiondex serve --no-web`). Precedence is:
+CLI flags > `SESSIONDEX_*` environment variables > `config.toml` > defaults.
+
 ## Agent storage discovered on macOS
 
 | agent | Default macOS storage | Override |

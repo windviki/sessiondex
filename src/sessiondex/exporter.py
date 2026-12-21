@@ -131,6 +131,14 @@ _REMINDER_PATTERNS = (
     re.compile(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", re.S),
     re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.S),
     re.compile(r"<task-notification>.*?</task-notification>", re.S | re.I),
+    re.compile(r"<local-command-caveat>.*?</local-command-caveat>", re.S | re.I),
+    re.compile(r"<command-name>.*?</command-name>", re.S | re.I),
+    re.compile(r"<command-message>.*?</command-message>", re.S | re.I),
+    re.compile(r"<command-args>.*?</command-args>", re.S | re.I),
+    re.compile(r"<local-command-stdout>.*?</local-command-stdout>", re.S | re.I),
+    re.compile(r"<bash-input>.*?</bash-input>", re.S | re.I),
+    re.compile(r"<bash-stdout>.*?</bash-stdout>", re.S | re.I),
+    re.compile(r"<bash-stderr>.*?</bash-stderr>", re.S | re.I),
     re.compile(
         r"The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*\n*",
         re.I,
@@ -141,7 +149,7 @@ _REMINDER_PATTERNS = (
     ),
 )
 # Harness-injected standalone system-context messages stored with role="user"
-# (e.g., ZCode / Claude Code session bootstrap and hook injections).
+# (e.g., ZCode / Claude Code session bootstrap, hook injections, Copilot terminal notices).
 _INJECTED_USER_PREFIXES = (
     "# Environment\nYou have been invoked in the following environment:",
     "# Environment update\n",
@@ -154,7 +162,13 @@ _INJECTED_USER_PREFIXES = (
     "The user hasn't heard from you in a while.",
     "The TodoWrite tool hasn't been used recently.",
 )
-_INJECTED_HOOK_RE = re.compile(r"^[A-Za-z0-9_:-]+ hook additional context:")
+_INJECTED_HOOK_RE = re.compile(
+    r"^(?:"
+    r"[A-Za-z0-9_:-]+ hook additional context:"
+    r"|\[Terminal\s+[0-9a-fA-F-]+\s+notification:"
+    r"|\[(rank\d+|op:\w+|transformers)\][:\]]"
+    r")"
+)
 _MULTI_BLANK = re.compile(r"\n{3,}")
 
 

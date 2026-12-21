@@ -1,11 +1,15 @@
 # REST API reference
 
-Base URL: `http://127.0.0.1:8765` (override with `SESSIONDEX_HOST` /
-`SESSIONDEX_PORT`; `sessiondex serve --host/--port` for one-offs). Live
-OpenAPI docs at `/docs` and `/redoc`.
+Base URL: `http://127.0.0.1:8765` (override via `config.toml`, `SESSIONDEX_HOST` /
+`SESSIONDEX_PORT`, or `sessiondex serve --host/--port`). Live OpenAPI docs at
+`/docs` and `/redoc`. When `[web] enabled = true` (default), the embedded
+single-page Web UI is served at `/`; disable with `[web] enabled = false` in
+`config.toml`, `SESSIONDEX_WEB=0`, or `sessiondex serve --no-web`.
 
-If `SESSIONDEX_TOKEN` is set, every endpoint except `/api/health` requires
-`Authorization: Bearer <token>`.
+If `SESSIONDEX_TOKEN` (or `[server] token`) is set, every API/MCP endpoint
+except `/api/health` requires `Authorization: Bearer <token>` (also accepts
+`X-Sessiondex-Token` or `?token=`). Mutating `POST` endpoints also enforce
+same-origin / loopback `Origin` checks against browser CSRF.
 
 Common parameter conventions:
 
@@ -48,6 +52,16 @@ filter.
 
 Distinct models recorded in the index with message/session counts and time span:
 `[{model, messages, sessions, first_ts, last_ts}]`.
+
+## GET /api/workspaces?agent=&subagent=&date_from=&date_to=&limit=200
+
+Sessions aggregated by normalized working directory (`cwd`), ordered by most
+recent activity: `[{cwd, sessions, messages, agents, last_activity, last_ts_ms}]`.
+
+## GET /api/insights?agent=&cwd=&days=90
+
+Lightweight analytics snapshot for the Web UI: daily activity heatmap (`days`
+7–365), agent/model/tool/workspace breakdowns, and top user-prompt keywords.
 
 ## GET /api/search
 
@@ -106,6 +120,11 @@ Supports all `/api/search` filters (`q`, `agent`, `role`, `date_from`/`date_to`,
 ## GET /api/sessions/{agent}/{session_id}
 
 Session metadata row (or `404`). Supports prefix matching and `agent=auto`.
+
+## GET /api/sessions/{agent}/{session_id}/outline?strip_reminders=true&preview_chars=160
+
+Structured turn-by-turn outline JSON (`turns[]` with `start_index`/`end_index`,
+`user_preview`, per-turn tool counts, plus `role_counts` and `tool_counts`).
 
 ## GET /api/sessions/{agent}/{session_id}/messages
 

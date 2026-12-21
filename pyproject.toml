@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sessiondex"
-version = "0.5.0"
+version = "0.6.0"
 description = "Local full-text index & search service over AI coding-agent session histories (Claude Code, ZCode, Kimi Code, dsh, Qoder, OpenCode, Antigravity, Copilot)"
 readme = "README.md"
 requires-python = ">=3.10"

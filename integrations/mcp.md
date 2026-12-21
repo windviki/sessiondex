@@ -184,11 +184,14 @@ Or add the stdio server directly to `~/.gemini/config/mcp_config.json`:
 }
 ```
 
-## HTTP mode (optional, all agents)
+## HTTP mode & local Web UI (optional, all agents)
 
 ```bash
-sessiondex serve            # 127.0.0.1:8765, REST + /mcp endpoint
+sessiondex web              # 127.0.0.1:8765: Web UI + REST API + /mcp endpoint
+sessiondex serve --detach   # run in the background (`sessiondex stop` to stop)
+sessiondex serve --no-web   # REST + /mcp only (or set [web] enabled = false in config.toml / SESSIONDEX_WEB=0)
 curl "http://127.0.0.1:8765/api/search?q=ch011&agent=zcode&date_from=today"
 ```
 
-Set `SESSIONDEX_TOKEN` to require `Authorization: Bearer <token>`.
+Set `SESSIONDEX_TOKEN` (or `[server] token` in `config.toml`) to require
+`Authorization: Bearer <token>`.

@@ -72,8 +72,29 @@ uv venv && uv pip install -e '.[dev]'   # 或 python -m venv .venv && .venv/bin/
 
 sessiondex scan       # 增量索引所有已发现的 agent
 sessiondex search "ch011" --agent zcode --from today
-sessiondex serve      # 可选：REST + MCP 服务 http://127.0.0.1:8765
+sessiondex web        # 本地 Web 检索页 + REST API + MCP：http://127.0.0.1:8765/
+sessiondex serve -d   # 或后台常驻运行（用 `sessiondex stop` 停止）
 ```
+
+### 本地 Web 检索页与配置文件（`config.toml`）
+
+`sessiondex web` / `sessiondex serve` 内置一个零外部依赖、可离线运行的单文件 Web 页面
+（默认监听 `http://127.0.0.1:8765/`，兼容 code-server `/proxy/<port>/` 相对路径），用于快速
+人工检索与浏览全部 8 个 agent 的会话：支持按项目目录分组、多维度组合检索、命中消息精准跳转
+高亮、右侧轮次大纲导航、Edit 工具红绿 Diff 渲染、原文 Raw JSON 查看、90 天活跃热力图与高频词云，
+以及一键导出多种格式。
+
+是否托管 Web 页面可通过配置文件自由开关（macOS/Linux 默认 `~/.config/sessiondex/config.toml`，
+Windows 默认 `%APPDATA%\sessiondex\config.toml`，可用 `SESSIONDEX_CONFIG` 覆盖）：
+
+```bash
+sessiondex config --init            # 生成默认 config.toml（web.enabled = true）
+sessiondex config --init --no-web   # 生成关闭 Web 页面托管的配置（web.enabled = false）
+sessiondex serve --no-web           # 或单次禁用（也支持 SESSIONDEX_WEB=0）
+sessiondex status                   # 查看索引统计与本地服务地址
+```
+
+配置优先级：CLI 参数 > `SESSIONDEX_*` 环境变量 > `config.toml` > 默认值。
 
 要求 Python ≥ 3.10，SQLite 需带 FTS5（Python 3.11 通常默认启用）。兼容仅支持
 旧版 FTS5 的 SQLite 3.38，不依赖 `contentless_delete`。
@@ -144,15 +165,20 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
 - **MCP 落盘**：`export_session(..., output_path="/tmp/out.md")` 直接写文件并仅
   返回轻量 JSON 清单（字节数/行数/消息数），避免超大回传撑爆上下文。
 
-## 三种调用方式
+## 调用方式
 
+- **Web 检索页** —— `sessiondex web` / `sessiondex serve` 在 `http://127.0.0.1:8765/`
+  托管内置单页应用（可在 `config.toml` 设置 `[web] enabled = false`、环境变量
+  `SESSIONDEX_WEB=0` 或 `--no-web` 关闭）。覆盖全部 8 个 agent，支持项目分组、多条件检索、
+  命中跳转高亮、轮次大纲、Edit Diff、活跃热力图与高频词云、一键导出。
 - **CLI** —— `scan`（支持 `--prune` 与单 agent `--full --agent X`）/ `search` /
   `sessions` / `models` / `show` / `export` / `status` / `agents` / `tools` /
-  `serve` / `mcp`（列表/检索命令均支持 `--json`；`show`/`export` 支持会话 ID
-  前缀自动解析与 `auto` 跨 agent 解析）。
+  `serve`（支持 `--detach`、`--web/--no-web`）/ `web` / `stop` / `config` / `mcp`
+  （列表/检索命令均支持 `--json`；`show`/`export` 支持会话 ID 前缀自动解析与 `auto` 跨 agent 解析）。
 - **REST API** —— FastAPI，默认 `127.0.0.1:8765`（绑定地址与 token 可配），
-  `/docs` 有交互式文档。新增 `/api/sessions/{agent}/{id}/export` 与 `/api/models`，
-  端点详见 [docs/api.md](docs/api.md)。
+  `/docs` 有交互式文档。端点含 `/api/workspaces`、`/api/insights`、
+  `/api/sessions/{agent}/{id}/outline`、`/api/sessions/{agent}/{id}/export` 等，
+  详见 [docs/api.md](docs/api.md)。
 - **MCP server** —— stdio（`sessiondex mcp`，零常驻）或 streamable-HTTP
   （`serve` 时挂载在 `/mcp`）。8 个工具：`search_sessions`、`list_sessions`、
   `get_session_messages`、`export_session`、`list_agents`、`list_tools`、

@@ -29,6 +29,7 @@ sessiondex export <agent|auto> <id-or-prefix> -P <parts> -f <fmt> [-o FILE] # st
 sessiondex show <agent|auto> <id-or-prefix> [--around <msg_id>] --json      # full original messages
 sessiondex scan [--prune]                             # incremental refresh if stale
 sessiondex agents / sessiondex tools / sessiondex models [--json]           # discover values
+sessiondex web [--detach] [--open] / sessiondex stop / sessiondex config    # optional local Web UI & config.toml
 ```
 
 MCP tools (`search_sessions`, `list_sessions`, `get_session_messages`,

@@ -1,8 +1,12 @@
-"""Local REST API over the sessiondex index.
+"""Local REST API & optional embedded Web UI over the sessiondex index.
 
 All endpoints are read-only against agent storage; POST /api/scan only
 updates the sessiondex index. Bind to 127.0.0.1 by default. Set
-SESSIONDEX_TOKEN to require ``Authorization: Bearer <token>``.
+SESSIONDEX_TOKEN (or ``[server] token`` in config.toml) to require
+``Authorization: Bearer <token>``.
+
+The embedded Web UI is served at ``/`` unless disabled via ``[web] enabled = false``
+in ``config.toml``, ``SESSIONDEX_WEB=0``, or ``sessiondex serve --no-web``.
 """
 from __future__ import annotations
 
@@ -10,14 +14,87 @@ import hmac
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import Iterator, Optional
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse
 
 from . import __version__, exporter, reader, search as search_mod
 from .config import Config, load_config
 from .index import Index
 from .scanner import scan
+
+_WEB_INDEX_PATH = Path(__file__).resolve().parent / "web" / "index.html"
+
+
+def _normalize_host_port(host_port: str, scheme: str) -> str:
+    hp = host_port.strip().lower()
+    if not hp:
+        return ""
+    if hp.startswith("["):
+        end = hp.find("]")
+        if end != -1:
+            host = hp[1:end]
+            rest = hp[end + 1 :]
+            port = rest[1:] if rest.startswith(":") else ""
+        else:
+            return hp.strip("[]")
+    elif hp.count(":") == 1:
+        host, port = hp.split(":", 1)
+    else:
+        return hp
+    if (scheme == "http" and port == "80") or (scheme == "https" and port == "443") or not port:
+        return host
+    if ":" in host:
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
+
+
+def _valid_origin(request: Request) -> bool:
+    """Defend mutating POST endpoints against cross-origin browser requests."""
+    if request.headers.get("sec-fetch-site", "").strip().lower() == "same-origin":
+        return True
+    origin = request.headers.get("origin", "").strip()
+    if not origin:
+        return True
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return False
+    if not parsed.netloc or parsed.scheme not in ("http", "https"):
+        return False
+    hostname = (parsed.hostname or "").lower()
+    if hostname in ("127.0.0.1", "localhost", "::1"):
+        return True
+    origin_hp = _normalize_host_port(parsed.netloc, parsed.scheme)
+    req_host = request.headers.get("host", "").strip()
+    if req_host and origin_hp == _normalize_host_port(req_host, parsed.scheme):
+        return True
+    xfh = request.headers.get("x-forwarded-host", "").strip()
+    if xfh:
+        first = xfh.split(",", 1)[0].strip()
+        if first and origin_hp == _normalize_host_port(first, parsed.scheme):
+            return True
+    return False
+
+
+def _token_matches(request: Request, token: str) -> bool:
+    header = request.headers.get("authorization", "")
+    if hmac.compare_digest(header, f"Bearer {token}"):
+        return True
+    alt = request.headers.get("x-sessiondex-token", "")
+    if alt and hmac.compare_digest(alt, token):
+        return True
+    qtok = request.query_params.get("token", "")
+    if qtok and hmac.compare_digest(qtok, token):
+        return True
+    return False
+
+
+def _load_web_html() -> str:
+    return _WEB_INDEX_PATH.read_text(encoding="utf-8")
 
 
 def _parse_date_or_422(value: Optional[str], *, end: bool = False) -> Optional[int]:
@@ -116,11 +193,22 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
 
     @app.middleware("http")
     async def auth(request: Request, call_next):
-        if cfg.token and not request.url.path.startswith("/api/health"):
-            header = request.headers.get("authorization", "")
-            if not hmac.compare_digest(header, f"Bearer {cfg.token}"):
+        path = request.url.path
+        is_health = path.startswith("/api/health")
+        is_web_shell = cfg.web_enabled and path in ("/", "/index.html")
+        if cfg.token and not is_health and not is_web_shell:
+            if not _token_matches(request, cfg.token):
                 return Response(status_code=401, content="unauthorized")
         return await call_next(request)
+
+    if cfg.web_enabled:
+        @app.get("/", include_in_schema=False)
+        @app.get("/index.html", include_in_schema=False)
+        def web_index() -> HTMLResponse:
+            return HTMLResponse(
+                content=_load_web_html(),
+                headers={"Cache-Control": "no-cache"},
+            )
 
     @app.get("/api/health")
     def health() -> dict:
@@ -128,10 +216,14 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
             st = idx.stats()
         st["version"] = __version__
         st["scanning"] = state["scanning"]
+        st["web_enabled"] = cfg.web_enabled
+        st["auth_required"] = bool(cfg.token)
         return st
 
     @app.post("/api/scan")
-    def trigger_scan(full: bool = False, prune: bool = False) -> dict:
+    def trigger_scan(request: Request, full: bool = False, prune: bool = False) -> dict:
+        if not _valid_origin(request):
+            raise HTTPException(403, "cross-origin request rejected")
         return _do_scan(full, prune=prune)
 
     @app.get("/api/agents")
@@ -158,6 +250,40 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                 cwd=cwd,
                 ts_from=_parse_date_or_422(date_from),
                 ts_to=_parse_date_or_422(date_to, end=True),
+            )
+
+    @app.get("/api/workspaces")
+    def workspaces(
+        agent: Optional[str] = None,
+        subagent: Optional[bool] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        limit: int = Query(200, ge=1, le=1000),
+    ) -> list[dict]:
+        ts_from = _parse_date_or_422(date_from)
+        ts_to = _parse_date_or_422(date_to, end=True)
+        with idx_lock:
+            return search_mod.list_workspaces(
+                idx,
+                agents=_csv(agent),
+                subagent=subagent,
+                ts_from=ts_from,
+                ts_to=ts_to,
+                limit=limit,
+            )
+
+    @app.get("/api/insights")
+    def insights(
+        agent: Optional[str] = None,
+        cwd: Optional[str] = None,
+        days: int = Query(90, ge=7, le=365),
+    ) -> dict:
+        with idx_lock:
+            return search_mod.get_insights(
+                idx,
+                agents=_csv(agent),
+                cwd=cwd,
+                days=days,
             )
 
     @app.get("/api/search")
@@ -213,6 +339,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         date_to: Optional[str] = None,
         tool: Optional[str] = Query(None, description="comma-separated tool names"),
         cwd: Optional[str] = None,
+        cwd_exact: bool = False,
         session: Optional[str] = None,
         model: Optional[str] = Query(None, description="comma-separated model ids or globs"),
         fields: Optional[str] = Query(
@@ -235,7 +362,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                     ts_from=ts_from,
                     ts_to=ts_to,
                     tools=_csv(tool),
-                    cwd=cwd, session_id=session, subagent=subagent,
+                    cwd=cwd, cwd_exact=cwd_exact, session_id=session, subagent=subagent,
                     models=_csv(model),
                     fields=_csv(fields),
                     order=order,
@@ -261,6 +388,29 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         detail.pop("id", None)
         detail["matched"] = matches["items"][0] if matches["items"] else None
         return detail
+
+    @app.get("/api/sessions/{agent}/{session_id}/outline")
+    def session_outline(
+        agent: str,
+        session_id: str,
+        strip_reminders: bool = True,
+        preview_chars: int = Query(160, ge=20, le=500),
+    ) -> dict:
+        try:
+            with _dedicated_idx() as req_idx:
+                result = exporter.build_outline(
+                    req_idx,
+                    agent,
+                    session_id,
+                    strip_reminders=strip_reminders,
+                    preview_chars=preview_chars,
+                    cfg=cfg,
+                )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if result is None:
+            raise HTTPException(404, "session not found")
+        return result
 
     @app.get("/api/sessions/{agent}/{session_id}/messages")
     def session_msgs(
@@ -382,8 +532,10 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         return Response(content=res["content"], media_type=res["mime_type"], headers=headers)
 
     @app.post("/api/messages/read")
-    def read_message(body: dict) -> dict:
+    def read_message(request: Request, body: dict) -> dict:
         """Read the full original record for a locator from /api/search results."""
+        if not _valid_origin(request):
+            raise HTTPException(403, "cross-origin request rejected")
         agent = body.get("agent")
         locator = body.get("locator")
         if not agent or not isinstance(locator, dict):

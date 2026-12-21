@@ -110,13 +110,15 @@ class Filters:
         subagent: bool | None = None,
         models: list[str] | None = None,
         use_tools_index: bool = False,
+        cwd_exact: bool = False,
     ):
         self.agents = [a.strip().lower() for a in agents or [] if a.strip()]
         self.roles = [r.strip().lower() for r in roles or [] if r.strip()]
         self.ts_from = ts_from
         self.ts_to = ts_to
         self.tools = [t.strip() for t in tools or [] if t.strip()]
-        self.cwd = (cwd or "").strip() or None
+        self.cwd_exact = bool(cwd_exact)
+        self.cwd = (cwd or "").strip() if self.cwd_exact and cwd is not None else ((cwd or "").strip() or None)
         self.session_id = (session_id or "").strip() or None
         self.subagent = subagent
         self.models = [m.strip() for m in models or [] if m.strip()]
@@ -151,10 +153,19 @@ class Filters:
                     f" WHERE lower(json_extract(je.value, '$.name')) IN ({marks}))"
                 )
             params.extend(t.lower() for t in self.tools)
-        if self.cwd:
-            clause, glob = _cwd_sql(self.cwd, f"{sess_alias}.cwd")
-            where.append(clause)
-            params.append(glob)
+        if self.cwd is not None:
+            if self.cwd_exact:
+                norm_cwd = (
+                    unicodedata.normalize("NFC", self.cwd)
+                    if self.cwd and not self.cwd.isascii()
+                    else self.cwd
+                )
+                where.append(f"{sess_alias}.cwd = ?")
+                params.append(norm_cwd)
+            else:
+                clause, glob = _cwd_sql(self.cwd, f"{sess_alias}.cwd")
+                where.append(clause)
+                params.append(glob)
         if self.session_id:
             where.append(f"{sess_alias}.session_id = ?")
             params.append(self.session_id)
@@ -389,6 +400,7 @@ def search_sessions(
     ts_to: int | None = None,
     tools: list[str] | None = None,
     cwd: str | None = None,
+    cwd_exact: bool = False,
     session_id: str | None = None,
     subagent: bool | None = None,
     models: list[str] | None = None,
@@ -410,7 +422,7 @@ def search_sessions(
     norm_fields = tokenize.normalize_fields(fields)
     f = Filters(
         agents, roles, ts_from, ts_to, tools, cwd, session_id, subagent,
-        models, use_tools_index=idx.tools_indexed(),
+        models, use_tools_index=idx.tools_indexed(), cwd_exact=cwd_exact,
     )
     where, params = f.sql()
     match = tokenize.fts_query(q, fields=norm_fields) if q and q.strip() else None
@@ -654,3 +666,238 @@ def list_tools(idx: Index, agent: str | None = None) -> list[dict]:
         params,
     ).fetchall()
     return [{"tool": r["name"], "count": r["n"]} for r in rows]
+
+
+def list_workspaces(
+    idx: Index,
+    *,
+    agents: list[str] | None = None,
+    subagent: bool | None = None,
+    ts_from: int | None = None,
+    ts_to: int | None = None,
+    limit: int = 200,
+) -> list[dict]:
+    """Aggregate sessions by working directory (real NFC-normalized cwd)."""
+    where: list[str] = []
+    params: list = []
+    norm_agents = [a.strip().lower() for a in (agents or []) if a.strip()]
+    if norm_agents:
+        where.append(f"s.agent IN ({','.join('?' * len(norm_agents))})")
+        params.extend(norm_agents)
+    if subagent is not None:
+        where.append("s.subagent = ?")
+        params.append(int(subagent))
+    if ts_from is not None:
+        where.append("s.last_ts >= ?")
+        params.append(ts_from)
+    if ts_to is not None:
+        where.append("s.first_ts <= ?")
+        params.append(ts_to)
+    cond = " AND ".join(where) if where else "1=1"
+    rows = idx.conn.execute(
+        f"""
+        SELECT s.cwd AS cwd,
+               COUNT(*) AS sessions,
+               COALESCE(SUM(s.msg_count), 0) AS messages,
+               GROUP_CONCAT(DISTINCT s.agent) AS agents,
+               MAX(s.last_ts) AS last_ts
+        FROM sessions s
+        WHERE {cond}
+        GROUP BY s.cwd
+        ORDER BY last_ts DESC, sessions DESC
+        LIMIT ?
+        """,
+        params + [max(1, min(int(limit), 1000))],
+    ).fetchall()
+    return [
+        {
+            "cwd": r["cwd"] or "",
+            "sessions": int(r["sessions"]),
+            "messages": int(r["messages"] or 0),
+            "agents": sorted(a for a in str(r["agents"] or "").split(",") if a),
+            "last_activity": _iso(r["last_ts"]),
+            "last_ts_ms": int(r["last_ts"] or 0),
+        }
+        for r in rows
+    ]
+
+
+_EN_STOP = {
+    "the", "and", "for", "that", "this", "with", "from", "have", "has", "had",
+    "not", "but", "are", "was", "were", "been", "being", "will", "would", "could",
+    "should", "can", "may", "might", "you", "your", "our", "their", "they", "them",
+    "his", "her", "its", "what", "when", "where", "which", "who", "why", "how",
+    "all", "each", "some", "any", "only", "also", "just", "more", "most", "very",
+    "into", "about", "after", "before", "over", "under", "between", "through",
+    "out", "off", "then", "than", "here", "there", "now", "still", "already",
+    "please", "need", "want", "use", "using", "used", "make", "made", "see",
+    "look", "check", "help", "like", "know", "think", "file", "files", "code",
+    "true", "false", "null", "none", "http", "https", "www", "com", "org",
+    "user", "assistant", "system", "message", "session", "error", "warning",
+}
+_CN_STOP_WORDS = {
+    "一个", "这个", "那个", "可以", "还是", "已经", "因为", "所以", "但是", "如果",
+    "什么", "怎么", "为什么", "然后", "能够", "应该", "需要", "进行", "出来", "起来",
+    "过来", "过去", "就是", "的话", "没有", "自己", "我们", "你们", "他们", "一下",
+    "一些", "现在", "目前", "这里", "那里", "问题", "帮我", "请问", "看看", "帮忙",
+    "实现", "使用", "支持", "添加", "修改", "更新", "处理", "检查", "确认", "是否",
+}
+_CN_SPLIT_RE = re.compile(
+    r"[的了在是我有和就不人都一上也很到说要去你会着没看把被让给用对从向跟与及或更最比等吗呢吧啊哦嗯这那它他她个们为以请帮再又只很挺太]"
+)
+_CN_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_EN_WORD_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_.-]{2,30}\b")
+_LOG_LINE_RE = re.compile(
+    r"^\d{4}[-/]\d{2}[-/]\d{2}|^\d{2}:\d{2}:\d{2}|\|\s*(?:INFO|DEBUG|WARN|ERROR|TRACE)\s*\|"
+)
+
+
+def _extract_keywords(texts: list[str], top_n: int = 60) -> list[dict]:
+    """Fast, zero-dependency CJK + English keyword frequency extraction."""
+    import collections
+
+    counts: collections.Counter[str] = collections.Counter()
+    display_form: dict[str, collections.Counter[str]] = {}
+
+    for raw in texts:
+        if not raw:
+            continue
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s or _LOG_LINE_RE.match(s):
+                continue
+            # English / technical identifiers
+            for m in _EN_WORD_RE.finditer(s):
+                tok = m.group(0).strip("._-")
+                low = tok.lower()
+                if len(low) < 3 or low in _EN_STOP or low.isdigit():
+                    continue
+                if low.startswith(("http", "0x")) or low.count(".") > 2:
+                    continue
+                counts[low] += 1
+                df = display_form.get(low)
+                if df is None:
+                    df = display_form[low] = collections.Counter()
+                df[tok] += 1
+            # Chinese phrases split on common grammatical particles
+            for run in _CN_RUN_RE.findall(s):
+                for seg in _CN_SPLIT_RE.split(run):
+                    n = len(seg)
+                    if n < 2:
+                        continue
+                    if n <= 6:
+                        if seg not in _CN_STOP_WORDS:
+                            counts[seg] += 1
+                    else:
+                        for i in range(0, n - 1):
+                            bg = seg[i : i + 2]
+                            if bg not in _CN_STOP_WORDS:
+                                counts[bg] += 1
+
+    out: list[dict] = []
+    for key, freq in counts.most_common(top_n * 2):
+        if freq < 2 and len(counts) > top_n:
+            continue
+        label = (
+            display_form[key].most_common(1)[0][0]
+            if key in display_form
+            else key
+        )
+        out.append({"word": label, "count": int(freq)})
+        if len(out) >= top_n:
+            break
+    return out
+
+
+def get_insights(
+    idx: Index,
+    *,
+    agents: list[str] | None = None,
+    cwd: str | None = None,
+    days: int = 90,
+) -> dict:
+    """Lightweight analytics snapshot over the index for the Web UI Insights view."""
+    import collections
+
+    eff_days = max(7, min(int(days), 365))
+    now_dt = _dt.datetime.now().astimezone()
+    start_day = (now_dt - _dt.timedelta(days=eff_days - 1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    start_ms = int(start_day.timestamp() * 1000)
+
+    where: list[str] = ["m.ts_ms >= ?"]
+    params: list = [start_ms]
+    norm_agents = [a.strip().lower() for a in (agents or []) if a.strip()]
+    if norm_agents:
+        where.append(f"m.agent IN ({','.join('?' * len(norm_agents))})")
+        params.extend(norm_agents)
+    if cwd and cwd.strip():
+        clause, glob = _cwd_sql(cwd.strip(), "s.cwd")
+        where.append(clause)
+        params.append(glob)
+
+    rows = idx.conn.execute(
+        f"""
+        SELECT m.ts_ms, m.session_rowid
+        FROM messages m JOIN sessions s ON s.id = m.session_rowid
+        WHERE {' AND '.join(where)}
+        """,
+        params,
+    ).fetchall()
+
+    msg_by_day: collections.Counter[str] = collections.Counter()
+    sess_by_day: dict[str, set[int]] = collections.defaultdict(set)
+    for r in rows:
+        ts_ms = int(r["ts_ms"] or 0)
+        if ts_ms <= 0:
+            continue
+        day_str = (
+            _dt.datetime.fromtimestamp(ts_ms / 1000, tz=_dt.timezone.utc)
+            .astimezone()
+            .strftime("%Y-%m-%d")
+        )
+        msg_by_day[day_str] += 1
+        sess_by_day[day_str].add(int(r["session_rowid"]))
+
+    activity = []
+    for offset in range(eff_days):
+        d = (start_day + _dt.timedelta(days=offset)).strftime("%Y-%m-%d")
+        activity.append({
+            "date": d,
+            "messages": int(msg_by_day.get(d, 0)),
+            "sessions": len(sess_by_day.get(d, ())),
+        })
+
+    # Sample recent user snippets for fast keyword cloud
+    kw_where = ["m.role = 'user'", "m.snippet <> ''"]
+    kw_params: list = []
+    if norm_agents:
+        kw_where.append(f"m.agent IN ({','.join('?' * len(norm_agents))})")
+        kw_params.extend(norm_agents)
+    if cwd and cwd.strip():
+        clause, glob = _cwd_sql(cwd.strip(), "s.cwd")
+        kw_where.append(clause)
+        kw_params.append(glob)
+    kw_rows = idx.conn.execute(
+        f"""
+        SELECT m.snippet
+        FROM messages m JOIN sessions s ON s.id = m.session_rowid
+        WHERE {' AND '.join(kw_where)}
+        ORDER BY m.ts_ms DESC
+        LIMIT 3000
+        """,
+        kw_params,
+    ).fetchall()
+    keywords = _extract_keywords([str(r["snippet"]) for r in kw_rows], top_n=60)
+
+    single_agent = norm_agents[0] if len(norm_agents) == 1 else None
+    return {
+        "days": eff_days,
+        "activity": activity,
+        "agents": list_agents(idx),
+        "models": list_models(idx, agents=norm_agents or None, cwd=cwd)[:15],
+        "tools": list_tools(idx, agent=single_agent)[:20],
+        "workspaces": list_workspaces(idx, agents=norm_agents or None, limit=15),
+        "keywords": keywords,
+    }

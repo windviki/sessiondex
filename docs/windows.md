@@ -36,6 +36,22 @@ The index defaults to `%LOCALAPPDATA%\sessiondex\index.sqlite` (or
 `%USERPROFILE%\AppData\Local\sessiondex\index.sqlite` when `LOCALAPPDATA` is
 unset). `SESSIONDEX_CACHE_DIR` and `SESSIONDEX_INDEX` override these locations.
 
+## Local Web UI & configuration (`config.toml`)
+
+The optional TOML config file defaults to `%APPDATA%\sessiondex\config.toml`
+(override with `SESSIONDEX_CONFIG`):
+
+```powershell
+& .\.venv\Scripts\sessiondex.exe config --init         # creates config.toml (web.enabled = true)
+& .\.venv\Scripts\sessiondex.exe web --open            # hosts http://127.0.0.1:8765/ and opens browser
+& .\.venv\Scripts\sessiondex.exe serve --detach        # or run detached in the background
+& .\.venv\Scripts\sessiondex.exe stop                  # stop the background server
+```
+
+Set `[web] enabled = false` in `config.toml` (or run `config --init --no-web`,
+set `$env:SESSIONDEX_WEB = "0"`, or pass `--no-web`) to disable hosting the Web UI
+while keeping the REST API and MCP endpoint active.
+
 ## Agent storage discovered on Windows
 
 | agent | Default Windows storage | Override |
