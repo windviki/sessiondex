@@ -30,8 +30,8 @@ from typing import Any, Callable, Iterator
 
 import orjson
 
-from ..model import MessageRecord, SessionMeta, ToolCall
-from .base import Provider, parse_iso_ms, summarize_input
+from ..model import MessageRecord, SessionMeta, ToolCall, UsageStats
+from .base import Provider, parse_iso_ms, parse_usage_dict, summarize_input
 
 
 def _iter_wire_lines(path: str) -> Iterator[tuple[int, int, bytes]]:
@@ -71,6 +71,15 @@ def _parse_events(
     current_model: dict[str, str] = dict(initial_models or {})
     open_steps: dict[tuple[str, str, str], MessageRecord] = {}
     step_offsets: dict[tuple[str, str, str], tuple[int, int]] = {}
+    sub_id = Path(path).parent.name if subagent else ""
+
+    def _attach_usage(target: MessageRecord | None, usage: UsageStats | None) -> None:
+        if target is None or usage is None:
+            return
+        if target.usage is None:
+            target.usage = usage
+        else:
+            target.usage.add(usage)
 
     def flush() -> Iterator[MessageRecord | tuple[MessageRecord, dict]]:
         for rec in pending:
@@ -131,6 +140,7 @@ def _parse_events(
             role="assistant",
             locator={"kind": "jsonl", "path": path, "line": line_no},
             subagent=subagent,
+            subagent_id=sub_id,
             cwd=session.cwd,
             model=current_model.get(agent_id, ""),
         )
@@ -165,6 +175,13 @@ def _parse_events(
                     for k, open_rec in open_steps.items():
                         if k[0] == agent_id and not open_rec.model:
                             open_rec.model = alias
+            if rtype == "usage.record":
+                u_obj = rec.get("usage") if isinstance(rec.get("usage"), dict) else rec
+                u = parse_usage_dict(u_obj)
+                if u is not None:
+                    open_for_agent = [v for k, v in open_steps.items() if k[0] == agent_id]
+                    target = open_for_agent[-1] if open_for_agent else last_assistant.get(agent_id)
+                    _attach_usage(target, u)
             continue
 
         if rtype in ("agent.message.appended", "context.append_message"):
@@ -207,6 +224,7 @@ def _parse_events(
                 reasoning="\n".join(t for t in thinks if t),
                 locator={"kind": "jsonl", "path": path, "line": line_no},
                 subagent=subagent,
+                subagent_id=sub_id,
                 cwd=session.cwd,
                 model=current_model.get(agent_id, ""),
             )
@@ -293,6 +311,8 @@ def _parse_events(
                     current_model[agent_id] = model_name
                     if record is not None:
                         record.model = model_name
+                if record is not None and record.usage is None and event.get("usage"):
+                    _attach_usage(record, parse_usage_dict(event.get("usage")))
                 if record is not None:
                     if record.text or record.reasoning or record.tools:
                         pending.append(record)

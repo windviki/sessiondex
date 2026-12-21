@@ -747,6 +747,79 @@ button { cursor: pointer; }
   background: var(--panel); border: 1px dashed var(--line2); font-size: 12px; color: var(--dim);
 }
 
+/* ---- Telemetry & Subagent Breakdown ---- */
+.telem-strip {
+  margin-top: 12px; padding-top: 11px; border-top: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 9px;
+}
+.telem-kpis {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 7px;
+}
+.tkpi {
+  background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+  padding: 7px 10px; min-width: 0;
+}
+.tkpi.warn { border-color: rgba(245,179,73,.48); background: var(--warn-bg); }
+.tkpi.err { border-color: rgba(255,112,112,.5); background: var(--err-bg); }
+.tkpi .tk-l { font-size: 10px; color: var(--dim2); text-transform: uppercase; letter-spacing: .4px; font-weight: 700; }
+.tkpi .tk-v { font-size: 14.5px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
+.tkpi .tk-s { font-size: 10px; color: var(--dim2); font-family: var(--mono); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cache-bar-wrap { display: flex; flex-direction: column; gap: 3px; }
+.cache-bar {
+  height: 7px; border-radius: 99px; background: var(--bg); border: 1px solid var(--line);
+  overflow: hidden; display: flex;
+}
+.cache-bar .cb-hit { background: var(--ok); height: 100%; }
+.cache-bar .cb-write { background: var(--purp); height: 100%; }
+.cache-bar .cb-fresh { background: var(--acc); height: 100%; }
+.cache-bar-legend {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  font-size: 10.5px; color: var(--dim2); font-family: var(--mono);
+}
+.cache-bar-legend i {
+  display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: -1px;
+}
+.telem-details {
+  border: 1px solid var(--line); border-radius: 8px; background: var(--bg); overflow: hidden;
+}
+.telem-details summary {
+  list-style: none; padding: 7px 11px; cursor: pointer; font-size: 11.5px; font-weight: 600;
+  color: var(--dim); display: flex; align-items: center; justify-content: space-between;
+  user-select: none;
+}
+.telem-details summary::-webkit-details-marker { display: none; }
+.telem-details summary:hover { background: var(--panel2); color: var(--fg); }
+.telem-table {
+  width: 100%; border-collapse: collapse; font-size: 11.5px; font-family: var(--mono);
+  border-top: 1px solid var(--line);
+}
+.telem-table th, .telem-table td {
+  padding: 5px 8px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap;
+}
+.telem-table th:first-child, .telem-table td:first-child,
+.telem-table th:nth-child(2), .telem-table td:nth-child(2) { text-align: left; }
+.telem-table th { color: var(--dim2); font-weight: 600; font-size: 10.5px; background: var(--panel2); }
+.telem-table tr:last-child td { border-bottom: 0; }
+.telem-table tr.clickable { cursor: pointer; }
+.telem-table tr.clickable:hover td { background: var(--panel2); }
+.u-chip {
+  font-size: 10px; font-family: var(--mono); padding: 1px 6px; border-radius: 4px;
+  background: var(--bg2); color: var(--dim); border: 1px solid var(--line); white-space: nowrap;
+}
+.u-chip.hit-good { color: var(--ok); border-color: rgba(92,214,154,.35); background: var(--ok-bg); }
+.u-chip.hit-mid { color: var(--warn); border-color: rgba(245,179,73,.38); background: var(--warn-bg); }
+.u-chip.hit-low, .u-chip.miss-badge {
+  color: var(--err); border-color: rgba(255,112,112,.45); background: var(--err-bg); font-weight: 700;
+}
+.u-chip.cost-badge { color: var(--ok); border-color: rgba(92,214,154,.35); }
+.parent-link-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11px; color: var(--purp); background: var(--purp-bg);
+  border: 1px solid rgba(180,142,255,.35); border-radius: 99px;
+  padding: 2px 9px; margin-bottom: 8px;
+}
+.parent-link-btn:hover { filter: brightness(1.12); }
+
 @media (max-width: 1120px) {
   .outline-rail { display: none; }
 }
@@ -868,6 +941,9 @@ button { cursor: pointer; }
     <select id="fOrder">
       <option value="bm25">Relevance (BM25)</option>
       <option value="ts">Newest first</option>
+      <option value="tokens">Most tokens</option>
+      <option value="misses">Large cache misses</option>
+      <option value="cost">Highest cost</option>
     </select>
   </div>
   <button class="btn" id="btnResetFilters" style="height:27px;margin-left:auto">Reset</button>
@@ -995,6 +1071,50 @@ button { cursor: pointer; }
     if (n < 1024) return `${n} B`;
     if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
     return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function fmtTok(n) {
+    const v = Number(n || 0);
+    if (!v) return "0";
+    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+    if (v >= 10_000) return `${(v / 1_000).toFixed(1)}k`;
+    if (v >= 1_000) return `${(v / 1_000).toFixed(2)}k`;
+    return String(v);
+  }
+
+  function fmtPct(rate) {
+    if (rate === null || rate === undefined) return "-";
+    return `${(Number(rate) * 100).toFixed(1)}%`;
+  }
+
+  function fmtCost(cost) {
+    if (cost === null || cost === undefined || Number(cost) <= 0) return "";
+    const c = Number(cost);
+    return c < 1 ? `$${c.toFixed(4)}` : `$${c.toFixed(2)}`;
+  }
+
+  function hitClass(rate) {
+    if (rate === null || rate === undefined) return "";
+    if (rate >= 0.7) return "hit-good";
+    if (rate >= 0.4) return "hit-mid";
+    return "hit-low";
+  }
+
+  function renderCompactUsageChips(u) {
+    if (!u || !u.has_usage) return "";
+    const chips = [];
+    if (u.total_tokens) {
+      chips.push(`<span class="u-chip" title="Input ${fmtTok(u.input_tokens)} (fresh ${fmtTok(u.fresh_input_tokens)}, cache ${fmtTok(u.cache_read_tokens)}) / Output ${fmtTok(u.output_tokens)}">${fmtTok(u.total_tokens)} tok</span>`);
+    }
+    if (u.cache_hit_rate !== null && u.cache_hit_rate !== undefined && u.input_tokens > 0) {
+      chips.push(`<span class="u-chip ${hitClass(u.cache_hit_rate)}" title="Cache hit rate">${fmtPct(u.cache_hit_rate)} cache</span>`);
+    }
+    if (u.large_cache_misses > 0) {
+      chips.push(`<span class="u-chip miss-badge" title="${u.large_cache_misses} large cache miss(es) (${fmtTok(u.large_cache_miss_tokens)} fresh tokens)">&#9888; ${u.large_cache_misses} miss</span>`);
+    }
+    const cs = fmtCost(u.cost_usd);
+    if (cs) chips.push(`<span class="u-chip cost-badge" title="Natively recorded cost">${cs}</span>`);
+    return chips.join(" ");
   }
 
   // ---- Auth token bootstrap ----
@@ -1513,16 +1633,21 @@ button { cursor: pointer; }
   function renderSessionRow(s, showCwd) {
     const active = S.session && S.session.agent === s.agent && S.session.session_id === s.session_id;
     const title = s.title || s.session_id;
+    const u = s.usage || {};
+    const tokBit = u.has_usage && u.total_tokens ? `<span class="mono">${fmtTok(u.total_tokens)}t</span>` : "";
+    const missBit = u.large_cache_misses > 0 ? `<span class="u-chip miss-badge" style="padding:0 4px;font-size:9px" title="${u.large_cache_misses} large cache miss(es)">&#9888;${u.large_cache_misses}</span>` : "";
     return (
       `<button class="s-row${active ? " active" : ""}" data-open-agent="${esc(s.agent)}" data-open-sid="${esc(s.session_id)}" title="${esc(title)}">` +
         `<div class="s-row-top">` +
           `<span class="agent-tag" style="--ag-c:${agentColor(s.agent)}">${esc(s.agent)}</span>` +
           `<span class="s-row-title">${esc(title)}</span>` +
+          `${missBit}` +
           `${s.subagent ? '<span class="sub-tag">sub</span>' : ""}` +
         `</div>` +
         `<div class="s-row-sub">` +
           `${showCwd && s.cwd ? `<span class="s-row-cwd" title="${esc(s.cwd)}">${esc(basename(s.cwd))}</span>` : ""}` +
           `<span>${s.msg_count || 0} msgs</span>` +
+          `${tokBit}` +
           `<span class="s-row-time">${esc(fmtDate(s.last_ts))}</span>` +
         `</div>` +
       `</button>`
@@ -1606,13 +1731,16 @@ button { cursor: pointer; }
   function renderInsights(ins) {
     const h = S.health || {};
     const lastScan = h.last_scan ? fmtDate(new Date(h.last_scan).toISOString()) : "never";
+    const gu = ins.usage || {};
 
     // Heatmap levels
     const act = ins.activity || [];
     const maxMsgs = Math.max(1, ...act.map((d) => d.messages || 0));
     const heatCells = act.map((d) => {
       const lv = !d.messages ? 0 : Math.min(4, Math.ceil((d.messages / maxMsgs) * 4));
-      return `<button class="hm-cell" data-lv="${lv}" data-day="${esc(d.date)}" title="${esc(d.date)}: ${d.sessions} sessions, ${d.messages} messages"></button>`;
+      const tokInfo = d.tokens ? ` · ${fmtTok(d.tokens)} tok (fresh ${fmtTok(d.fresh_input_tokens)})` : "";
+      const missInfo = d.large_cache_misses ? ` · ${d.large_cache_misses} cache miss` : "";
+      return `<button class="hm-cell" data-lv="${lv}" data-day="${esc(d.date)}" title="${esc(d.date)}: ${d.sessions} sessions, ${d.messages} messages${tokInfo}${missInfo}"></button>`;
     }).join("");
 
     const makeBars = (items, labelKey, valKey, attr, colorFn) => {
@@ -1621,7 +1749,9 @@ button { cursor: pointer; }
       return `<div class="bar-list">${items.map((x) => {
         const pct = Math.max(2, Math.round(((x[valKey] || 0) / mx) * 100));
         const col = colorFn ? colorFn(x[labelKey]) : "var(--acc)";
-        return `<button class="bar-row" ${attr}="${esc(x[labelKey])}" title="${esc(x[labelKey])}">` +
+        const xu = x.usage || {};
+        const uTip = xu.has_usage ? ` (${fmtTok(xu.total_tokens)} tok, ${fmtPct(xu.cache_hit_rate)} cache${xu.large_cache_misses ? `, ${xu.large_cache_misses} misses` : ""})` : "";
+        return `<button class="bar-row" ${attr}="${esc(x[labelKey])}" title="${esc(x[labelKey])}${esc(uTip)}">` +
           `<span class="bar-lbl">${esc(labelKey === "cwd" ? basename(x[labelKey]) : x[labelKey])}</span>` +
           `<span class="bar-track"><span class="bar-fill" style="width:${pct}%;background:${col}"></span></span>` +
           `<span class="bar-val">${(x[valKey] || 0).toLocaleString()}</span></button>`;
@@ -1640,6 +1770,40 @@ button { cursor: pointer; }
         }).join("")
       : `<span style="color:var(--dim2);font-size:12px">No indexed user messages yet. Click <b>Scan</b> to index local sessions.</span>`;
 
+    const missSessions = ins.top_cache_miss_sessions || [];
+    const missPanelHtml = missSessions.length ? `
+      <div class="ins-panel">
+        <h3>Largest Cache Invalidations <small>Fresh prompt &ge; ${fmtTok(ins.cache_miss_threshold || 20000)} &amp; cache hit &lt; 50% · click to inspect</small></h3>
+        <div style="overflow-x:auto">
+          <table class="telem-table" style="border-top:0">
+            <thead><tr><th>Session</th><th>Agent</th><th>Misses</th><th>Miss Fresh</th><th>Cache Hit</th><th>Total In</th><th>Out</th><th>Cost</th></tr></thead>
+            <tbody>
+              ${missSessions.map((s) => {
+                const su = s.usage || {};
+                return `<tr class="clickable" data-open-agent="${esc(s.agent)}" data-open-sid="${esc(s.session_id)}">` +
+                  `<td style="max-width:280px;overflow:hidden;text-overflow:ellipsis;font-family:var(--sans)" title="${esc(s.title)}">${esc(s.title)}</td>` +
+                  `<td><span class="agent-tag" style="--ag-c:${agentColor(s.agent)}">${esc(s.agent)}</span></td>` +
+                  `<td style="color:var(--err);font-weight:700">${su.large_cache_misses}</td>` +
+                  `<td style="color:var(--warn)">${fmtTok(su.large_cache_miss_tokens)}</td>` +
+                  `<td>${fmtPct(su.cache_hit_rate)}</td>` +
+                  `<td>${fmtTok(su.input_tokens)}</td>` +
+                  `<td>${fmtTok(su.output_tokens)}</td>` +
+                  `<td>${fmtCost(su.cost_usd) || "-"}</td>` +
+                `</tr>`;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>` : "";
+
+    const tokenKpis = gu.has_usage ? `
+      <div class="kpi-grid">
+        <div class="kpi-card"><div class="k-lbl">Total Tokens</div><div class="k-val">${fmtTok(gu.total_tokens)}</div><div class="k-sub">in ${fmtTok(gu.input_tokens)} · out ${fmtTok(gu.output_tokens)}</div></div>
+        <div class="kpi-card"><div class="k-lbl">Cache Hit Rate</div><div class="k-val" style="color:${gu.cache_hit_rate >= 0.7 ? "var(--ok)" : gu.cache_hit_rate >= 0.4 ? "var(--warn)" : "var(--err)"}">${fmtPct(gu.cache_hit_rate)}</div><div class="k-sub">cached ${fmtTok(gu.cache_read_tokens)} · fresh ${fmtTok(gu.fresh_input_tokens)}</div></div>
+        <div class="kpi-card"><div class="k-lbl">Large Cache Misses</div><div class="k-val" style="color:${gu.large_cache_misses > 0 ? "var(--warn)" : "var(--ok)"}">${(gu.large_cache_misses || 0).toLocaleString()}</div><div class="k-sub">${fmtTok(gu.large_cache_miss_tokens)} fresh wasted (&ge;${fmtTok(ins.cache_miss_threshold || 20000)})</div></div>
+        <div class="kpi-card"><div class="k-lbl">Native Cost</div><div class="k-val" style="color:var(--ok)">${fmtCost(gu.cost_usd) || "-"}</div><div class="k-sub">${gu.cost_usd ? "natively reported USD" : "no native cost recorded"}</div></div>
+      </div>` : "";
+
     $("stageScroll").innerHTML = `
       <div class="insights-wrap">
         <div class="kpi-grid">
@@ -1648,6 +1812,8 @@ button { cursor: pointer; }
           <div class="kpi-card"><div class="k-lbl">Index Size</div><div class="k-val">${fmtBytes(h.index_size_bytes)}</div><div class="k-sub">contentless index layer</div></div>
           <div class="kpi-card"><div class="k-lbl">Last Scan</div><div class="k-val" style="font-size:16px;padding-top:5px">${esc(lastScan)}</div><div class="k-sub">read-only over agent stores</div></div>
         </div>
+        ${tokenKpis}
+        ${missPanelHtml}
 
         <div class="ins-panel">
           <h3>Activity Heatmap (Last ${ins.days} Days) <small>Click any day to inspect sessions</small></h3>
@@ -1690,10 +1856,13 @@ button { cursor: pointer; }
     $("outlineRail").classList.add("collapsed");
     $("stageScroll").innerHTML = `<div class="center-msg"><span class="spinner"></span><p>Searching...</p></div>`;
 
+    const effOrder = S.searchMode === "messages"
+      ? (S.order === "ts" ? "ts" : "bm25")
+      : (S.q ? S.order : (S.order === "bm25" ? "ts" : S.order));
     const params = {
       ...activeFilterParams(),
       q: S.q || undefined,
-      order: S.q ? S.order : "ts",
+      order: effOrder,
       limit: 30,
       offset,
     };
@@ -1731,6 +1900,7 @@ button { cursor: pointer; }
             `<span>${s.matched_messages || 0} / ${s.msg_count || 0} msgs</span>` +
             `${models ? `<span class="mono">${esc(models)}</span>` : ""}` +
             `<span class="mono">${esc(fmtFullTs(s.last_ts))}</span>` +
+            `${renderCompactUsageChips(s.usage)}` +
           `</div>` +
           `${s.best_snippet ? `<div class="res-snippet">${s.best_snippet}</div>` : ""}` +
         `</div>`;
@@ -1874,17 +2044,112 @@ button { cursor: pointer; }
     return `sessiondex export ${agent} ${sid}`;
   }
 
+  function renderSessionTelemetry(stats) {
+    if (!stats) return "";
+    const u = stats.usage || {};
+    const uwc = stats.usage_with_children || u;
+    const subagents = stats.subagents || [];
+    const misses = stats.cache_miss_events || [];
+    const thr = stats.cache_miss_threshold || 20000;
+    const hasAny = u.has_usage || uwc.has_usage || subagents.length > 0 || misses.length > 0;
+    if (!hasAny) return "";
+
+    const primary = subagents.some((sa) => sa.kind === "session") ? uwc : u;
+    const inp = primary.input_tokens || 0;
+    const cRead = primary.cache_read_tokens || 0;
+    const cWrite = primary.cache_write_tokens || 0;
+    const uncachedOnly = Math.max(0, (primary.fresh_input_tokens || 0) - cWrite);
+    const pctHit = inp > 0 ? (cRead / inp) * 100 : 0;
+    const pctWrite = inp > 0 ? (cWrite / inp) * 100 : 0;
+    const pctFresh = Math.max(0, 100 - pctHit - pctWrite);
+    const missCls = (primary.large_cache_misses || 0) > 0 ? " warn" : "";
+    const costStr = fmtCost(primary.cost_usd);
+
+    let html = `<div class="telem-strip">`;
+    if (primary.has_usage) {
+      html += `<div class="telem-kpis">` +
+        `<div class="tkpi"><div class="tk-l">Input Tokens</div><div class="tk-v">${fmtTok(inp)}</div><div class="tk-s">${subagents.some((s) => s.kind === "session") ? "incl. child subagents" : "total prompt"}</div></div>` +
+        `<div class="tkpi"><div class="tk-l">Fresh Input</div><div class="tk-v" style="color:var(--acc)">${fmtTok(primary.fresh_input_tokens)}</div><div class="tk-s">${cWrite ? `uncached ${fmtTok(uncachedOnly)} + write ${fmtTok(cWrite)}` : "non-cached prompt"}</div></div>` +
+        `<div class="tkpi"><div class="tk-l">Cache Read</div><div class="tk-v" style="color:var(--ok)">${fmtTok(cRead)}</div><div class="tk-s">hit rate ${fmtPct(primary.cache_hit_rate)}</div></div>` +
+        `<div class="tkpi"><div class="tk-l">Output Tokens</div><div class="tk-v">${fmtTok(primary.output_tokens)}</div><div class="tk-s">${primary.reasoning_tokens ? `incl. ${fmtTok(primary.reasoning_tokens)} think` : "generated"}</div></div>` +
+        `<div class="tkpi${missCls}"><div class="tk-l">Cache Misses</div><div class="tk-v" style="color:${(primary.large_cache_misses || 0) > 0 ? "var(--warn)" : "var(--ok)"}">${primary.large_cache_misses || 0}</div><div class="tk-s">${primary.large_cache_misses ? `${fmtTok(primary.large_cache_miss_tokens)} fresh (&ge;${fmtTok(thr)})` : `none &ge; ${fmtTok(thr)}`}</div></div>` +
+        `${costStr ? `<div class="tkpi"><div class="tk-l">Native Cost</div><div class="tk-v" style="color:var(--ok)">${costStr}</div><div class="tk-s">reported USD</div></div>` : ""}` +
+      `</div>`;
+
+      if (inp > 0) {
+        html += `<div class="cache-bar-wrap">` +
+          `<div class="cache-bar" title="Cache Read ${pctHit.toFixed(1)}% · Cache Write ${pctWrite.toFixed(1)}% · Uncached Fresh ${pctFresh.toFixed(1)}%">` +
+            `<div class="cb-hit" style="width:${pctHit.toFixed(2)}%"></div>` +
+            `<div class="cb-write" style="width:${pctWrite.toFixed(2)}%"></div>` +
+            `<div class="cb-fresh" style="width:${pctFresh.toFixed(2)}%"></div>` +
+          `</div>` +
+          `<div class="cache-bar-legend">` +
+            `<span><i style="background:var(--ok)"></i>Cache Read ${fmtPct(primary.cache_hit_rate)} (${fmtTok(cRead)})</span>` +
+            `${cWrite ? `<span><i style="background:var(--purp)"></i>Cache Write (${fmtTok(cWrite)})</span>` : ""}` +
+            `<span><i style="background:var(--acc)"></i>Fresh Uncached (${fmtTok(uncachedOnly)})</span>` +
+          `</div></div>`;
+      }
+    }
+
+    if (subagents.length > 0) {
+      const mu = stats.main_usage || {};
+      const suTot = stats.subagent_usage || {};
+      html += `<details class="telem-details">` +
+        `<summary><span>Subagents Breakdown (${subagents.length})</span><span class="mono" style="font-size:11px">main ${fmtTok(mu.total_tokens)} · sub ${fmtTok(suTot.total_tokens)}</span></summary>` +
+        `<div style="overflow-x:auto"><table class="telem-table">` +
+        `<thead><tr><th>Scope</th><th>Kind</th><th>Msgs</th><th>Input</th><th>Fresh</th><th>Cache%</th><th>Output</th><th>Miss</th><th>Cost</th></tr></thead><tbody>` +
+        `<tr><td><b>main</b></td><td>main</td><td>-</td><td>${fmtTok(mu.input_tokens)}</td><td>${fmtTok(mu.fresh_input_tokens)}</td><td>${fmtPct(mu.cache_hit_rate)}</td><td>${fmtTok(mu.output_tokens)}</td><td>${mu.large_cache_misses || 0}</td><td>${fmtCost(mu.cost_usd) || "-"}</td></tr>` +
+        subagents.map((sa) => {
+          const su = sa.usage || {};
+          const clickAttr = sa.kind === "session" ? ` class="clickable" data-open-agent="${esc(sa.agent)}" data-open-sid="${esc(sa.session_id)}" title="Open child subagent session"` : "";
+          return `<tr${clickAttr}>` +
+            `<td style="max-width:200px;overflow:hidden;text-overflow:ellipsis">${sa.kind === "session" ? "&#8627; " : ""}${esc(sa.title || sa.id)}</td>` +
+            `<td>${esc(sa.kind)}</td><td>${sa.msg_count || 0}</td>` +
+            `<td>${fmtTok(su.input_tokens)}</td><td>${fmtTok(su.fresh_input_tokens)}</td>` +
+            `<td>${fmtPct(su.cache_hit_rate)}</td><td>${fmtTok(su.output_tokens)}</td>` +
+            `<td style="${su.large_cache_misses ? "color:var(--err);font-weight:700" : ""}">${su.large_cache_misses || 0}</td>` +
+            `<td>${fmtCost(su.cost_usd) || "-"}</td></tr>`;
+        }).join("") +
+        `</tbody></table></div></details>`;
+    }
+
+    if (misses.length > 0) {
+      html += `<details class="telem-details">` +
+        `<summary><span style="color:var(--warn)">&#9888; Large Cache Miss Events (${misses.length})</span><span class="mono" style="font-size:11px">click row to jump to message</span></summary>` +
+        `<div style="overflow-x:auto"><table class="telem-table">` +
+        `<thead><tr><th>Reason</th><th>Scope</th><th>Time</th><th>Fresh</th><th>Total In</th><th>Cache%</th><th>Prev Cache</th></tr></thead><tbody>` +
+        misses.map((ev) =>
+          `<tr class="clickable" data-jump-miss-id="${ev.msg_id}">` +
+            `<td style="color:${ev.reason === "invalidation" ? "var(--err)" : "var(--warn)"};font-weight:600">${esc(ev.reason)}</td>` +
+            `<td>${esc(ev.subagent_id || (ev.subagent ? "subagent" : "main"))}</td>` +
+            `<td>${esc((ev.ts || "").slice(11, 19))}</td>` +
+            `<td style="color:var(--warn);font-weight:700">${fmtTok(ev.fresh_input_tokens)}</td>` +
+            `<td>${fmtTok(ev.input_tokens)}</td>` +
+            `<td>${fmtPct(ev.cache_hit_rate)}</td>` +
+            `<td>${fmtTok(ev.prev_cache_read_tokens)}</td>` +
+          `</tr>`
+        ).join("") +
+        `</tbody></table></div></details>`;
+    }
+
+    html += `</div>`;
+    return html;
+  }
+
   function renderSessionTranscript(jumpMsgId) {
     const sess = S.session;
     const data = sess.data;
     const info = data.session || {};
+    const stats = info.stats || (sess.outline && sess.outline.stats) || null;
     const msgs = data.messages || [];
     const outline = sess.outline;
     const turnTotal = outline ? (outline.turns || []).length : null;
 
     let html = `<div class="transcript-wrap">`;
     // Header card
+    const parentInfo = stats && stats.parent_session;
     html += `<div class="sess-card-head">` +
+      `${parentInfo ? `<button class="parent-link-btn" ${parentInfo.indexed ? `data-open-agent="${esc(parentInfo.agent)}" data-open-sid="${esc(parentInfo.session_id)}"` : ""} title="Parent session: ${esc(parentInfo.session_id)}">&uarr; Parent: ${esc(parentInfo.title || parentInfo.session_id)}</button>` : ""}` +
       `<div class="sess-title-row">` +
         `<span class="agent-tag" style="--ag-c:${agentColor(data.agent)};margin-top:3px">${esc(data.agent)}</span>` +
         `<h1>${esc(info.title || data.session_id)}</h1>` +
@@ -1901,6 +2166,7 @@ button { cursor: pointer; }
         `<button class="btn" id="btnCopySid" style="height:26px;font-size:11.5px">Copy ID</button>` +
         `<button class="btn" id="btnCopyCli" style="height:26px;font-size:11.5px" title="${esc(cliCommandFor(data.agent, data.session_id))}">Copy ${data.agent === "claude" ? "Resume" : "Export"} CLI</button>` +
       `</div>` +
+      `${renderSessionTelemetry(stats)}` +
     `</div>`;
 
     // In-session find bar
@@ -1953,13 +2219,30 @@ button { cursor: pointer; }
           const text = m.text || "";
           if (!text.trim() && !thinking.trim() && !tools.length) continue;
 
+          const mu = m.usage;
+          let msgUsageHtml = "";
+          if (mu) {
+            const parts = [];
+            if (mu.input_tokens) {
+              const hitS = mu.cache_hit_rate !== undefined ? ` ${fmtPct(mu.cache_hit_rate)}c` : "";
+              parts.push(`in ${fmtTok(mu.input_tokens)} (fresh ${fmtTok(mu.fresh_input_tokens)}${hitS})`);
+            }
+            if (mu.output_tokens) parts.push(`out ${fmtTok(mu.output_tokens)}`);
+            const cs = fmtCost(mu.cost_usd);
+            if (cs) parts.push(cs);
+            if (parts.length) msgUsageHtml += `<span class="u-chip">${esc(parts.join(" · "))}</span>`;
+            if (mu.large_cache_miss) {
+              msgUsageHtml += `<span class="u-chip miss-badge" title="Large cache miss: ${fmtTok(mu.fresh_input_tokens)} fresh input">&#9888; CACHE MISS</span>`;
+            }
+          }
           html += `<article class="msg-card ${isUser ? "user" : "assistant"}" data-msg-id="${esc(m.msg_id ?? "")}" data-msg-idx="${esc(m.index)}">`;
           html += `<header class="msg-head">` +
             `<span class="role-pill ${isUser ? "user" : "assistant"}">${isUser ? "User" : "Assistant"}</span>` +
             `<span class="m-idx">#${m.index}</span>` +
             `${m.model ? `<span class="m-model">${esc(m.model)}</span>` : ""}` +
-            `${m.subagent ? '<span class="sub-tag">subagent</span>' : ""}` +
+            `${m.subagent ? `<span class="sub-tag">${esc(m.subagent_id || "subagent")}</span>` : ""}` +
             `${m.ts ? `<span class="mono">${esc(fmtFullTs(m.ts))}</span>` : ""}` +
+            `${msgUsageHtml}` +
             `<span class="m-actions">` +
               `<button class="mini-btn" data-copy-msg="${m.index}">Copy</button>` +
               `${m.locator && Object.keys(m.locator).length ? `<button class="mini-btn" data-raw-idx="${m.index}">Raw</button>` : ""}` +
@@ -2039,11 +2322,18 @@ button { cursor: pointer; }
     body.innerHTML = outline.turns.map((t) => {
       const tools = Object.entries(t.tools || {}).slice(0, 4)
         .map(([k, v]) => `<span class="tn-tool-chip">${esc(k)}&times;${v}</span>`).join("");
+      const tu = t.usage || {};
+      const tokChip = tu.has_usage && tu.total_tokens
+        ? `<span class="tn-tool-chip" title="Input ${fmtTok(tu.input_tokens)}, Fresh ${fmtTok(tu.fresh_input_tokens)}, Output ${fmtTok(tu.output_tokens)}">${fmtTok(tu.total_tokens)}t${tu.cache_hit_rate !== null && tu.cache_hit_rate !== undefined ? ` · ${fmtPct(tu.cache_hit_rate)}` : ""}</span>`
+        : "";
+      const missChip = tu.large_cache_misses > 0
+        ? `<span class="u-chip miss-badge" style="padding:0 4px;font-size:9px" title="${tu.large_cache_misses} large cache miss (${fmtTok(tu.large_cache_miss_tokens)} fresh)">&#9888; miss</span>`
+        : "";
       return (
         `<button class="turn-nav-item" data-outline-start="${t.start_index}" data-outline-end="${t.end_index}">` +
-          `<div class="tn-top"><strong>T${t.turn}</strong><span>#${t.start_index}${t.end_index > t.start_index ? `..#${t.end_index}` : ""}</span><span style="margin-left:auto">${esc((t.ts || "").slice(11, 16))}</span></div>` +
+          `<div class="tn-top"><strong>T${t.turn}</strong><span>#${t.start_index}${t.end_index > t.start_index ? `..#${t.end_index}` : ""}</span>${missChip}<span style="margin-left:auto">${esc((t.ts || "").slice(11, 16))}</span></div>` +
           `<div class="tn-prev">${esc(t.user_preview || "(message)")}</div>` +
-          `${tools ? `<div class="tn-tools">${tools}</div>` : ""}` +
+          `${(tools || tokChip) ? `<div class="tn-tools">${tokChip}${tools}</div>` : ""}` +
         `</button>`
       );
     }).join("");
@@ -2230,7 +2520,12 @@ button { cursor: pointer; }
     $("fFields").addEventListener("change", (e) => { S.fields = e.target.value; triggerSearchOrReload(); });
     $("fTool").addEventListener("change", (e) => { S.tool = e.target.value; triggerSearchOrReload(); });
     $("fModel").addEventListener("change", (e) => { S.model = e.target.value; triggerSearchOrReload(); });
-    $("fOrder").addEventListener("change", (e) => { S.order = e.target.value; if (S.view === "search") runSearch(0); });
+    $("fOrder").addEventListener("change", (e) => {
+      S.order = e.target.value;
+      if (S.view === "search" || S.order === "tokens" || S.order === "misses" || S.order === "cost") {
+        runSearch(0);
+      }
+    });
     $("fFrom").addEventListener("change", (e) => {
       S.dateFrom = e.target.value;
       $("timePills").querySelectorAll(".qpill").forEach((b) => b.classList.remove("on"));
@@ -2401,6 +2696,23 @@ button { cursor: pointer; }
     // Stage delegated events
     $("stageScroll").addEventListener("click", async (e) => {
       const el = e.target;
+
+      // Jump to large cache miss message inside current session
+      const missRow = el.closest("[data-jump-miss-id]");
+      if (missRow && S.session) {
+        const mid = missRow.dataset.jumpMissId;
+        const target = $("stageScroll").querySelector(`[data-msg-id="${CSS.escape(String(mid))}"]`);
+        if (target) {
+          target.scrollIntoView({ behavior: "smooth", block: "center" });
+          target.classList.add("pulse");
+          setTimeout(() => target.classList.remove("pulse"), 2600);
+        } else {
+          await openSession(S.session.agent, S.session.session_id, {
+            jumpMsgId: mid, fromSearch: S.cameFromSearch, keepOutline: true,
+          });
+        }
+        return;
+      }
 
       // Search result / open session
       const card = el.closest("[data-open-sid]");

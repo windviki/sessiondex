@@ -37,8 +37,14 @@ import orjson
 
 from .. import model
 from ..config import _home, default_provider_paths
-from ..model import MessageRecord, SessionMeta, ToolCall
-from .base import Provider, file_uri_path, parse_iso_ms, summarize_input
+from ..model import MessageRecord, SessionMeta, ToolCall, UsageStats
+from .base import Provider, file_uri_path, parse_iso_ms, parse_usage_dict, summarize_input
+
+_PROMPT_TOKENS_RE = re.compile(rb'"promptTokens"\s*:\s*(\d+)')
+_OUTPUT_TOKENS_RE = re.compile(rb'"outputTokens"\s*:\s*(\d+)')
+_CACHE_READ_RE = re.compile(rb'"cacheReadTokens"\s*:\s*(\d+)')
+_CACHE_WRITE_RE = re.compile(rb'"cacheWriteTokens"\s*:\s*(\d+)')
+_COST_RE = re.compile(rb'"cost"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
 
 _HEADER_BYTES = 262144
 _TAIL_BYTES = 65536
@@ -434,6 +440,41 @@ def _should_skip_large_kind1(raw: bytes) -> bool:
     return True
 
 
+def _extract_skipped_result_meta(raw: bytes) -> tuple[int, dict[str, Any]] | None:
+    """Pull lightweight token/cost metadata out of oversized kind=1 result lines
+    without full JSON decoding."""
+    match = _KIND1_KEY_RE.match(raw[:240])
+    if not match:
+        return None
+    try:
+        keys = orjson.loads(match.group(1))
+    except orjson.JSONDecodeError:
+        return None
+    if (
+        not isinstance(keys, list)
+        or len(keys) != 3
+        or keys[0] != "requests"
+        or not isinstance(keys[1], int)
+        or keys[2] != "result"
+    ):
+        return None
+    md: dict[str, Any] = {}
+    for rx, name, cast in (
+        (_PROMPT_TOKENS_RE, "promptTokens", int),
+        (_OUTPUT_TOKENS_RE, "outputTokens", int),
+        (_CACHE_READ_RE, "cacheReadTokens", int),
+        (_CACHE_WRITE_RE, "cacheWriteTokens", int),
+        (_COST_RE, "cost", float),
+    ):
+        m = rx.search(raw)
+        if m:
+            try:
+                md[name] = cast(m.group(1))
+            except ValueError:
+                pass
+    return (keys[1], {"metadata": md}) if md else None
+
+
 def _parse_patch_chat_file(path: str | Path) -> tuple[dict[str, Any], list[dict]]:
     """Replay the chatSessions JSONL patch stream into its session meta + requests."""
     session: dict[str, Any] = {}
@@ -445,6 +486,12 @@ def _parse_patch_chat_file(path: str | Path) -> tuple[dict[str, Any], list[dict]
                 continue
             # huge unrelated patch lines (request result / outputBuffer / ...)
             if _should_skip_large_kind1(raw):
+                extracted = _extract_skipped_result_meta(raw)
+                if extracted is not None:
+                    req_idx, res_stub = extracted
+                    reqs = session.get("requests")
+                    if isinstance(reqs, list) and 0 <= req_idx < len(reqs) and isinstance(reqs[req_idx], dict):
+                        reqs[req_idx]["result"] = res_stub
                 continue
             try:
                 op = orjson.loads(raw)
@@ -577,6 +624,14 @@ def _chat_records(
         )
     if text or reasoning or tools:
         assistant_ts = max(ts, response_ts, tool_ts) if (ts or response_ts or tool_ts) else 0
+        req_usage: UsageStats | None = None
+        result_obj = request.get("result")
+        if isinstance(result_obj, dict):
+            md = result_obj.get("metadata") if isinstance(result_obj.get("metadata"), dict) else {}
+            u_src = result_obj.get("usage") or md.get("usage") or md
+            req_usage = parse_usage_dict(u_src, input_includes_cache=True)
+            if not model and isinstance(md.get("resolvedModel"), str) and md["resolvedModel"]:
+                model = md["resolvedModel"]
         records.append(
             MessageRecord(
                 agent="copilot",
@@ -596,6 +651,7 @@ def _chat_records(
                 subagent=session.subagent,
                 cwd=session.cwd,
                 model=model,
+                usage=req_usage,
             )
         )
     if include_raw:
@@ -635,13 +691,25 @@ def _iter_events(
     records: list[MessageRecord] = []
     raws: dict[int, dict] = {}
     calls: dict[str, ToolCall] = {}
+    by_api_call: dict[str, MessageRecord] = {}
+    pending_usage: dict[str, tuple[UsageStats, MessageRecord | None]] = {}
+    last_assistant: MessageRecord | None = None
     cwd = session.cwd
     model_name = ""
 
+    def _add_usage(target: MessageRecord, u: UsageStats) -> None:
+        if target.usage is None:
+            target.usage = u
+        else:
+            target.usage.add(u)
+
     def add(rec: MessageRecord, raw: dict) -> None:
+        nonlocal last_assistant
         records.append(rec)
         if include_raw:
             raws[id(rec)] = raw
+        if rec.role == "assistant":
+            last_assistant = rec
 
     with open(path, "rb") as fh:
         for line_no, raw in enumerate(fh, 1):
@@ -726,22 +794,46 @@ def _iter_events(
                             calls[call.call_id] = call
                 if text or reasoning or tools:
                     msg_model = data.get("model")
-                    add(
-                        MessageRecord(
-                            agent="copilot",
-                            session_id=session.session_id,
-                            ts_ms=ts,
-                            role="assistant",
-                            text=text,
-                            reasoning=reasoning,
-                            tools=tools,
-                            locator=locator,
-                            subagent=session.subagent,
-                            cwd=cwd,
-                            model=str(msg_model) if isinstance(msg_model, str) and msg_model else model_name,
-                        ),
-                        ev,
+                    api_call_id = str(data.get("apiCallId") or "")
+                    rec = MessageRecord(
+                        agent="copilot",
+                        session_id=session.session_id,
+                        ts_ms=ts,
+                        role="assistant",
+                        text=text,
+                        reasoning=reasoning,
+                        tools=tools,
+                        locator=locator,
+                        subagent=session.subagent,
+                        cwd=cwd,
+                        model=str(msg_model) if isinstance(msg_model, str) and msg_model else model_name,
                     )
+                    if api_call_id:
+                        by_api_call[api_call_id] = rec
+                        queued = pending_usage.pop(api_call_id, None)
+                        if queued is not None:
+                            _add_usage(rec, queued[0])
+                    add(rec, ev)
+            elif etype in ("session.usage_record", "assistant.usage"):
+                u_obj = data.get("usage") if isinstance(data.get("usage"), dict) else data
+                ptype = str(u_obj.get("providerType") or "").lower()
+                u = parse_usage_dict(
+                    u_obj,
+                    input_includes_cache=False if ptype == "anthropic" else True,
+                )
+                if u is not None:
+                    api_call_id = str(u_obj.get("apiCallId") or data.get("apiCallId") or "")
+                    target = by_api_call.get(api_call_id) if api_call_id else None
+                    if target is not None:
+                        _add_usage(target, u)
+                    elif api_call_id:
+                        existing_pair = pending_usage.get(api_call_id)
+                        if existing_pair is None:
+                            pending_usage[api_call_id] = (u, last_assistant)
+                        else:
+                            existing_pair[0].add(u)
+                    elif last_assistant is not None:
+                        _add_usage(last_assistant, u)
             elif etype == "tool.execution_complete":
                 call = calls.get(str(data.get("toolCallId") or ""))
                 if call is None:
@@ -768,6 +860,12 @@ def _iter_events(
                     call.result_preview = out[:500]
                 if data.get("success") is False or error:
                     call.is_error = True
+
+    # Flush any usage records whose apiCallId did not match an assistant.message
+    for u, fallback_rec in pending_usage.values():
+        target_rec = fallback_rec or last_assistant
+        if target_rec is not None:
+            _add_usage(target_rec, u)
 
     for rec in records:
         if include_raw:

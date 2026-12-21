@@ -112,14 +112,25 @@ Response:
 
 Session-level search (one row per conversation with ≥1 matching message).
 Supports all `/api/search` filters (`q`, `agent`, `role`, `date_from`/`date_to`,
-`tool`, `model`, `fields`, `cwd`, `session`, `subagent`, `order`, `prefer`,
-`limit`, `offset`). Response items include `matched_messages`, `msg_count`,
-`first_ts`, `last_ts`, `title`, `cwd`, `models`, `best_message_id`, and (when
-`q` is set) `best_snippet`.
+`tool`, `model`, `fields`, `cwd`, `cwd_exact`, `session`, `subagent`, `order`,
+`prefer`, `limit`, `offset`), where `order` accepts `bm25`, `ts`, `tokens`,
+`misses` (large cache misses), or `cost`. Response items include
+`matched_messages`, `msg_count`, `first_ts`, `last_ts`, `title`, `cwd`,
+`parent_session_id`, `models`, `usage` (input/fresh/cache_read/cache_write/output
+tokens, `cache_hit_rate`, `large_cache_misses`, `large_cache_miss_tokens`,
+native `cost_usd`), `best_message_id`, and (when `q` is set) `best_snippet`.
 
 ## GET /api/sessions/{agent}/{session_id}
 
-Session metadata row (or `404`). Supports prefix matching and `agent=auto`.
+Session metadata row plus full `stats` telemetry breakdown (or `404`). Supports prefix matching and `agent=auto`.
+
+## GET /api/sessions/{agent}/{session_id}/stats?threshold=
+
+Detailed session-level & subagent-level telemetry: `usage`, `usage_with_children`,
+`main_usage`, `subagent_usage`, `subagents[]` (both inline subagent transcripts
+and linked child sessions), `parent_session`, and `cache_miss_events[]`
+(`invalidation` vs `cold_start`, configurable via `threshold`, `SESSIONDEX_CACHE_MISS_THRESHOLD`,
+or `[stats] large_cache_miss_tokens` in `config.toml`, default `20000`).
 
 ## GET /api/sessions/{agent}/{session_id}/outline?strip_reminders=true&preview_chars=160
 

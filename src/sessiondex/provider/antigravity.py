@@ -44,7 +44,7 @@ import orjson
 
 from ..config import _home, default_provider_paths
 from ..model import MessageRecord, SessionMeta, ToolCall
-from .base import Provider, file_uri_path, parse_iso_ms, summarize_input
+from .base import Provider, file_uri_path, parse_iso_ms, parse_usage_dict, summarize_input
 from .sqlite_provider import _open_snapshot, sqlite_readonly_uri
 
 _USER_REQUEST = re.compile(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.S)
@@ -196,6 +196,7 @@ def _parse_transcript(
                 reasoning=_text(rec.get("thinking")),
                 tools=calls,
                 model=str(rec.get("model") or ""),
+                usage=parse_usage_dict(rec, input_includes_cache=False),
                 **common,
             )
             if calls:
@@ -342,6 +343,7 @@ class AntigravityProvider(Provider):
                 "title": str(row[1] or ""),
                 "cwd": _workspace(row[2]),
                 "subagent": bool(row[3]),
+                "parent_session_id": str(row[3] or ""),
             }
             for row in rows
         }
@@ -413,6 +415,7 @@ class AntigravityProvider(Provider):
                     cwd=info.get("cwd", ""),
                     file_path=str(source),
                     subagent=bool(info.get("subagent")),
+                    parent_session_id=str(info.get("parent_session_id") or ""),
                     sources=[str(source)],
                 )
                 existing = by_id.get(conv_dir.name)
@@ -424,6 +427,8 @@ class AntigravityProvider(Provider):
                             meta.cwd = existing[1].cwd
                         if not meta.subagent and existing[1].subagent:
                             meta.subagent = existing[1].subagent
+                        if not meta.parent_session_id and existing[1].parent_session_id:
+                            meta.parent_session_id = existing[1].parent_session_id
                     by_id[conv_dir.name] = (mtime_ns, meta)
                 else:
                     if not existing[1].title and meta.title:
@@ -432,6 +437,8 @@ class AntigravityProvider(Provider):
                         existing[1].cwd = meta.cwd
                     if not existing[1].subagent and meta.subagent:
                         existing[1].subagent = meta.subagent
+                    if not existing[1].parent_session_id and meta.parent_session_id:
+                        existing[1].parent_session_id = meta.parent_session_id
         return [item[1] for item in by_id.values()]
 
     def scan_source(

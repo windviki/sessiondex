@@ -26,8 +26,8 @@ from typing import Any, Callable, Iterator
 import orjson
 import zstandard
 
-from ..model import MessageRecord, SessionMeta, ToolCall
-from .base import Provider, summarize_input
+from ..model import MessageRecord, SessionMeta, ToolCall, UsageStats
+from .base import Provider, parse_usage_dict, summarize_input
 
 _DECOMP_CACHE_MAX_BYTES = 128 * 1024 * 1024
 _cache: OrderedDict[str, tuple[tuple[int, int], list[bytes]]] = OrderedDict()
@@ -92,6 +92,9 @@ def _parse_dsh_lines(
             session.cwd = str(rec.get("cwd") or session.cwd)
             if rec.get("origin") == "subagent":
                 session.subagent = True
+            parent = rec.get("parentId") or rec.get("parentSessionId")
+            if isinstance(parent, str) and parent and not session.parent_session_id:
+                session.parent_session_id = parent
             continue
         if rtype == "request/header":
             header = (rec.get("data") or {}).get("header") or {}
@@ -103,9 +106,21 @@ def _parse_dsh_lines(
         data = rec.get("data") or {}
         if not isinstance(data, dict):
             continue
+        if rtype in ("response/usage", "usage"):
+            u = parse_usage_dict(data.get("usage") if isinstance(data.get("usage"), dict) else data)
+            if u is not None:
+                for prev_rec, _ in reversed(pending):
+                    if prev_rec.role == "assistant":
+                        if prev_rec.usage is None:
+                            prev_rec.usage = u
+                        else:
+                            prev_rec.usage.add(u)
+                        break
+            continue
         role: str | None = None
         blocks: Any = None
         model_name = ""
+        usage: UsageStats | None = None
         if rtype == "user/message":
             role, blocks = "user", data.get("content")
         elif rtype == "assistant/message":
@@ -116,6 +131,9 @@ def _parse_dsh_lines(
             if isinstance(source, dict):
                 model_name = str(source.get("model") or "")
             model_name = model_name or current_model
+            raw_u = data.get("usage") or (msg.get("usage") if isinstance(msg, dict) else None)
+            if raw_u is not None:
+                usage = parse_usage_dict(raw_u)
         elif rtype == "tool/result":
             from .. import model
 
@@ -184,6 +202,7 @@ def _parse_dsh_lines(
             subagent=session.subagent,
             cwd=session.cwd,
             model=model_name,
+            usage=usage,
         )
         if for_index and not record.text and not record.reasoning and not record.tools:
             continue

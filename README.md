@@ -127,7 +127,7 @@ skill registration, and verification.
 | working dir | `--cwd "/src/project*"` | `cwd=/src/project*` |
 | exact session | `--session <id>` | `session=<id>` |
 | subagent only / main only | `--subagent / --main-only` | `subagent=true/false` |
-| order | `--order bm25\|ts` | `order=ts` |
+| order | `--order bm25\|ts\|tokens\|misses\|cost` | `order=ts\|tokens\|misses\|cost` |
 
 Date values accept `today`, `yesterday`, `-30m`, `-2h`, `-7d`, `-2w`,
 `YYYY-MM-DD` and ISO datetimes, interpreted in your local timezone. Search
@@ -177,17 +177,18 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
   in `config.toml`, `SESSIONDEX_WEB=0`, or `--no-web`). Supports all 8 agents,
   workspace grouping, combinable filters, jump-to-match highlighting, turn outline,
   edit diffs, raw record inspection, insights heatmap/keyword cloud, and direct export.
-- **CLI** — `scan` / `search` / `sessions` / `models` / `show` / `export` /
+- **CLI** — `scan` / `search` / `sessions` / `stats` / `models` / `show` / `export` /
   `status` / `agents` / `tools` / `serve` (`--detach`, `--web/--no-web`) /
   `web` / `stop` / `config` / `mcp` (all list/search commands
-  take `--json`; `show`/`export` accept unambiguous session-id prefixes and
-  `auto` agent resolution).
+  take `--json`; `show`/`export`/`stats` accept unambiguous session-id prefixes and
+  `auto` agent resolution; `sessions`/`models`/`stats`/`export` include token,
+  fresh-input, cache-hit, large-cache-miss, subagent-breakdown, and native-cost telemetry).
 - **REST API** — FastAPI on `127.0.0.1:8765` (bind/token configurable), live
   OpenAPI docs at `/docs`. Endpoints: `/api/search`, `/api/sessions`,
-  `/api/sessions/{agent}/{id}/messages`, `/api/sessions/{agent}/{id}/outline`,
-  `/api/sessions/{agent}/{id}/export`, `/api/workspaces`, `/api/insights`,
-  `/api/agents`, `/api/tools`, `/api/models`, `/api/scan`, `/api/health`,
-  `/api/messages/read`. Details in [docs/api.md](docs/api.md).
+  `/api/sessions/{agent}/{id}/stats`, `/api/sessions/{agent}/{id}/messages`,
+  `/api/sessions/{agent}/{id}/outline`, `/api/sessions/{agent}/{id}/export`,
+  `/api/workspaces`, `/api/insights`, `/api/agents`, `/api/tools`, `/api/models`,
+  `/api/scan`, `/api/health`, `/api/messages/read`. Details in [docs/api.md](docs/api.md).
 - **MCP server** — stdio (`sessiondex mcp`) or streamable-HTTP (`/mcp` while
   serving). Tools: `search_sessions`, `list_sessions`, `get_session_messages`,
   `export_session`, `list_agents`, `list_tools`, `list_models`,

@@ -14,8 +14,8 @@ from typing import Any, Callable, Iterator
 
 import orjson
 
-from ..model import MessageRecord, SessionMeta, ToolCall
-from .base import Provider, parse_iso_ms, summarize_input
+from ..model import MessageRecord, SessionMeta, ToolCall, UsageStats
+from .base import Provider, parse_iso_ms, parse_usage_dict, summarize_input
 
 
 def parse_claude_line(
@@ -26,30 +26,30 @@ def parse_claude_line(
     line_no: int,
     session: SessionMeta,
     for_index: bool,
-) -> tuple[MessageRecord | None, list[tuple[str, ToolCall]], list[tuple[str, str, bool]]]:
+) -> tuple[MessageRecord | None, list[tuple[str, ToolCall]], list[tuple[str, str, bool]], str]:
     """Parse one JSONL record.
 
-    Returns ``(record, tool_uses, tool_results)`` where *tool_uses* is a list
-    of ``(tool_use_id, call)`` from this record and *tool_results* a list of
-    ``(tool_use_id, output_text, is_error)``. The record may be None (records
-    with no indexable content, e.g. pure tool_result carriers in index mode)
-    while the tool lists are still populated so callers can attach outputs.
+    Returns ``(record, tool_uses, tool_results, usage_dedup_key)`` where
+    *tool_uses* is a list of ``(tool_use_id, call)``, *tool_results* is a list
+    of ``(tool_use_id, output_text, is_error)``, and *usage_dedup_key* is the
+    API message/request identifier used to prevent counting the same turn's
+    usage multiple times across split thinking/text/tool_use JSONL lines.
     """
     if line_no == 1 and isinstance(raw, bytes):
         raw = raw.removeprefix(b"\xef\xbb\xbf")
     try:
         rec = orjson.loads(raw)
     except orjson.JSONDecodeError:
-        return None, [], []
+        return None, [], [], ""
     if not isinstance(rec, dict):
-        return None, [], []
+        return None, [], [], ""
     rtype = rec.get("type")
     if rtype not in ("user", "assistant"):
-        return None, [], []
+        return None, [], [], ""
 
     msg = rec.get("message") or {}
     if not isinstance(msg, dict):
-        return None, [], []
+        return None, [], [], ""
     role = msg.get("role") or rtype
     content = msg.get("content")
 
@@ -102,6 +102,28 @@ def parse_claude_line(
                         }
                     )
 
+    is_sub = bool(rec.get("isSidechain")) or session.subagent
+    sub_id = ""
+    if is_sub:
+        raw_aid = rec.get("agentId")
+        sub_id = str(raw_aid) if isinstance(raw_aid, str) and raw_aid else Path(path).stem
+
+    usage: UsageStats | None = None
+    dedup_key = ""
+    if role == "assistant" or rtype == "assistant":
+        top_cost = rec.get("costUSD")
+        if top_cost is None:
+            top_cost = rec.get("cost_usd")
+        cost_val = (
+            float(top_cost)
+            if isinstance(top_cost, (int, float)) and not isinstance(top_cost, bool) and top_cost > 0
+            else None
+        )
+        usage = parse_usage_dict(
+            msg.get("usage"), cost_usd=cost_val, input_includes_cache=False
+        )
+        dedup_key = str(msg.get("id") or rec.get("requestId") or "")
+
     record = MessageRecord(
         agent=agent,
         session_id=str(rec.get("sessionId") or session.session_id),
@@ -111,14 +133,48 @@ def parse_claude_line(
         reasoning="\n".join(r for r in reasoning if r),
         tools=tools,
         locator={"kind": "jsonl", "path": path, "line": line_no},
-        subagent=bool(rec.get("isSidechain")) or session.subagent,
+        subagent=is_sub,
+        subagent_id=sub_id,
         cwd=str(rec.get("cwd") or session.cwd),
         tool_results=tool_results,
         model=str(msg.get("model") or rec.get("model") or ""),
+        usage=usage,
     )
     if for_index and not record.text and not record.reasoning and not record.tools:
-        return None, uses, results  # carrier records still carry results
-    return record, uses, results
+        return None, uses, results, dedup_key  # carrier records still carry results
+    return record, uses, results, dedup_key
+
+
+def _dedup_claude_usage(
+    record: MessageRecord,
+    dedup_key: str,
+    owners: dict[str, MessageRecord],
+    prev_seen_key: str = "",
+) -> None:
+    """Attach usage to only ONE sibling line per API ``message.id``."""
+    if not dedup_key or record.usage is None:
+        return
+    prev = owners.get(dedup_key)
+    if prev is not None:
+        # Keep the richer (later/higher-output) usage snapshot on the newer record
+        prev_u = prev.usage
+        if prev_u is not None and (
+            prev_u.output_tokens > record.usage.output_tokens
+            or (
+                prev_u.output_tokens == record.usage.output_tokens
+                and prev_u.total_tokens > record.usage.total_tokens
+            )
+        ):
+            record.usage = None
+            return
+        prev.usage = None
+        owners[dedup_key] = record
+        return
+    if prev_seen_key and dedup_key == prev_seen_key:
+        # Already counted on the previous incremental scan batch
+        record.usage = None
+        return
+    owners[dedup_key] = record
 
 
 def _subagent_session_id(path: Path, projects_dir: Path | None = None) -> str:
@@ -217,6 +273,9 @@ class ClaudeStyleProvider(Provider):
         local.first_ts = session.first_ts
         pending: list[MessageRecord] = []
         calls: dict[str, ToolCall] = {}
+        usage_owners: dict[str, MessageRecord] = {}
+        prev_usage_key = str((state or {}).get("last_usage_key") or "")
+        last_usage_key = prev_usage_key
         has_custom_title = bool((state or {}).get("has_custom_title"))
         from .. import model
 
@@ -228,7 +287,7 @@ class ClaudeStyleProvider(Provider):
                 line_no += 1
                 offset += len(raw)
                 if not local.subagent and (
-                    b'"custom-title"' in raw or b'"ai-title"' in raw
+                    b'"custom-title"' in raw or b'"ai-title"' in raw or b'"forkedFrom"' in raw
                 ):
                     try:
                         trec = orjson.loads(
@@ -247,7 +306,10 @@ class ClaudeStyleProvider(Provider):
                             at = trec.get("aiTitle") or trec.get("title")
                             if isinstance(at, str) and at.strip():
                                 session.title = at.strip()
-                rec, uses, results = parse_claude_line(
+                        fork = trec.get("forkedFrom")
+                        if isinstance(fork, dict) and fork.get("sessionId") and not session.parent_session_id:
+                            session.parent_session_id = str(fork["sessionId"])
+                rec, uses, results, dedup_key = parse_claude_line(
                     raw,
                     agent=self.name,
                     path=path,
@@ -268,6 +330,9 @@ class ClaudeStyleProvider(Provider):
                         if is_err:
                             call.is_error = True
                 if rec is not None:
+                    _dedup_claude_usage(rec, dedup_key, usage_owners, prev_usage_key)
+                    if dedup_key and rec.usage is not None:
+                        last_usage_key = dedup_key
                     if rec.cwd and not session.cwd:
                         session.cwd = rec.cwd  # enrich session meta while parsing
                     if rec.ts_ms and not session.first_ts:
@@ -280,6 +345,8 @@ class ClaudeStyleProvider(Provider):
         out_state: dict[str, Any] = {"offset": offset, "line": line_no}
         if has_custom_title:
             out_state["has_custom_title"] = True
+        if last_usage_key:
+            out_state["last_usage_key"] = last_usage_key
         return out_state
 
     def iter_messages(
@@ -295,11 +362,12 @@ class ClaudeStyleProvider(Provider):
                 continue
             line_no = 0
             calls: dict[str, ToolCall] = {}
+            usage_owners: dict[str, MessageRecord] = {}
             pending: list[tuple[MessageRecord, dict | None]] = []
             with fh:
                 for raw in fh:
                     line_no += 1
-                    rec, uses, results = parse_claude_line(
+                    rec, uses, results, dedup_key = parse_claude_line(
                         raw,
                         agent=self.name,
                         path=source,
@@ -320,6 +388,7 @@ class ClaudeStyleProvider(Provider):
                                 call.is_error = True
                     if rec is None:
                         continue
+                    _dedup_claude_usage(rec, dedup_key, usage_owners)
                     if include_raw:
                         try:
                             raw_obj = orjson.loads(raw)

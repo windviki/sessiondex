@@ -35,7 +35,7 @@ from .model import MessageRecord, SessionMeta
 
 #: bump on incompatible index/parser-format changes; an older index is wiped on
 #: open (it is fully rebuildable from the agent storage in minutes)
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(
@@ -51,14 +51,25 @@ CREATE TABLE IF NOT EXISTS sessions(
   file_path TEXT NOT NULL DEFAULT '',
   sources TEXT NOT NULL DEFAULT '[]',
   subagent INTEGER NOT NULL DEFAULT 0,
+  parent_session_id TEXT NOT NULL DEFAULT '',
   first_ts INTEGER NOT NULL DEFAULT 0,
   last_ts INTEGER NOT NULL DEFAULT 0,
   msg_count INTEGER NOT NULL DEFAULT 0,
   models TEXT NOT NULL DEFAULT '',
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  fresh_input_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL,
+  large_cache_misses INTEGER NOT NULL DEFAULT 0,
+  large_cache_miss_tokens INTEGER NOT NULL DEFAULT 0,
   UNIQUE(agent, session_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, last_ts);
 CREATE INDEX IF NOT EXISTS idx_sessions_cwd ON sessions(cwd);
+CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(agent, parent_session_id);
 CREATE TABLE IF NOT EXISTS sources(
   path TEXT PRIMARY KEY,
   agent TEXT NOT NULL,
@@ -76,9 +87,17 @@ CREATE TABLE IF NOT EXISTS messages(
   role TEXT NOT NULL,
   ts_ms INTEGER NOT NULL,
   subagent INTEGER NOT NULL DEFAULT 0,
+  subagent_id TEXT NOT NULL DEFAULT '',
   tools TEXT NOT NULL DEFAULT '[]',
   locator TEXT NOT NULL DEFAULT '{}',
   model TEXT NOT NULL DEFAULT '',
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  fresh_input_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL,
   snippet TEXT NOT NULL DEFAULT '',
   text TEXT NOT NULL DEFAULT '',
   reasoning TEXT NOT NULL DEFAULT ''
@@ -102,6 +121,46 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   tokenize='unicode61'
 );
 """
+
+
+def usage_summary_dict(
+    *,
+    input_tokens: int = 0,
+    fresh_input_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    output_tokens: int = 0,
+    reasoning_tokens: int = 0,
+    cost_usd: float | None = None,
+    large_cache_misses: int = 0,
+    large_cache_miss_tokens: int = 0,
+) -> dict[str, Any]:
+    """Canonical JSON shape for session / model / agent / subagent usage rollups."""
+    inp = int(input_tokens or 0)
+    fresh = int(fresh_input_tokens or 0)
+    c_read = int(cache_read_tokens or 0)
+    c_write = int(cache_write_tokens or 0)
+    out = int(output_tokens or 0)
+    reas = int(reasoning_tokens or 0)
+    misses = int(large_cache_misses or 0)
+    miss_toks = int(large_cache_miss_tokens or 0)
+    total = inp + out
+    hit_rate = round(c_read / inp, 4) if inp > 0 else None
+    cost = round(float(cost_usd), 6) if (cost_usd is not None and float(cost_usd) > 0) else None
+    return {
+        "input_tokens": inp,
+        "fresh_input_tokens": fresh,
+        "cache_read_tokens": c_read,
+        "cache_write_tokens": c_write,
+        "output_tokens": out,
+        "reasoning_tokens": reas,
+        "total_tokens": total,
+        "cache_hit_rate": hit_rate,
+        "large_cache_misses": misses,
+        "large_cache_miss_tokens": miss_toks,
+        "cost_usd": cost,
+        "has_usage": bool(total or c_read or c_write or reas or (cost is not None)),
+    }
 
 
 def message_key(rec: MessageRecord) -> str:
@@ -224,14 +283,15 @@ class Index:
         cur = self.conn.execute(
             """
             INSERT INTO sessions(agent, session_id, title, cwd, file_path, sources,
-                                 subagent, first_ts, last_ts)
-            VALUES(?,?,?,?,?,?,?,?,?)
+                                 subagent, parent_session_id, first_ts, last_ts)
+            VALUES(?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(agent, session_id) DO UPDATE SET
               title=CASE WHEN excluded.title <> '' THEN excluded.title ELSE sessions.title END,
               cwd=CASE WHEN excluded.cwd <> '' THEN excluded.cwd ELSE sessions.cwd END,
               file_path=CASE WHEN excluded.file_path <> '' THEN excluded.file_path ELSE sessions.file_path END,
               sources=CASE WHEN excluded.sources <> '[]' THEN excluded.sources ELSE sessions.sources END,
               subagent=CASE WHEN excluded.subagent <> 0 THEN excluded.subagent ELSE sessions.subagent END,
+              parent_session_id=CASE WHEN excluded.parent_session_id <> '' THEN excluded.parent_session_id ELSE sessions.parent_session_id END,
               first_ts=CASE WHEN excluded.first_ts <> 0 THEN excluded.first_ts ELSE sessions.first_ts END,
               last_ts=CASE WHEN excluded.last_ts <> 0 THEN excluded.last_ts ELSE sessions.last_ts END
             """,
@@ -243,6 +303,7 @@ class Index:
                 meta.file_path,
                 orjson.dumps(meta.sources).decode(),
                 int(meta.subagent),
+                meta.parent_session_id,
                 int(meta.first_ts),
                 int(meta.last_ts),
             ),
@@ -385,28 +446,318 @@ class Index:
         cache[key] = resolved
         return resolved
 
-    def refresh_session_stats(self, session_rowid: int) -> None:
+    def refresh_session_stats(
+        self, session_rowid: int, *, cache_miss_threshold: int | None = None
+    ) -> None:
+        thr = (
+            model.LARGE_CACHE_MISS_TOKENS
+            if cache_miss_threshold is None
+            else int(cache_miss_threshold)
+        )
+        miss_cond = (
+            "input_tokens > 0 AND fresh_input_tokens >= ? AND CAST(cache_read_tokens AS REAL) / input_tokens < 0.5"
+            if thr > 0
+            else "0"
+        )
+        params: tuple = (thr, thr, session_rowid) if thr > 0 else (session_rowid,)
         row = self.conn.execute(
-            """
+            f"""
             SELECT COUNT(*) AS n, COALESCE(MIN(ts_ms),0) AS first_ts,
                    COALESCE(MAX(ts_ms),0) AS last_ts,
-                   COALESCE(GROUP_CONCAT(DISTINCT NULLIF(model,'')), '') AS models
+                   COALESCE(GROUP_CONCAT(DISTINCT NULLIF(model,'')), '') AS models,
+                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(fresh_input_tokens), 0) AS fresh_input_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                   COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                   COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+                   SUM(cost_usd) AS cost_usd,
+                   COALESCE(SUM(CASE WHEN {miss_cond} THEN 1 ELSE 0 END), 0) AS large_cache_misses,
+                   COALESCE(SUM(CASE WHEN {miss_cond} THEN fresh_input_tokens ELSE 0 END), 0) AS large_cache_miss_tokens
             FROM messages WHERE session_rowid=?
             """,
-            (session_rowid,),
+            params,
         ).fetchone()
         if row["n"]:
+            cost_val = (
+                round(float(row["cost_usd"]), 6)
+                if row["cost_usd"] is not None and float(row["cost_usd"]) > 0
+                else None
+            )
             self.conn.execute(
-                "UPDATE sessions SET msg_count=?, first_ts=?, last_ts=?, models=? WHERE id=?",
-                (row["n"], row["first_ts"], row["last_ts"], row["models"],
-                 session_rowid),
+                """
+                UPDATE sessions SET
+                  msg_count=?, first_ts=?, last_ts=?, models=?,
+                  input_tokens=?, fresh_input_tokens=?, cache_read_tokens=?,
+                  cache_write_tokens=?, output_tokens=?, reasoning_tokens=?,
+                  cost_usd=?, large_cache_misses=?, large_cache_miss_tokens=?
+                WHERE id=?
+                """,
+                (
+                    row["n"], row["first_ts"], row["last_ts"], row["models"],
+                    row["input_tokens"], row["fresh_input_tokens"], row["cache_read_tokens"],
+                    row["cache_write_tokens"], row["output_tokens"], row["reasoning_tokens"],
+                    cost_val, row["large_cache_misses"], row["large_cache_miss_tokens"],
+                    session_rowid,
+                ),
             )
         else:
             # no indexable messages: keep discovered timestamps (e.g. kimi
             # state.json / sqlite session rows), never zero them out
             self.conn.execute(
-                "UPDATE sessions SET msg_count=0 WHERE id=?", (session_rowid,)
+                """
+                UPDATE sessions SET
+                  msg_count=0, input_tokens=0, fresh_input_tokens=0,
+                  cache_read_tokens=0, cache_write_tokens=0, output_tokens=0,
+                  reasoning_tokens=0, cost_usd=NULL, large_cache_misses=0,
+                  large_cache_miss_tokens=0
+                WHERE id=?
+                """,
+                (session_rowid,),
             )
+
+    def session_usage_breakdown(
+        self, session_rowid: int, *, cache_miss_threshold: int | None = None
+    ) -> dict[str, Any]:
+        """Return detailed session telemetry: total, main vs subagent breakdown,
+        linked child sessions, parent link, and large cache invalidation events."""
+        import datetime as _dt
+
+        def _iso_ms(ms: int | None) -> str | None:
+            if not ms:
+                return None
+            return (
+                _dt.datetime.fromtimestamp(ms / 1000, tz=_dt.timezone.utc)
+                .astimezone()
+                .isoformat(timespec="seconds")
+            )
+
+        thr = (
+            model.LARGE_CACHE_MISS_TOKENS
+            if cache_miss_threshold is None
+            else int(cache_miss_threshold)
+        )
+        sess = self.get_session_row(session_rowid)
+        if sess is None:
+            return {}
+
+        rows = self.conn.execute(
+            """
+            SELECT id, role, ts_ms, subagent, subagent_id, model,
+                   input_tokens, fresh_input_tokens, cache_read_tokens,
+                   cache_write_tokens, output_tokens, reasoning_tokens, cost_usd
+            FROM messages
+            WHERE session_rowid=?
+            ORDER BY ts_ms ASC, id ASC
+            """,
+            (session_rowid,),
+        ).fetchall()
+
+        def _empty_acc() -> dict[str, Any]:
+            return {
+                "input_tokens": 0,
+                "fresh_input_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "reasoning_tokens": 0,
+                "cost_usd": 0.0,
+                "has_cost": False,
+                "large_cache_misses": 0,
+                "large_cache_miss_tokens": 0,
+            }
+
+        def _acc_add(acc: dict[str, Any], r: Any, is_miss: bool) -> None:
+            acc["input_tokens"] += int(r["input_tokens"] or 0)
+            acc["fresh_input_tokens"] += int(r["fresh_input_tokens"] or 0)
+            acc["cache_read_tokens"] += int(r["cache_read_tokens"] or 0)
+            acc["cache_write_tokens"] += int(r["cache_write_tokens"] or 0)
+            acc["output_tokens"] += int(r["output_tokens"] or 0)
+            acc["reasoning_tokens"] += int(r["reasoning_tokens"] or 0)
+            c = r["cost_usd"]
+            if c is not None and float(c) > 0:
+                acc["cost_usd"] += float(c)
+                acc["has_cost"] = True
+            if is_miss:
+                acc["large_cache_misses"] += 1
+                acc["large_cache_miss_tokens"] += int(r["fresh_input_tokens"] or 0)
+
+        def _to_summary(acc: dict[str, Any]) -> dict[str, Any]:
+            return usage_summary_dict(
+                input_tokens=acc["input_tokens"],
+                fresh_input_tokens=acc["fresh_input_tokens"],
+                cache_read_tokens=acc["cache_read_tokens"],
+                cache_write_tokens=acc["cache_write_tokens"],
+                output_tokens=acc["output_tokens"],
+                reasoning_tokens=acc["reasoning_tokens"],
+                cost_usd=acc["cost_usd"] if acc["has_cost"] else None,
+                large_cache_misses=acc["large_cache_misses"],
+                large_cache_miss_tokens=acc["large_cache_miss_tokens"],
+            )
+
+        total_acc = _empty_acc()
+        main_acc = _empty_acc()
+        sub_acc = _empty_acc()
+        inline_subs: dict[str, dict[str, Any]] = {}
+        # Track previous cache_read per stream (main vs each subagent_id) to classify
+        # cold_start vs mid-session cache_invalidation accurately.
+        prev_stream_state: dict[str, tuple[int, int]] = {}
+        cache_miss_events: list[dict[str, Any]] = []
+
+        for r in rows:
+            inp = int(r["input_tokens"] or 0)
+            fresh = int(r["fresh_input_tokens"] or 0)
+            c_read = int(r["cache_read_tokens"] or 0)
+            c_write = int(r["cache_write_tokens"] or 0)
+            out_tok = int(r["output_tokens"] or 0)
+            is_sub = bool(r["subagent"])
+            sid_label = str(r["subagent_id"] or ("subagent" if is_sub else ""))
+            stream_key = f"sub:{sid_label}" if is_sub else "main"
+
+            miss = model.is_large_cache_miss(inp, fresh, c_read, threshold=thr)
+            prev_inp, prev_c_read = prev_stream_state.get(stream_key, (0, 0))
+            if miss:
+                reason = (
+                    "invalidation"
+                    if (prev_c_read > 0 or prev_inp >= thr)
+                    else "cold_start"
+                )
+                cache_miss_events.append({
+                    "msg_id": int(r["id"]),
+                    "ts": _iso_ms(r["ts_ms"]),
+                    "ts_ms": int(r["ts_ms"] or 0),
+                    "model": str(r["model"] or ""),
+                    "subagent": is_sub,
+                    "subagent_id": sid_label if is_sub else "",
+                    "input_tokens": inp,
+                    "fresh_input_tokens": fresh,
+                    "cache_read_tokens": c_read,
+                    "cache_write_tokens": c_write,
+                    "output_tokens": out_tok,
+                    "cache_hit_rate": round(c_read / inp, 4) if inp > 0 else 0.0,
+                    "prev_cache_read_tokens": prev_c_read,
+                    "reason": reason,
+                })
+            if inp > 0:
+                prev_stream_state[stream_key] = (inp, c_read)
+
+            _acc_add(total_acc, r, miss)
+            if is_sub:
+                _acc_add(sub_acc, r, miss)
+                ent = inline_subs.get(sid_label)
+                if ent is None:
+                    ent = {
+                        "kind": "inline",
+                        "id": sid_label,
+                        "msg_count": 0,
+                        "models": [],
+                        "first_ts": int(r["ts_ms"] or 0),
+                        "last_ts": int(r["ts_ms"] or 0),
+                        "acc": _empty_acc(),
+                    }
+                    inline_subs[sid_label] = ent
+                ent["msg_count"] += 1
+                mname = str(r["model"] or "")
+                if mname and mname not in ent["models"]:
+                    ent["models"].append(mname)
+                ts_val = int(r["ts_ms"] or 0)
+                if ts_val:
+                    if not ent["first_ts"] or ts_val < ent["first_ts"]:
+                        ent["first_ts"] = ts_val
+                    if ts_val > ent["last_ts"]:
+                        ent["last_ts"] = ts_val
+                _acc_add(ent["acc"], r, miss)
+            else:
+                _acc_add(main_acc, r, miss)
+
+        # Linked child subagent sessions (e.g., Antigravity judge, OpenCode child)
+        child_rows = self.conn.execute(
+            """
+            SELECT agent, session_id, title, msg_count, models, first_ts, last_ts,
+                   input_tokens, fresh_input_tokens, cache_read_tokens,
+                   cache_write_tokens, output_tokens, reasoning_tokens,
+                   cost_usd, large_cache_misses, large_cache_miss_tokens
+            FROM sessions
+            WHERE agent=? AND parent_session_id=?
+            ORDER BY first_ts ASC, id ASC
+            """,
+            (sess["agent"], sess["session_id"]),
+        ).fetchall()
+
+        subagents: list[dict[str, Any]] = []
+        for ent in inline_subs.values():
+            subagents.append({
+                "kind": "inline",
+                "id": ent["id"],
+                "agent": sess["agent"],
+                "session_id": sess["session_id"],
+                "title": ent["id"],
+                "msg_count": ent["msg_count"],
+                "models": ent["models"],
+                "first_ts": _iso_ms(ent["first_ts"]),
+                "last_ts": _iso_ms(ent["last_ts"]),
+                "usage": _to_summary(ent["acc"]),
+            })
+
+        with_children_acc = dict(total_acc)
+        for cr in child_rows:
+            c_usage = usage_summary_dict(
+                input_tokens=cr["input_tokens"],
+                fresh_input_tokens=cr["fresh_input_tokens"],
+                cache_read_tokens=cr["cache_read_tokens"],
+                cache_write_tokens=cr["cache_write_tokens"],
+                output_tokens=cr["output_tokens"],
+                reasoning_tokens=cr["reasoning_tokens"],
+                cost_usd=cr["cost_usd"],
+                large_cache_misses=cr["large_cache_misses"],
+                large_cache_miss_tokens=cr["large_cache_miss_tokens"],
+            )
+            subagents.append({
+                "kind": "session",
+                "id": cr["session_id"],
+                "agent": cr["agent"],
+                "session_id": cr["session_id"],
+                "title": cr["title"] or cr["session_id"],
+                "msg_count": int(cr["msg_count"] or 0),
+                "models": [m for m in str(cr["models"] or "").split(",") if m],
+                "first_ts": _iso_ms(cr["first_ts"]),
+                "last_ts": _iso_ms(cr["last_ts"]),
+                "usage": c_usage,
+            })
+            for acc in (sub_acc, with_children_acc):
+                acc["input_tokens"] += int(cr["input_tokens"] or 0)
+                acc["fresh_input_tokens"] += int(cr["fresh_input_tokens"] or 0)
+                acc["cache_read_tokens"] += int(cr["cache_read_tokens"] or 0)
+                acc["cache_write_tokens"] += int(cr["cache_write_tokens"] or 0)
+                acc["output_tokens"] += int(cr["output_tokens"] or 0)
+                acc["reasoning_tokens"] += int(cr["reasoning_tokens"] or 0)
+                acc["large_cache_misses"] += int(cr["large_cache_misses"] or 0)
+                acc["large_cache_miss_tokens"] += int(cr["large_cache_miss_tokens"] or 0)
+                if cr["cost_usd"] is not None and float(cr["cost_usd"]) > 0:
+                    acc["cost_usd"] += float(cr["cost_usd"])
+                    acc["has_cost"] = True
+
+        parent_info: dict[str, Any] | None = None
+        parent_id = str(sess.get("parent_session_id") or "")
+        if parent_id:
+            prow = self.get_session(str(sess["agent"]), parent_id)
+            parent_info = {
+                "agent": str(sess["agent"]),
+                "session_id": parent_id,
+                "title": str(prow["title"] or "") if prow else "",
+                "indexed": prow is not None,
+            }
+
+        return {
+            "cache_miss_threshold": thr,
+            "usage": _to_summary(total_acc),
+            "usage_with_children": _to_summary(with_children_acc),
+            "main_usage": _to_summary(main_acc),
+            "subagent_usage": _to_summary(sub_acc),
+            "subagents": subagents,
+            "parent_session": parent_info,
+            "cache_miss_events": cache_miss_events,
+        }
 
     def fill_session_title(self, session_rowid: int) -> None:
         """If a session has no title, use its first user message text."""
@@ -465,12 +816,22 @@ class Index:
                     "DELETE FROM message_tools WHERE message_id=?", (old["id"],)
                 )
                 self.conn.execute("DELETE FROM messages WHERE id=?", (old["id"],))
+            u = rec.usage
+            in_tok = u.input_tokens if u is not None else 0
+            fresh_tok = u.fresh_input_tokens if u is not None else 0
+            c_read = u.cache_read_tokens if u is not None else 0
+            c_write = u.cache_write_tokens if u is not None else 0
+            out_tok = u.output_tokens if u is not None else 0
+            reas_tok = u.reasoning_tokens if u is not None else 0
+            cost_val = u.cost_usd if (u is not None and u.cost_usd is not None and u.cost_usd > 0) else None
             cur = self.conn.execute(
                 """
                 INSERT INTO messages(agent, session_rowid, src, msg_key, role, ts_ms,
-                                     subagent, tools, locator, snippet, text,
-                                     reasoning, model)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                     subagent, subagent_id, tools, locator, snippet, text,
+                                     reasoning, model, input_tokens, fresh_input_tokens,
+                                     cache_read_tokens, cache_write_tokens, output_tokens,
+                                     reasoning_tokens, cost_usd)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     rec.agent,
@@ -480,12 +841,20 @@ class Index:
                     rec.role,
                     int(rec.ts_ms),
                     int(rec.subagent),
+                    rec.subagent_id,
                     orjson.dumps(tools).decode(),
                     orjson.dumps(rec.locator).decode(),
                     snippet,
                     text,
                     reasoning,
                     rec.model,
+                    in_tok,
+                    fresh_tok,
+                    c_read,
+                    c_write,
+                    out_tok,
+                    reas_tok,
+                    cost_val,
                 ),
             )
             mid = int(cur.lastrowid)
@@ -598,6 +967,20 @@ class Index:
                 """
             )
         ]
+        u_row = self.conn.execute(
+            """
+            SELECT COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(fresh_input_tokens), 0) AS fresh_input_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                   COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                   COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+                   SUM(cost_usd) AS cost_usd,
+                   COALESCE(SUM(large_cache_misses), 0) AS large_cache_misses,
+                   COALESCE(SUM(large_cache_miss_tokens), 0) AS large_cache_miss_tokens
+            FROM sessions
+            """
+        ).fetchone()
         return {
             "index_path": str(self.path),
             "index_size_bytes": self.path.stat().st_size if self.path.exists() else 0,
@@ -605,6 +988,17 @@ class Index:
             "messages": one("SELECT COUNT(*) FROM messages"),
             "tools_indexed": self.tools_indexed(),
             "agents": agents,
+            "usage": usage_summary_dict(
+                input_tokens=u_row["input_tokens"],
+                fresh_input_tokens=u_row["fresh_input_tokens"],
+                cache_read_tokens=u_row["cache_read_tokens"],
+                cache_write_tokens=u_row["cache_write_tokens"],
+                output_tokens=u_row["output_tokens"],
+                reasoning_tokens=u_row["reasoning_tokens"],
+                cost_usd=u_row["cost_usd"],
+                large_cache_misses=u_row["large_cache_misses"],
+                large_cache_miss_tokens=u_row["large_cache_miss_tokens"],
+            ),
             "last_scan": int(self.get_meta("last_scan", "0") or 0),
         }
 

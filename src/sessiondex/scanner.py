@@ -41,7 +41,12 @@ ProgressFn = Callable[[str], None]
 
 
 def _scan_provider(
-    provider: Provider, idx: Index, full: bool, progress: ProgressFn
+    provider: Provider,
+    idx: Index,
+    full: bool,
+    progress: ProgressFn,
+    *,
+    cache_miss_threshold: int | None = None,
 ) -> dict:
     stat = {"sessions": 0, "sources_scanned": 0, "sources_skipped": 0,
             "messages": 0, "errors": 0}
@@ -116,7 +121,7 @@ def _scan_provider(
             row = idx.get_session_row(srow)
             if row and row["msg_count"] == 0 and row["last_ts"] == 0 and row["first_ts"] == 0:
                 idx.upsert_session(meta)  # repair rows left empty by past errors
-        idx.refresh_session_stats(srow)
+        idx.refresh_session_stats(srow, cache_miss_threshold=cache_miss_threshold)
         idx.fill_session_title(srow)
         last_refreshed = srow
     # stats for every row that actually received messages (a single-pass source
@@ -124,7 +129,7 @@ def _scan_provider(
     for row_id in bound_rows:
         if row_id == last_refreshed:
             continue
-        idx.refresh_session_stats(row_id)
+        idx.refresh_session_stats(row_id, cache_miss_threshold=cache_miss_threshold)
         idx.fill_session_title(row_id)
     return stat
 
@@ -160,11 +165,14 @@ def scan(
     if providers is None:
         providers = build_providers(cfg, only=only)
     stats = ScanStats(started_at=time.time())
+    thr = cfg.cache_miss_threshold if cfg is not None else None
     for name, provider in providers.items():
         if only and name not in only:
             continue
         progress(f"[{name}] scanning")
-        stats.agents[name] = _scan_provider(provider, idx, full, progress)
+        stats.agents[name] = _scan_provider(
+            provider, idx, full, progress, cache_miss_threshold=thr
+        )
         idx.conn.commit()
     if prune:
         pruned = prune_missing_sources(idx, cfg=cfg)

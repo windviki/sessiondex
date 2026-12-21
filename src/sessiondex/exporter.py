@@ -26,10 +26,48 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import model as model_mod
 from .config import Config
-from .index import Index, message_key
+from .index import Index, message_key, usage_summary_dict
 from .model import MessageRecord, SessionMeta
 from .provider import provider_for
+
+
+def _fmt_tok(n: int) -> str:
+    n = int(n or 0)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 10_000:
+        return f"{n / 1_000:.1f}k"
+    if n >= 1_000:
+        return f"{n / 1_000:.2f}k"
+    return str(n)
+
+
+def _fmt_usage_line(u: dict[str, Any] | None) -> str:
+    if not u or not u.get("has_usage", bool(u.get("total_tokens") or u.get("cost_usd"))):
+        return ""
+    bits: list[str] = []
+    inp = int(u.get("input_tokens") or 0)
+    fresh = int(u.get("fresh_input_tokens") or 0)
+    c_read = int(u.get("cache_read_tokens") or 0)
+    c_write = int(u.get("cache_write_tokens") or 0)
+    out = int(u.get("output_tokens") or 0)
+    if inp:
+        hit = u.get("cache_hit_rate")
+        hit_s = f", {hit * 100:.1f}% cache" if hit is not None else ""
+        cw_s = f", {_fmt_tok(c_write)} cwrite" if c_write else ""
+        bits.append(f"in {_fmt_tok(inp)} (fresh {_fmt_tok(fresh)}, cached {_fmt_tok(c_read)}{cw_s}{hit_s})")
+    if out:
+        bits.append(f"out {_fmt_tok(out)}")
+    misses = int(u.get("large_cache_misses") or 0)
+    if misses:
+        m_tok = int(u.get("large_cache_miss_tokens") or 0)
+        bits.append(f"large cache misses: {misses} ({_fmt_tok(m_tok)} fresh)")
+    cost = u.get("cost_usd")
+    if cost is not None and float(cost) > 0:
+        bits.append(f"${float(cost):.4f}")
+    return " · ".join(bits)
 
 ALL_PARTS: tuple[str, ...] = (
     "text",
@@ -353,6 +391,17 @@ def _project_message(
         "subagent": rec.subagent,
         "locator": rec.locator,
     }
+    if rec.subagent_id:
+        item["subagent_id"] = rec.subagent_id
+    if rec.usage is not None and rec.usage.has_data():
+        u_dict = rec.usage.to_dict()
+        if model_mod.is_large_cache_miss(
+            rec.usage.input_tokens,
+            rec.usage.fresh_input_tokens,
+            rec.usage.cache_read_tokens,
+        ):
+            u_dict["large_cache_miss"] = True
+        item["usage"] = u_dict
     has_content = False
 
     if "text" in pset:
@@ -567,6 +616,8 @@ def extract_session(
             sliced = projected[effective_offset:]
 
     models = [m for m in str(row.get("models") or "").split(",") if m]
+    thr = cfg.cache_miss_threshold if cfg is not None else None
+    stats = idx.session_usage_breakdown(int(row["id"]), cache_miss_threshold=thr)
     return {
         "agent": resolved_agent,
         "session_id": resolved_sid,
@@ -574,10 +625,13 @@ def extract_session(
             "title": row.get("title") or "",
             "cwd": row.get("cwd") or "",
             "subagent": bool(row.get("subagent")),
+            "parent_session_id": row.get("parent_session_id") or "",
             "first_ts": _iso(row.get("first_ts") or 0),
             "last_ts": _iso(row.get("last_ts") or 0),
             "msg_count": row.get("msg_count") or total_all,
             "models": models,
+            "usage": stats.get("usage"),
+            "stats": stats,
         },
         "parts": list(resolved_parts),
         "total": total_all,
@@ -614,6 +668,7 @@ def build_outline(
     msg_ids = idx.message_ids_for_session(int(row["id"]))
     provider = provider_for(resolved_agent, cfg=cfg)
     meta = _meta_from_row(row)
+    thr = cfg.cache_miss_threshold if cfg is not None else model_mod.LARGE_CACHE_MISS_TOKENS
 
     tool_counts: collections.Counter[str] = collections.Counter()
     role_counts: collections.Counter[str] = collections.Counter()
@@ -622,6 +677,39 @@ def build_outline(
     turns: list[dict[str, Any]] = []
     cur_turn: dict[str, Any] | None = None
     total = 0
+
+    def _new_turn_usage() -> dict[str, Any]:
+        return {
+            "input_tokens": 0,
+            "fresh_input_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "cost_usd": 0.0,
+            "has_cost": False,
+            "large_cache_misses": 0,
+            "large_cache_miss_tokens": 0,
+        }
+
+    def _add_turn_usage(acc: dict[str, Any], rec: MessageRecord) -> None:
+        u = rec.usage
+        if u is None or not u.has_data():
+            return
+        acc["input_tokens"] += u.input_tokens
+        acc["fresh_input_tokens"] += u.fresh_input_tokens
+        acc["cache_read_tokens"] += u.cache_read_tokens
+        acc["cache_write_tokens"] += u.cache_write_tokens
+        acc["output_tokens"] += u.output_tokens
+        acc["reasoning_tokens"] += u.reasoning_tokens
+        if u.cost_usd is not None and u.cost_usd > 0:
+            acc["cost_usd"] += u.cost_usd
+            acc["has_cost"] = True
+        if model_mod.is_large_cache_miss(
+            u.input_tokens, u.fresh_input_tokens, u.cache_read_tokens, threshold=thr
+        ):
+            acc["large_cache_misses"] += 1
+            acc["large_cache_miss_tokens"] += u.fresh_input_tokens
 
     def _one_line(s: str) -> str:
         s = strip_system_reminders(s) if strip_reminders else s
@@ -657,11 +745,10 @@ def build_outline(
                 "assistant_steps": 0,
                 "tools": collections.Counter(),
                 "reply_preview": "",
+                "_usage": _new_turn_usage(),
             }
             turns.append(cur_turn)
         elif rec.role == "user":
-            # Empty tool_result carrier or stripped system/hook bootstrap message:
-            # absorb into the current turn if one exists, otherwise ignore.
             if cur_turn is not None:
                 cur_turn["end_index"] = pos
         else:
@@ -677,11 +764,13 @@ def build_outline(
                     "assistant_steps": 0,
                     "tools": collections.Counter(),
                     "reply_preview": "",
+                    "_usage": _new_turn_usage(),
                 }
                 turns.append(cur_turn)
             cur_turn["end_index"] = pos
             if rec.role == "assistant":
                 cur_turn["assistant_steps"] += 1
+                _add_turn_usage(cur_turn["_usage"], rec)
                 for t in rec.tools:
                     if t.name:
                         cur_turn["tools"][t.name] += 1
@@ -690,7 +779,20 @@ def build_outline(
 
     for turn in turns:
         turn["tools"] = dict(turn["tools"].most_common())
+        u_acc = turn.pop("_usage")
+        turn["usage"] = usage_summary_dict(
+            input_tokens=u_acc["input_tokens"],
+            fresh_input_tokens=u_acc["fresh_input_tokens"],
+            cache_read_tokens=u_acc["cache_read_tokens"],
+            cache_write_tokens=u_acc["cache_write_tokens"],
+            output_tokens=u_acc["output_tokens"],
+            reasoning_tokens=u_acc["reasoning_tokens"],
+            cost_usd=u_acc["cost_usd"] if u_acc["has_cost"] else None,
+            large_cache_misses=u_acc["large_cache_misses"],
+            large_cache_miss_tokens=u_acc["large_cache_miss_tokens"],
+        )
 
+    stats = idx.session_usage_breakdown(int(row["id"]), cache_miss_threshold=thr)
     return {
         "agent": resolved_agent,
         "session_id": resolved_sid,
@@ -698,6 +800,7 @@ def build_outline(
             "title": row.get("title") or "",
             "cwd": row.get("cwd") or "",
             "subagent": bool(row.get("subagent")),
+            "parent_session_id": row.get("parent_session_id") or "",
             "first_ts": _iso(row.get("first_ts") or 0),
             "last_ts": _iso(row.get("last_ts") or 0),
             "models": models_seen or [m for m in str(row.get("models") or "").split(",") if m],
@@ -706,6 +809,8 @@ def build_outline(
         "role_counts": dict(role_counts),
         "subagent_messages": subagent_msgs,
         "tool_counts": dict(tool_counts.most_common(30)),
+        "usage": stats.get("usage"),
+        "stats": stats,
         "turns": turns,
     }
 
@@ -730,6 +835,8 @@ def _yaml_scalar(value: str) -> str:
 
 def render_markdown(data: dict[str, Any]) -> str:
     sess = data["session"]
+    u = sess.get("usage") or {}
+    stats = sess.get("stats") or {}
     lines: list[str] = [
         "---",
         f"agent: {data['agent']}",
@@ -742,11 +849,54 @@ def render_markdown(data: dict[str, Any]) -> str:
         f"total_messages: {data['total']}",
         f"exported_messages: {data['returned']}",
         f"parts: {json.dumps(data['parts'], ensure_ascii=False)}",
+    ]
+    if sess.get("parent_session_id"):
+        lines.append(f"parent_session_id: {sess['parent_session_id']}")
+    if u.get("has_usage"):
+        lines.append(f"input_tokens: {u['input_tokens']}")
+        lines.append(f"fresh_input_tokens: {u['fresh_input_tokens']}")
+        lines.append(f"cache_read_tokens: {u['cache_read_tokens']}")
+        lines.append(f"cache_write_tokens: {u['cache_write_tokens']}")
+        lines.append(f"output_tokens: {u['output_tokens']}")
+        if u.get("cache_hit_rate") is not None:
+            lines.append(f"cache_hit_rate: {u['cache_hit_rate']}")
+        lines.append(f"large_cache_misses: {u['large_cache_misses']}")
+        if u.get("cost_usd") is not None:
+            lines.append(f"cost_usd: {u['cost_usd']}")
+    lines.extend([
         "---",
         "",
         f"# {sess.get('title') or data['session_id']}",
         "",
-    ]
+    ])
+    u_line = _fmt_usage_line(u)
+    if u_line:
+        lines.append(f"> **Usage**: {u_line}")
+        subagents = stats.get("subagents") or []
+        if subagents:
+            lines.append("")
+            lines.append("| Scope | Kind | Msgs | Input | Fresh | Cache Read | Hit% | Output | Misses | Cost |")
+            lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+            mu = stats.get("main_usage") or {}
+            m_hit = f"{mu['cache_hit_rate']*100:.1f}%" if mu.get("cache_hit_rate") is not None else "-"
+            m_cost = f"${mu['cost_usd']:.4f}" if mu.get("cost_usd") is not None else "-"
+            lines.append(
+                f"| main | main | - | {_fmt_tok(mu.get('input_tokens', 0))} | {_fmt_tok(mu.get('fresh_input_tokens', 0))}"
+                f" | {_fmt_tok(mu.get('cache_read_tokens', 0))} | {m_hit} | {_fmt_tok(mu.get('output_tokens', 0))}"
+                f" | {mu.get('large_cache_misses', 0)} | {m_cost} |"
+            )
+            for sa in subagents:
+                su = sa.get("usage") or {}
+                s_hit = f"{su['cache_hit_rate']*100:.1f}%" if su.get("cache_hit_rate") is not None else "-"
+                s_cost = f"${su['cost_usd']:.4f}" if su.get("cost_usd") is not None else "-"
+                lines.append(
+                    f"| `{sa.get('id')}` | {sa.get('kind')} | {sa.get('msg_count', 0)}"
+                    f" | {_fmt_tok(su.get('input_tokens', 0))} | {_fmt_tok(su.get('fresh_input_tokens', 0))}"
+                    f" | {_fmt_tok(su.get('cache_read_tokens', 0))} | {s_hit} | {_fmt_tok(su.get('output_tokens', 0))}"
+                    f" | {su.get('large_cache_misses', 0)} | {s_cost} |"
+                )
+        lines.append("")
+
     for m in data["messages"]:
         role_label = "User" if m["role"] == "user" else "Assistant"
         meta_bits = [f"[#{m['index']}] {role_label}"]
@@ -755,9 +905,17 @@ def render_markdown(data: dict[str, Any]) -> str:
         if m.get("model"):
             meta_bits.append(m["model"])
         if m.get("subagent"):
-            meta_bits.append("subagent")
+            sub_lbl = f"subagent:{m['subagent_id']}" if m.get("subagent_id") else "subagent"
+            meta_bits.append(sub_lbl)
         if m.get("msg_id") is not None:
             meta_bits.append(f"id:{m['msg_id']}")
+        mu = m.get("usage")
+        if mu:
+            mu_str = _fmt_usage_line(mu)
+            if mu_str:
+                meta_bits.append(mu_str)
+            if mu.get("large_cache_miss"):
+                meta_bits.append("LARGE CACHE MISS")
         lines.append("## " + " · ".join(meta_bits))
         lines.append("")
 
@@ -815,6 +973,8 @@ def render_markdown(data: dict[str, Any]) -> str:
 
 def render_text(data: dict[str, Any]) -> str:
     sess = data["session"]
+    u = sess.get("usage") or {}
+    stats = sess.get("stats") or {}
     lines: list[str] = [
         f"# Session: {data['agent']} / {data['session_id']}",
         f"# Title: {sess.get('title') or '-'}",
@@ -822,9 +982,14 @@ def render_text(data: dict[str, Any]) -> str:
         f"# Models: {', '.join(sess.get('models') or []) or '-'}",
         f"# Span: {sess.get('first_ts') or '-'} .. {sess.get('last_ts') or '-'}",
         f"# Messages: {data['returned']} / {data['total']} (parts: {', '.join(data['parts'])})",
-        "=" * 80,
-        "",
     ]
+    u_line = _fmt_usage_line(u)
+    if u_line:
+        lines.append(f"# Usage: {u_line}")
+    subagents = stats.get("subagents") or []
+    if subagents:
+        lines.append(f"# Subagents: {len(subagents)} ({', '.join(str(sa.get('id')) for sa in subagents[:8])})")
+    lines.extend(["=" * 80, ""])
     for m in data["messages"]:
         who = "USER" if m["role"] == "user" else "ASSISTANT"
         bits = []
@@ -833,9 +998,16 @@ def render_text(data: dict[str, Any]) -> str:
         if m.get("model"):
             bits.append(m["model"])
         if m.get("subagent"):
-            bits.append("subagent")
+            bits.append(f"subagent:{m['subagent_id']}" if m.get("subagent_id") else "subagent")
         if m.get("msg_id") is not None:
             bits.append(f"id:{m['msg_id']}")
+        mu = m.get("usage")
+        if mu:
+            mu_str = _fmt_usage_line(mu)
+            if mu_str:
+                bits.append(mu_str)
+            if mu.get("large_cache_miss"):
+                bits.append("LARGE CACHE MISS")
         meta = f" ({' | '.join(bits)})" if bits else ""
         lines.append(f"[#{m['index']}] {who}{meta}")
 
@@ -909,9 +1081,17 @@ def render_html(data: dict[str, Any]) -> str:
         if m.get("model"):
             badges.append(f'<span class="badge model">{esc(m["model"])}</span>')
         if m.get("subagent"):
-            badges.append('<span class="badge sub">subagent</span>')
+            sub_lbl = f"subagent:{m['subagent_id']}" if m.get("subagent_id") else "subagent"
+            badges.append(f'<span class="badge sub">{esc(sub_lbl)}</span>')
         if m.get("msg_id") is not None:
             badges.append(f'<span class="meta">id:{m["msg_id"]}</span>')
+        mu = m.get("usage")
+        if mu:
+            mu_str = _fmt_usage_line(mu)
+            if mu_str:
+                badges.append(f'<span class="badge usage">{esc(mu_str)}</span>')
+            if mu.get("large_cache_miss"):
+                badges.append('<span class="badge miss">LARGE CACHE MISS</span>')
 
         body_parts: list[str] = []
         if m.get("thinking"):
@@ -998,6 +1178,9 @@ body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 .badge {{ padding: 1px 6px; border-radius: 999px; font-size: 0.78rem;
   border: 1px solid var(--border); }}
 .badge.model {{ color: var(--accent); }}
+.badge.miss {{ color: var(--err); border-color: var(--err); font-weight: 600; }}
+.usage-strip {{ margin-top: 10px; display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.84rem; }}
+.usage-strip span {{ background: var(--code-bg); border: 1px solid var(--border); padding: 3px 8px; border-radius: 6px; }}
 .body {{ padding: 12px; }}
 .text {{ white-space: pre-wrap; word-break: break-word; }}
 .tools {{ margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }}
@@ -1021,6 +1204,7 @@ code {{ background: var(--code-bg); padding: 1px 4px; border-radius: 4px; font-s
     <span><strong>Span:</strong> {span}</span>
     <span><strong>Messages:</strong> {data['returned']} / {data['total']}</span>
   </div>
+  {f'<div class="usage-strip"><span><strong>Usage:</strong> {esc(_fmt_usage_line(sess.get("usage")))}</span></div>' if _fmt_usage_line(sess.get("usage")) else ''}
 </section>
 {"".join(cards)}
 </body>
@@ -1046,6 +1230,29 @@ def render_outline(outline: dict[str, Any]) -> str:
     if outline["tool_counts"]:
         top_tools = ", ".join(f"`{k}`×{v}" for k, v in list(outline["tool_counts"].items())[:15])
         lines.append(f"- **Tools**: {top_tools}")
+    u_line = _fmt_usage_line(outline.get("usage"))
+    if u_line:
+        lines.append(f"- **Usage**: {u_line}")
+    stats = outline.get("stats") or {}
+    subagents = stats.get("subagents") or []
+    if subagents:
+        lines.append(f"- **Subagents**: {len(subagents)}")
+        for sa in subagents[:10]:
+            su_line = _fmt_usage_line(sa.get("usage"))
+            lines.append(
+                f"  - `{sa.get('id')}` ({sa.get('kind')}, {sa.get('msg_count', 0)} msgs)"
+                + (f": {su_line}" if su_line else "")
+            )
+    miss_events = stats.get("cache_miss_events") or []
+    if miss_events:
+        lines.append(
+            f"- **Large cache misses** (fresh ≥ {_fmt_tok(stats.get('cache_miss_threshold', 0))}, hit < 50%): {len(miss_events)}"
+        )
+        for ev in miss_events[:10]:
+            lines.append(
+                f"  - id:{ev['msg_id']} ({ev['reason']}) — fresh {_fmt_tok(ev['fresh_input_tokens'])} / "
+                f"in {_fmt_tok(ev['input_tokens'])} ({ev['cache_hit_rate']*100:.1f}% cache)"
+            )
     lines.extend(["", "## Turns", ""])
     for t in outline["turns"]:
         rng = (
@@ -1056,7 +1263,10 @@ def render_outline(outline: dict[str, Any]) -> str:
         ts = (t.get("ts") or "")[:19].replace("T", " ")
         id_bit = f" · id:{t['msg_id']}" if t.get("msg_id") is not None else ""
         sub_bit = " · subagent" if t.get("subagent") else ""
-        lines.append(f"### Turn {t['turn']} [{rng}] {ts}{id_bit}{sub_bit}")
+        tu = t.get("usage") or {}
+        tu_str = _fmt_usage_line(tu)
+        u_bit = f" · {tu_str}" if tu_str else ""
+        lines.append(f"### Turn {t['turn']} [{rng}] {ts}{id_bit}{sub_bit}{u_bit}")
         lines.append(f"- **User**: {t['user_preview']}")
         if t["assistant_steps"]:
             t_summary = ", ".join(f"{k}×{v}" for k, v in list(t["tools"].items())[:8])

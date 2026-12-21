@@ -346,7 +346,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
             None, description="comma-separated FTS fields: text, reasoning, tools, outputs"
         ),
         subagent: Optional[bool] = None,
-        order: Optional[str] = Query(None, pattern="^(bm25|ts)$"),
+        order: Optional[str] = Query(None, pattern="^(bm25|ts|tokens|misses|cost)$"),
         prefer: Optional[str] = Query(None, description="user or assistant"),
         limit: int = Query(50, ge=1, le=500),
         offset: int = Query(0, ge=0),
@@ -384,10 +384,43 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
             matches = search_mod.search_sessions(
                 idx, None, agents=[row["agent"]], session_id=row["session_id"], limit=1
             )
+            stats = idx.session_usage_breakdown(
+                int(row["id"]), cache_miss_threshold=cfg.cache_miss_threshold
+            )
         detail = dict(row)
         detail.pop("id", None)
         detail["matched"] = matches["items"][0] if matches["items"] else None
+        detail["stats"] = stats
         return detail
+
+    @app.get("/api/sessions/{agent}/{session_id}/stats")
+    def session_stats(
+        agent: str,
+        session_id: str,
+        threshold: Optional[int] = Query(None, ge=0, description="override large cache miss fresh-token threshold"),
+    ) -> dict:
+        with idx_lock:
+            try:
+                row = idx.resolve_session(agent, session_id)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            if row is None:
+                raise HTTPException(404, "session not found")
+            stats = idx.session_usage_breakdown(
+                int(row["id"]),
+                cache_miss_threshold=cfg.cache_miss_threshold if threshold is None else threshold,
+            )
+        return {
+            "agent": row["agent"],
+            "session_id": row["session_id"],
+            "title": row.get("title") or "",
+            "cwd": row.get("cwd") or "",
+            "subagent": bool(row.get("subagent")),
+            "parent_session_id": row.get("parent_session_id") or "",
+            "msg_count": int(row.get("msg_count") or 0),
+            "models": [m for m in str(row.get("models") or "").split(",") if m],
+            **stats,
+        }
 
     @app.get("/api/sessions/{agent}/{session_id}/outline")
     def session_outline(

@@ -47,6 +47,7 @@ class Config:
     providers: dict[str, Path]  # agent name -> storage root/file
     web_enabled: bool = True
     config_path: Path | None = None
+    cache_miss_threshold: int = 20000
 
     def provider_path(self, agent: str) -> Path | None:
         return self.providers.get(agent)
@@ -285,6 +286,9 @@ def render_default_config(
         "[web]\n"
         "# Set enabled = false to disable hosting the local Web UI page at /\n"
         f"enabled = {web_val}\n\n"
+        "[stats]\n"
+        "# Fresh (uncached + cache-write) prompt tokens threshold to flag a large cache miss\n"
+        "large_cache_miss_tokens = 20000\n\n"
         "[index]\n"
         '# cache_dir = "~/.cache/sessiondex"\n'
         '# path = "~/.cache/sessiondex/index.sqlite"\n\n'
@@ -331,6 +335,7 @@ def load_config(config_path: Path | str | None = None) -> Config:
     file_cfg = _read_config_file(cfg_path)
     server_sec = file_cfg.get("server") if isinstance(file_cfg.get("server"), dict) else {}
     web_sec = file_cfg.get("web") if isinstance(file_cfg.get("web"), dict) else {}
+    stats_sec = file_cfg.get("stats") if isinstance(file_cfg.get("stats"), dict) else {}
     index_sec = file_cfg.get("index") if isinstance(file_cfg.get("index"), dict) else {}
     providers_sec = (
         file_cfg.get("providers") if isinstance(file_cfg.get("providers"), dict) else {}
@@ -377,6 +382,14 @@ def load_config(config_path: Path | str | None = None) -> Config:
     env_web = os.environ.get("SESSIONDEX_WEB")
     web_enabled = _parse_bool(env_web, web_from_file) if env_web else web_from_file
 
+    cfg_cm_thr = stats_sec.get("large_cache_miss_tokens")
+    default_cm_thr = (
+        str(cfg_cm_thr)
+        if isinstance(cfg_cm_thr, int) and not isinstance(cfg_cm_thr, bool)
+        else "20000"
+    )
+    cache_miss_threshold = int(_env("SESSIONDEX_CACHE_MISS_THRESHOLD", default_cm_thr))
+
     return Config(
         index_path=index_path,
         cache_dir=cache_dir,
@@ -387,4 +400,5 @@ def load_config(config_path: Path | str | None = None) -> Config:
         providers=default_provider_paths(providers_sec),
         web_enabled=web_enabled,
         config_path=cfg_path if cfg_path.is_file() else None,
+        cache_miss_threshold=cache_miss_threshold,
     )

@@ -10,7 +10,7 @@ import datetime as _dt
 from typing import Any
 
 from .config import Config
-from .index import Index, message_key
+from .index import Index, message_key, usage_summary_dict
 from .model import MessageRecord, SessionMeta
 from .provider import provider_for
 
@@ -226,7 +226,19 @@ def session_messages(
             "title": row.get("title") or "",
             "cwd": row.get("cwd") or "",
             "subagent": bool(row.get("subagent")),
+            "parent_session_id": row.get("parent_session_id") or "",
             "msg_count": row.get("msg_count"),
+            "usage": usage_summary_dict(
+                input_tokens=row.get("input_tokens") or 0,
+                fresh_input_tokens=row.get("fresh_input_tokens") or 0,
+                cache_read_tokens=row.get("cache_read_tokens") or 0,
+                cache_write_tokens=row.get("cache_write_tokens") or 0,
+                output_tokens=row.get("output_tokens") or 0,
+                reasoning_tokens=row.get("reasoning_tokens") or 0,
+                cost_usd=row.get("cost_usd"),
+                large_cache_misses=row.get("large_cache_misses") or 0,
+                large_cache_miss_tokens=row.get("large_cache_miss_tokens") or 0,
+            ),
         },
         "total": matched_count if (role or subagent is not None or tools or grep or ts_from or ts_to) else total_all,
         "returned": len(messages),

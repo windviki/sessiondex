@@ -7,9 +7,9 @@ import re
 import unicodedata
 from typing import Any
 
-from . import tokenize
+from . import model as model_mod, tokenize
 from .config import _home
-from .index import Index
+from .index import Index, usage_summary_dict
 
 _CJK_CHAR = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]")
 _WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:/|//)")
@@ -266,7 +266,15 @@ def _msg_row(row: Any, query: str | None) -> dict:
         deep = _deep_snippet(d.get("agent"), locator, query)
         if deep:
             snippet = deep
-    return {
+    in_tok = int(d.get("input_tokens") or 0)
+    fresh_tok = int(d.get("fresh_input_tokens") or 0)
+    c_read = int(d.get("cache_read_tokens") or 0)
+    c_write = int(d.get("cache_write_tokens") or 0)
+    out_tok = int(d.get("output_tokens") or 0)
+    reas_tok = int(d.get("reasoning_tokens") or 0)
+    cost_val = d.get("cost_usd")
+    has_u = bool(in_tok or out_tok or c_read or c_write or reas_tok or (cost_val is not None and float(cost_val) > 0))
+    out: dict[str, Any] = {
         "id": d["id"],
         "agent": d["agent"],
         "role": d["role"],
@@ -282,6 +290,22 @@ def _msg_row(row: Any, query: str | None) -> dict:
         "score": round(d["score"], 3) if d.get("score") is not None else None,
         "session": session,
     }
+    if d.get("subagent_id"):
+        out["subagent_id"] = d["subagent_id"]
+    if has_u:
+        is_miss = model_mod.is_large_cache_miss(in_tok, fresh_tok, c_read)
+        out["usage"] = usage_summary_dict(
+            input_tokens=in_tok,
+            fresh_input_tokens=fresh_tok,
+            cache_read_tokens=c_read,
+            cache_write_tokens=c_write,
+            output_tokens=out_tok,
+            reasoning_tokens=reas_tok,
+            cost_usd=cost_val,
+            large_cache_misses=1 if is_miss else 0,
+            large_cache_miss_tokens=fresh_tok if is_miss else 0,
+        )
+    return out
 
 
 def _deep_snippet(agent: str | None, locator: dict, query: str) -> str:
@@ -445,17 +469,30 @@ def search_sessions(
                 params,
             ).fetchone()[0]
         )
+        eff_order = (order or "ts").lower()
+        if eff_order == "tokens":
+            sess_order_sql = "(s.input_tokens + s.output_tokens) DESC, latest_ts DESC"
+        elif eff_order == "misses":
+            sess_order_sql = "s.large_cache_misses DESC, s.large_cache_miss_tokens DESC, latest_ts DESC"
+        elif eff_order == "cost":
+            sess_order_sql = "COALESCE(s.cost_usd, -1) DESC, (s.input_tokens + s.output_tokens) DESC, latest_ts DESC"
+        else:
+            sess_order_sql = "latest_ts DESC"
         rows = idx.conn.execute(
             f"""
             SELECT s.id AS srow, s.agent, s.session_id, s.title, s.cwd,
-                   s.subagent, s.first_ts, s.last_ts, s.msg_count, s.models,
+                   s.subagent, s.parent_session_id, s.first_ts, s.last_ts,
+                   s.msg_count, s.models,
+                   s.input_tokens, s.fresh_input_tokens, s.cache_read_tokens,
+                   s.cache_write_tokens, s.output_tokens, s.reasoning_tokens,
+                   s.cost_usd, s.large_cache_misses, s.large_cache_miss_tokens,
                    COUNT(*) AS matched, MAX(m.ts_ms) AS latest_ts,
                    MAX(m.id) AS latest_msg_id,
                    {pref_expr} AS pref_rank
             FROM messages m JOIN sessions s ON s.id = m.session_rowid
             WHERE {where}
             GROUP BY s.id
-            ORDER BY pref_rank ASC, latest_ts DESC
+            ORDER BY pref_rank ASC, {sess_order_sql}
             LIMIT ? OFFSET ?
             """,
             params + [int(limit), int(offset)],
@@ -467,12 +504,24 @@ def search_sessions(
                 "title": r["title"] or "",
                 "cwd": r["cwd"] or "",
                 "subagent": bool(r["subagent"]),
+                "parent_session_id": r["parent_session_id"] or "",
                 "first_ts": _iso(r["first_ts"] or 0),
                 "last_ts": _iso(r["last_ts"] or r["latest_ts"]),
                 "msg_count": r["msg_count"] or r["matched"],
                 "matched_messages": int(r["matched"]),
                 "models": [m for m in str(r["models"] or "").split(",") if m],
                 "best_message_id": int(r["latest_msg_id"]) if r["latest_msg_id"] else None,
+                "usage": usage_summary_dict(
+                    input_tokens=r["input_tokens"],
+                    fresh_input_tokens=r["fresh_input_tokens"],
+                    cache_read_tokens=r["cache_read_tokens"],
+                    cache_write_tokens=r["cache_write_tokens"],
+                    output_tokens=r["output_tokens"],
+                    reasoning_tokens=r["reasoning_tokens"],
+                    cost_usd=r["cost_usd"],
+                    large_cache_misses=r["large_cache_misses"],
+                    large_cache_miss_tokens=r["large_cache_miss_tokens"],
+                ),
             }
             for r in rows
         ]
@@ -543,6 +592,40 @@ def search_sessions(
             groups.values(),
             key=lambda g: (0 if g["preferred"] else 1, -g["latest"]),
         )
+    elif effective_order in ("tokens", "misses", "cost"):
+        row_cache = {
+            g["srow"]: (idx.get_session_row(g["srow"]) or {})
+            for g in groups.values()
+        }
+        if effective_order == "tokens":
+            ranked = sorted(
+                groups.values(),
+                key=lambda g: (
+                    0 if g["preferred"] else 1,
+                    -(int(row_cache[g["srow"]].get("input_tokens") or 0)
+                      + int(row_cache[g["srow"]].get("output_tokens") or 0)),
+                    -g["latest"],
+                ),
+            )
+        elif effective_order == "misses":
+            ranked = sorted(
+                groups.values(),
+                key=lambda g: (
+                    0 if g["preferred"] else 1,
+                    -int(row_cache[g["srow"]].get("large_cache_misses") or 0),
+                    -int(row_cache[g["srow"]].get("large_cache_miss_tokens") or 0),
+                    -g["latest"],
+                ),
+            )
+        else:
+            ranked = sorted(
+                groups.values(),
+                key=lambda g: (
+                    0 if g["preferred"] else 1,
+                    -float(row_cache[g["srow"]].get("cost_usd") or -1.0),
+                    -g["latest"],
+                ),
+            )
     else:
         ranked = sorted(
             groups.values(),
@@ -560,6 +643,7 @@ def search_sessions(
                 "title": row.get("title") or "",
                 "cwd": row.get("cwd") or "",
                 "subagent": bool(row.get("subagent", False)),
+                "parent_session_id": row.get("parent_session_id") or "",
                 "first_ts": _iso(row.get("first_ts") or 0),
                 "last_ts": _iso(row.get("last_ts") or g["latest"]),
                 "msg_count": row.get("msg_count", g["matched"]),
@@ -569,6 +653,17 @@ def search_sessions(
                 ],
                 "best_message_id": g["best_msg_id"],
                 "best_snippet": _snippet_for_message(idx, g["best_msg_id"], q),
+                "usage": usage_summary_dict(
+                    input_tokens=row.get("input_tokens") or 0,
+                    fresh_input_tokens=row.get("fresh_input_tokens") or 0,
+                    cache_read_tokens=row.get("cache_read_tokens") or 0,
+                    cache_write_tokens=row.get("cache_write_tokens") or 0,
+                    output_tokens=row.get("output_tokens") or 0,
+                    reasoning_tokens=row.get("reasoning_tokens") or 0,
+                    cost_usd=row.get("cost_usd"),
+                    large_cache_misses=row.get("large_cache_misses") or 0,
+                    large_cache_miss_tokens=row.get("large_cache_miss_tokens") or 0,
+                ),
             }
         )
     return {"total": total, "items": items}
@@ -582,7 +677,7 @@ def list_models(
     ts_from: int | None = None,
     ts_to: int | None = None,
 ) -> list[dict]:
-    """Distinct models in the index, with message/session counts and span."""
+    """Distinct models in the index, with message/session/token/cost counts."""
     where = ["m.model <> ''"]
     params: list = []
     agents = [a.strip().lower() for a in agents or [] if a.strip()]
@@ -599,16 +694,32 @@ def list_models(
     if ts_to is not None:
         where.append("m.ts_ms <= ?")
         params.append(ts_to)
+    thr = model_mod.LARGE_CACHE_MISS_TOKENS
+    miss_cond = (
+        "m.input_tokens > 0 AND m.fresh_input_tokens >= ? AND CAST(m.cache_read_tokens AS REAL) / m.input_tokens < 0.5"
+        if thr > 0
+        else "0"
+    )
+    qparams = ([thr, thr] if thr > 0 else []) + params
     rows = idx.conn.execute(
         f"""
         SELECT m.model AS model, COUNT(*) AS messages,
                COUNT(DISTINCT m.session_rowid) AS sessions,
-               MIN(m.ts_ms) AS first_ts, MAX(m.ts_ms) AS last_ts
+               MIN(m.ts_ms) AS first_ts, MAX(m.ts_ms) AS last_ts,
+               COALESCE(SUM(m.input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(m.fresh_input_tokens), 0) AS fresh_input_tokens,
+               COALESCE(SUM(m.cache_read_tokens), 0) AS cache_read_tokens,
+               COALESCE(SUM(m.cache_write_tokens), 0) AS cache_write_tokens,
+               COALESCE(SUM(m.output_tokens), 0) AS output_tokens,
+               COALESCE(SUM(m.reasoning_tokens), 0) AS reasoning_tokens,
+               SUM(m.cost_usd) AS cost_usd,
+               COALESCE(SUM(CASE WHEN {miss_cond} THEN 1 ELSE 0 END), 0) AS large_cache_misses,
+               COALESCE(SUM(CASE WHEN {miss_cond} THEN m.fresh_input_tokens ELSE 0 END), 0) AS large_cache_miss_tokens
         FROM messages m JOIN sessions s ON s.id = m.session_rowid
         WHERE {' AND '.join(where)}
         GROUP BY m.model ORDER BY messages DESC, model
         """,
-        params,
+        qparams,
     ).fetchall()
     return [
         {
@@ -617,6 +728,17 @@ def list_models(
             "sessions": r["sessions"],
             "first_ts": _iso(r["first_ts"]),
             "last_ts": _iso(r["last_ts"]),
+            "usage": usage_summary_dict(
+                input_tokens=r["input_tokens"],
+                fresh_input_tokens=r["fresh_input_tokens"],
+                cache_read_tokens=r["cache_read_tokens"],
+                cache_write_tokens=r["cache_write_tokens"],
+                output_tokens=r["output_tokens"],
+                reasoning_tokens=r["reasoning_tokens"],
+                cost_usd=r["cost_usd"],
+                large_cache_misses=r["large_cache_misses"],
+                large_cache_miss_tokens=r["large_cache_miss_tokens"],
+            ),
         }
         for r in rows
     ]
@@ -626,7 +748,16 @@ def list_agents(idx: Index) -> list[dict]:
     rows = idx.conn.execute(
         """
         SELECT agent, COUNT(*) AS sessions, SUM(msg_count) AS messages,
-               MAX(last_ts) AS last_ts
+               MAX(last_ts) AS last_ts,
+               COALESCE(SUM(input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(fresh_input_tokens), 0) AS fresh_input_tokens,
+               COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+               COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+               COALESCE(SUM(output_tokens), 0) AS output_tokens,
+               COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+               SUM(cost_usd) AS cost_usd,
+               COALESCE(SUM(large_cache_misses), 0) AS large_cache_misses,
+               COALESCE(SUM(large_cache_miss_tokens), 0) AS large_cache_miss_tokens
         FROM sessions GROUP BY agent ORDER BY agent
         """
     ).fetchall()
@@ -636,6 +767,17 @@ def list_agents(idx: Index) -> list[dict]:
             "sessions": r["sessions"],
             "messages": r["messages"] or 0,
             "last_activity": _iso(r["last_ts"]),
+            "usage": usage_summary_dict(
+                input_tokens=r["input_tokens"],
+                fresh_input_tokens=r["fresh_input_tokens"],
+                cache_read_tokens=r["cache_read_tokens"],
+                cache_write_tokens=r["cache_write_tokens"],
+                output_tokens=r["output_tokens"],
+                reasoning_tokens=r["reasoning_tokens"],
+                cost_usd=r["cost_usd"],
+                large_cache_misses=r["large_cache_misses"],
+                large_cache_miss_tokens=r["large_cache_miss_tokens"],
+            ),
         }
         for r in rows
     ]
@@ -700,7 +842,16 @@ def list_workspaces(
                COUNT(*) AS sessions,
                COALESCE(SUM(s.msg_count), 0) AS messages,
                GROUP_CONCAT(DISTINCT s.agent) AS agents,
-               MAX(s.last_ts) AS last_ts
+               MAX(s.last_ts) AS last_ts,
+               COALESCE(SUM(s.input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(s.fresh_input_tokens), 0) AS fresh_input_tokens,
+               COALESCE(SUM(s.cache_read_tokens), 0) AS cache_read_tokens,
+               COALESCE(SUM(s.cache_write_tokens), 0) AS cache_write_tokens,
+               COALESCE(SUM(s.output_tokens), 0) AS output_tokens,
+               COALESCE(SUM(s.reasoning_tokens), 0) AS reasoning_tokens,
+               SUM(s.cost_usd) AS cost_usd,
+               COALESCE(SUM(s.large_cache_misses), 0) AS large_cache_misses,
+               COALESCE(SUM(s.large_cache_miss_tokens), 0) AS large_cache_miss_tokens
         FROM sessions s
         WHERE {cond}
         GROUP BY s.cwd
@@ -717,6 +868,17 @@ def list_workspaces(
             "agents": sorted(a for a in str(r["agents"] or "").split(",") if a),
             "last_activity": _iso(r["last_ts"]),
             "last_ts_ms": int(r["last_ts"] or 0),
+            "usage": usage_summary_dict(
+                input_tokens=r["input_tokens"],
+                fresh_input_tokens=r["fresh_input_tokens"],
+                cache_read_tokens=r["cache_read_tokens"],
+                cache_write_tokens=r["cache_write_tokens"],
+                output_tokens=r["output_tokens"],
+                reasoning_tokens=r["reasoning_tokens"],
+                cost_usd=r["cost_usd"],
+                large_cache_misses=r["large_cache_misses"],
+                large_cache_miss_tokens=r["large_cache_miss_tokens"],
+            ),
         }
         for r in rows
     ]
@@ -839,7 +1001,8 @@ def get_insights(
 
     rows = idx.conn.execute(
         f"""
-        SELECT m.ts_ms, m.session_rowid
+        SELECT m.ts_ms, m.session_rowid, m.input_tokens, m.fresh_input_tokens,
+               m.cache_read_tokens, m.output_tokens, m.cost_usd
         FROM messages m JOIN sessions s ON s.id = m.session_rowid
         WHERE {' AND '.join(where)}
         """,
@@ -848,6 +1011,11 @@ def get_insights(
 
     msg_by_day: collections.Counter[str] = collections.Counter()
     sess_by_day: dict[str, set[int]] = collections.defaultdict(set)
+    tok_by_day: collections.Counter[str] = collections.Counter()
+    fresh_by_day: collections.Counter[str] = collections.Counter()
+    cache_by_day: collections.Counter[str] = collections.Counter()
+    miss_by_day: collections.Counter[str] = collections.Counter()
+    thr = model_mod.LARGE_CACHE_MISS_TOKENS
     for r in rows:
         ts_ms = int(r["ts_ms"] or 0)
         if ts_ms <= 0:
@@ -859,6 +1027,15 @@ def get_insights(
         )
         msg_by_day[day_str] += 1
         sess_by_day[day_str].add(int(r["session_rowid"]))
+        inp = int(r["input_tokens"] or 0)
+        fresh = int(r["fresh_input_tokens"] or 0)
+        c_read = int(r["cache_read_tokens"] or 0)
+        out_t = int(r["output_tokens"] or 0)
+        tok_by_day[day_str] += inp + out_t
+        fresh_by_day[day_str] += fresh
+        cache_by_day[day_str] += c_read
+        if model_mod.is_large_cache_miss(inp, fresh, c_read, threshold=thr):
+            miss_by_day[day_str] += 1
 
     activity = []
     for offset in range(eff_days):
@@ -867,7 +1044,73 @@ def get_insights(
             "date": d,
             "messages": int(msg_by_day.get(d, 0)),
             "sessions": len(sess_by_day.get(d, ())),
+            "tokens": int(tok_by_day.get(d, 0)),
+            "fresh_input_tokens": int(fresh_by_day.get(d, 0)),
+            "cache_read_tokens": int(cache_by_day.get(d, 0)),
+            "large_cache_misses": int(miss_by_day.get(d, 0)),
         })
+
+    # Filtered session-level usage totals + top cache-miss / heaviest sessions
+    s_where: list[str] = []
+    s_params: list = []
+    if norm_agents:
+        s_where.append(f"s.agent IN ({','.join('?' * len(norm_agents))})")
+        s_params.extend(norm_agents)
+    if cwd and cwd.strip():
+        clause, glob = _cwd_sql(cwd.strip(), "s.cwd")
+        s_where.append(clause)
+        s_params.append(glob)
+    s_cond = " AND ".join(s_where) if s_where else "1=1"
+    u_tot = idx.conn.execute(
+        f"""
+        SELECT COALESCE(SUM(input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(fresh_input_tokens), 0) AS fresh_input_tokens,
+               COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+               COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+               COALESCE(SUM(output_tokens), 0) AS output_tokens,
+               COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+               SUM(cost_usd) AS cost_usd,
+               COALESCE(SUM(large_cache_misses), 0) AS large_cache_misses,
+               COALESCE(SUM(large_cache_miss_tokens), 0) AS large_cache_miss_tokens
+        FROM sessions s WHERE {s_cond}
+        """,
+        s_params,
+    ).fetchone()
+
+    miss_sess_rows = idx.conn.execute(
+        f"""
+        SELECT agent, session_id, title, cwd, last_ts,
+               input_tokens, fresh_input_tokens, cache_read_tokens,
+               cache_write_tokens, output_tokens, reasoning_tokens,
+               cost_usd, large_cache_misses, large_cache_miss_tokens
+        FROM sessions s
+        WHERE {s_cond} AND large_cache_misses > 0
+        ORDER BY large_cache_miss_tokens DESC, large_cache_misses DESC
+        LIMIT 8
+        """,
+        s_params,
+    ).fetchall()
+    top_cache_miss_sessions = [
+        {
+            "agent": r["agent"],
+            "session_id": r["session_id"],
+            "title": r["title"] or r["session_id"],
+            "cwd": r["cwd"] or "",
+            "last_ts": _iso(r["last_ts"]),
+            "usage": usage_summary_dict(
+                input_tokens=r["input_tokens"],
+                fresh_input_tokens=r["fresh_input_tokens"],
+                cache_read_tokens=r["cache_read_tokens"],
+                cache_write_tokens=r["cache_write_tokens"],
+                output_tokens=r["output_tokens"],
+                reasoning_tokens=r["reasoning_tokens"],
+                cost_usd=r["cost_usd"],
+                large_cache_misses=r["large_cache_misses"],
+                large_cache_miss_tokens=r["large_cache_miss_tokens"],
+            ),
+        }
+        for r in miss_sess_rows
+    ]
 
     # Sample recent user snippets for fast keyword cloud
     kw_where = ["m.role = 'user'", "m.snippet <> ''"]
@@ -894,10 +1137,23 @@ def get_insights(
     single_agent = norm_agents[0] if len(norm_agents) == 1 else None
     return {
         "days": eff_days,
+        "cache_miss_threshold": thr,
+        "usage": usage_summary_dict(
+            input_tokens=u_tot["input_tokens"],
+            fresh_input_tokens=u_tot["fresh_input_tokens"],
+            cache_read_tokens=u_tot["cache_read_tokens"],
+            cache_write_tokens=u_tot["cache_write_tokens"],
+            output_tokens=u_tot["output_tokens"],
+            reasoning_tokens=u_tot["reasoning_tokens"],
+            cost_usd=u_tot["cost_usd"],
+            large_cache_misses=u_tot["large_cache_misses"],
+            large_cache_miss_tokens=u_tot["large_cache_miss_tokens"],
+        ),
         "activity": activity,
         "agents": list_agents(idx),
         "models": list_models(idx, agents=norm_agents or None, cwd=cwd)[:15],
         "tools": list_tools(idx, agent=single_agent)[:20],
         "workspaces": list_workspaces(idx, agents=norm_agents or None, limit=15),
+        "top_cache_miss_sessions": top_cache_miss_sessions,
         "keywords": keywords,
     }

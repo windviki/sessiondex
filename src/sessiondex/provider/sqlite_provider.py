@@ -26,8 +26,8 @@ from typing import Any, Callable, Iterator
 
 import orjson
 
-from ..model import MessageRecord, SessionMeta, ToolCall
-from .base import Provider, summarize_input
+from ..model import MessageRecord, SessionMeta, ToolCall, UsageStats
+from .base import Provider, parse_usage_dict, summarize_input
 
 
 def sqlite_readonly_uri(db_path: Path | PurePath) -> str:
@@ -169,6 +169,7 @@ class SqliteProvider(Provider):
                     first_ts=int(row["time_created"] or 0) if "time_created" in row.keys() else 0,
                     last_ts=int(row["time_updated"] or 0) if "time_updated" in row.keys() else 0,
                     subagent=self._is_subagent(row),
+                    parent_session_id=str(row["parent_id"] or "") if "parent_id" in row.keys() else "",
                     sources=[str(self.db_path)],
                 )
             )
@@ -243,6 +244,7 @@ class SqliteProvider(Provider):
         texts: list[str] = []
         reasoning: list[str] = []
         tools: list[ToolCall] = []
+        step_usage = UsageStats()
         parts = conn.execute(
             "SELECT data FROM part WHERE message_id = ? ORDER BY rowid", (message_id,)
         ).fetchall()
@@ -258,6 +260,19 @@ class SqliteProvider(Provider):
                 texts.append(pdata["text"])
             elif ptype == "reasoning" and isinstance(pdata.get("text"), str):
                 reasoning.append(pdata["text"])
+            elif ptype == "step-finish":
+                raw_cost = pdata.get("cost")
+                cost_val = (
+                    float(raw_cost)
+                    if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and raw_cost > 0
+                    else None
+                )
+                u = parse_usage_dict(
+                    pdata.get("tokens") or pdata.get("usage"),
+                    cost_usd=cost_val,
+                    input_includes_cache=False,
+                )
+                step_usage.add(u)
             elif ptype == "tool":
                 from .. import model
 
@@ -283,6 +298,20 @@ class SqliteProvider(Provider):
                         call.is_error = True
                 tools.append(call)
 
+        usage: UsageStats | None = step_usage if step_usage.has_data() else None
+        if usage is None and role == "assistant":
+            raw_cost = data.get("cost")
+            cost_val = (
+                float(raw_cost)
+                if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and raw_cost > 0
+                else None
+            )
+            usage = parse_usage_dict(
+                data.get("tokens") or data.get("usage"),
+                cost_usd=cost_val,
+                input_includes_cache=False,
+            )
+
         record = MessageRecord(
             agent=self.name,
             session_id=session_id,
@@ -300,6 +329,7 @@ class SqliteProvider(Provider):
             subagent=bool(sinfo.get("subagent")),
             cwd=cwd,
             model=model_name,
+            usage=usage,
         )
         if for_index and not record.text and not record.reasoning and not record.tools:
             return None

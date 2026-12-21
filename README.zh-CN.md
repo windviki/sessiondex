@@ -125,7 +125,7 @@ python -m venv .venv
 | 会话工作目录 | `--cwd "/src/project*"` | `cwd=/src/project*` |
 | 精确会话 | `--session <id>` | `session=<id>` |
 | 仅子会话 / 仅主会话 | `--subagent / --main-only` | `subagent=true/false` |
-| 排序 | `--order bm25\|ts` | `order=ts` |
+| 排序 | `--order bm25\|ts\|tokens\|misses\|cost` | `order=ts\|tokens\|misses\|cost` |
 
 日期支持 `today`、`yesterday`、`-30m`、`-2h`、`-7d`、`-2w`、`YYYY-MM-DD` 和 ISO
 时间，按本地时区解释。命中结果带 `<mark>` 高亮 snippet、session id 和回读原文用
@@ -170,15 +170,17 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
 - **Web 检索页** —— `sessiondex web` / `sessiondex serve` 在 `http://127.0.0.1:8765/`
   托管内置单页应用（可在 `config.toml` 设置 `[web] enabled = false`、环境变量
   `SESSIONDEX_WEB=0` 或 `--no-web` 关闭）。覆盖全部 8 个 agent，支持项目分组、多条件检索、
-  命中跳转高亮、轮次大纲、Edit Diff、活跃热力图与高频词云、一键导出。
+  命中跳转高亮、轮次大纲、Edit Diff、会话/子 agent 级 Token/缓存命中/Fresh/大额缓存失效/原生费用统计、
+  活跃热力图与高频词云、一键导出。
 - **CLI** —— `scan`（支持 `--prune` 与单 agent `--full --agent X`）/ `search` /
-  `sessions` / `models` / `show` / `export` / `status` / `agents` / `tools` /
+  `sessions`（支持 `--order tokens|misses|cost`）/ `stats`（会话级与子 agent 级 Token/缓存/失效/费用明细）/
+  `models` / `show` / `export`（Markdown/Text/Outline/HTML/JSON 均含元信息统计）/ `status` / `agents` / `tools` /
   `serve`（支持 `--detach`、`--web/--no-web`）/ `web` / `stop` / `config` / `mcp`
-  （列表/检索命令均支持 `--json`；`show`/`export` 支持会话 ID 前缀自动解析与 `auto` 跨 agent 解析）。
+  （列表/检索命令均支持 `--json`；`show`/`export`/`stats` 支持会话 ID 前缀自动解析与 `auto` 跨 agent 解析）。
 - **REST API** —— FastAPI，默认 `127.0.0.1:8765`（绑定地址与 token 可配），
   `/docs` 有交互式文档。端点含 `/api/workspaces`、`/api/insights`、
-  `/api/sessions/{agent}/{id}/outline`、`/api/sessions/{agent}/{id}/export` 等，
-  详见 [docs/api.md](docs/api.md)。
+  `/api/sessions/{agent}/{id}/stats`、`/api/sessions/{agent}/{id}/outline`、
+  `/api/sessions/{agent}/{id}/export` 等，详见 [docs/api.md](docs/api.md)。
 - **MCP server** —— stdio（`sessiondex mcp`，零常驻）或 streamable-HTTP
   （`serve` 时挂载在 `/mcp`）。8 个工具：`search_sessions`、`list_sessions`、
   `get_session_messages`、`export_session`、`list_agents`、`list_tools`、

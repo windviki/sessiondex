@@ -142,8 +142,11 @@ def build_mcp(cfg: Config | None = None) -> Any:
     ) -> str:
         """List sessions (one row per conversation) matching filters; q matches
         any message full-text. Supports agent, role, tool, model, fields, cwd,
-        date_from/date_to, subagent, order ("bm25"|"ts"), prefer ("user"|"assistant").
-        Full-text hits include best_message_id and best_snippet per session."""
+        date_from/date_to, subagent, order ("bm25"|"ts"|"tokens"|"misses"|"cost"),
+        prefer ("user"|"assistant"). Each session includes usage telemetry
+        (input/fresh/cache_read/cache_write/output tokens, cache_hit_rate,
+        large_cache_misses, native cost_usd); full-text hits also include
+        best_message_id and best_snippet."""
         try:
             ts_from, ts_to = _dates(date_from, date_to)
             with _open_idx() as idx:

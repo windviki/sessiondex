@@ -14,7 +14,152 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import unquote, urlsplit
 
-from ..model import TOOL_INPUT_CAP, MessageRecord, SessionMeta, ToolCall
+from ..model import TOOL_INPUT_CAP, MessageRecord, SessionMeta, ToolCall, UsageStats, make_usage
+
+
+def _int_val(obj: dict[str, Any], *keys: str) -> int:
+    for key in keys:
+        val = obj.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return int(val)
+    return 0
+
+
+def _float_val(obj: dict[str, Any], *keys: str) -> float | None:
+    for key in keys:
+        val = obj.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return float(val)
+    return None
+
+
+def parse_usage_dict(
+    usage: Any,
+    *,
+    cost_usd: float | None = None,
+    input_includes_cache: bool | None = None,
+) -> UsageStats | None:
+    """Normalize diverse LLM usage dicts (Anthropic, OpenAI, DeepSeek, OpenCode,
+    Copilot, Gemini) into a single :class:`~sessiondex.model.UsageStats`."""
+    if not isinstance(usage, dict):
+        if isinstance(cost_usd, (int, float)) and cost_usd > 0:
+            return make_usage(cost_usd=float(cost_usd))
+        return None
+
+    # Nested detail objects (OpenAI prompt_tokens_details / completion_tokens_details,
+    # Anthropic output_tokens_details, OpenCode cache)
+    prompt_details = (
+        usage.get("prompt_tokens_details")
+        or usage.get("input_tokens_details")
+        or usage.get("inputTokensDetails")
+        or {}
+    )
+    if not isinstance(prompt_details, dict):
+        prompt_details = {}
+    comp_details = (
+        usage.get("completion_tokens_details")
+        or usage.get("output_tokens_details")
+        or usage.get("outputTokensDetails")
+        or {}
+    )
+    if not isinstance(comp_details, dict):
+        comp_details = {}
+    cache_obj = usage.get("cache") if isinstance(usage.get("cache"), dict) else {}
+
+    # DeepSeek explicit hit/miss split
+    ds_hit = _int_val(usage, "prompt_cache_hit_tokens")
+    ds_miss = _int_val(usage, "prompt_cache_miss_tokens")
+
+    cache_read = (
+        ds_hit
+        or _int_val(
+            usage,
+            "cache_read_input_tokens",
+            "cache_read_tokens",
+            "cacheReadTokens",
+            "cached_tokens",
+            "cachedTokens",
+            "cached_input_tokens",
+        )
+        or _int_val(cache_obj, "read")
+        or _int_val(prompt_details, "cached_tokens", "cachedTokens", "cache_read_tokens")
+    )
+    cache_write = (
+        _int_val(
+            usage,
+            "cache_creation_input_tokens",
+            "cache_write_input_tokens",
+            "cache_write_tokens",
+            "cacheWriteTokens",
+        )
+        or _int_val(cache_obj, "write")
+    )
+    reasoning = (
+        _int_val(usage, "reasoning_tokens", "reasoningTokens", "thinking_tokens", "thinkingTokens", "reasoning")
+        or _int_val(comp_details, "reasoning_tokens", "reasoningTokens", "thinking_tokens", "thinkingTokens")
+    )
+    output = _int_val(usage, "output_tokens", "outputTokens", "completion_tokens", "completionTokens", "output")
+
+    # OpenCode step-finish keeps reasoning disjoint from output (total == input + cache + output + reasoning)
+    reported_total = _int_val(usage, "total", "total_tokens", "totalTokens")
+    raw_in = _int_val(usage, "input_tokens", "inputTokens", "prompt_tokens", "promptTokens", "input")
+
+    if ds_hit or ds_miss:
+        eff_cost = cost_usd if cost_usd is not None else _float_val(usage, "cost_usd", "costUSD", "cost", "costUsd")
+        return make_usage(
+            uncached_input=ds_miss,
+            cache_read=ds_hit,
+            cache_write=cache_write,
+            output=output,
+            reasoning=reasoning,
+            cost_usd=eff_cost,
+            input_includes_cache=False,
+        )
+
+    # OpenCode check: if cache is a dict {read, write} and total == input + read + write + output + reasoning
+    if cache_obj and reported_total and reasoning and (
+        raw_in + cache_read + cache_write + output + reasoning == reported_total
+    ):
+        output = output + reasoning
+
+    # Decide whether raw_in includes cache_read when caller did not specify
+    if input_includes_cache is None:
+        if (
+            "cache_read_input_tokens" in usage
+            or "cache_creation_input_tokens" in usage
+            or bool(cache_obj)
+        ):
+            includes_cache = False
+        elif (
+            "prompt_tokens" in usage
+            or "promptTokens" in usage
+            or "prompt_tokens_details" in usage
+            or "input_tokens_details" in usage
+        ):
+            includes_cache = True
+        else:
+            # Heuristic: if providerType is explicitly anthropic -> False, openai -> True
+            ptype = str(usage.get("providerType") or "").lower()
+            if ptype == "anthropic":
+                includes_cache = False
+            elif ptype == "openai":
+                includes_cache = True
+            else:
+                includes_cache = False
+    else:
+        includes_cache = bool(input_includes_cache)
+
+    eff_cost = cost_usd if cost_usd is not None else _float_val(usage, "cost_usd", "costUSD", "cost", "costUsd")
+    return make_usage(
+        uncached_input=0 if includes_cache else raw_in,
+        total_input=raw_in if includes_cache else 0,
+        cache_read=cache_read,
+        cache_write=cache_write,
+        output=output,
+        reasoning=reasoning,
+        cost_usd=eff_cost,
+        input_includes_cache=includes_cache,
+    )
 
 
 def file_uri_path(value: Any) -> str:

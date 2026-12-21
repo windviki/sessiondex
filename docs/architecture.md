@@ -79,10 +79,10 @@ user message) refresh after each touched session.
 
 ### 3. Index (`index.py`)
 
-SQLite schema:
+SQLite schema (`SCHEMA_VERSION = 5`):
 
-- `sessions(agent, session_id UNIQUE, title, cwd, file_path, sources, subagent, first_ts, last_ts, msg_count, models)`
-- `messages(id AUTOINCREMENT, agent, session_rowid, src, msg_key UNIQUE, role, ts_ms, subagent, tools, locator, model, snippet, text, reasoning)`
+- `sessions(agent, session_id UNIQUE, title, cwd, file_path, sources, subagent, parent_session_id, first_ts, last_ts, msg_count, models, input_tokens, fresh_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, large_cache_misses, large_cache_miss_tokens)`
+- `messages(id AUTOINCREMENT, agent, session_rowid, src, msg_key UNIQUE, role, ts_ms, subagent, subagent_id, tools, locator, model, input_tokens, fresh_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, snippet, text, reasoning)`
 - `message_tools(message_id, agent, tool_name, tool_lower)` — auxiliary lookup
   table indexed on `(tool_lower, message_id)` and `(agent, tool_name)` so
   `tools` listing and `--tool` filters run in milliseconds instead of scanning

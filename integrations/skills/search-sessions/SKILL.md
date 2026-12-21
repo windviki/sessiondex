@@ -23,7 +23,8 @@ scripts.
 
 ```bash
 sessiondex search "keywords" [filters] --json         # message-level hits
-sessiondex sessions "keywords" [filters] --json       # one row per conversation (with best_message_id/best_snippet)
+sessiondex sessions "keywords" [filters] --json       # one row per conversation (with usage/cache/cost & best_snippet; --order bm25|ts|tokens|misses|cost)
+sessiondex stats <agent|auto> <id-or-prefix> --json   # session & subagent token/cache/fresh/cache-miss/cost breakdown
 sessiondex export <agent|auto> <id-or-prefix> -f outline                    # turn-by-turn TOC (1-3 KB)
 sessiondex export <agent|auto> <id-or-prefix> -P <parts> -f <fmt> [-o FILE] # standardized extraction / file dump
 sessiondex show <agent|auto> <id-or-prefix> [--around <msg_id>] --json      # full original messages

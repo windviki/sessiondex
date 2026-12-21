@@ -77,6 +77,29 @@ def _print_json(data: object) -> None:
     sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2, default=str) + "\n")
 
 
+def _fmt_tok(n: int | None) -> str:
+    v = int(n or 0)
+    if v <= 0:
+        return "-"
+    if v >= 1_000_000:
+        return f"{v / 1_000_000:.2f}M"
+    if v >= 10_000:
+        return f"{v / 1_000:.1f}k"
+    if v >= 1_000:
+        return f"{v / 1_000:.2f}k"
+    return str(v)
+
+
+def _fmt_pct(rate: float | None) -> str:
+    return f"{rate * 100:.0f}%" if rate is not None else "-"
+
+
+def _fmt_cost(cost: float | None) -> str:
+    if cost is None or float(cost) <= 0:
+        return "-"
+    return f"${float(cost):.4f}" if float(cost) < 1 else f"${float(cost):.2f}"
+
+
 @app.command()
 def scan(
     full: bool = typer.Option(False, "--full", help="rebuild the index (or specified agents) from scratch"),
@@ -208,7 +231,7 @@ def sessions_cmd(
         None, "--in", help="scope full-text search to fields: text, reasoning/thinking, tools, outputs"
     ),
     subagent: Optional[bool] = typer.Option(None, "--subagent/--main-only"),
-    order: Optional[str] = typer.Option(None, "--order", help="bm25 | ts"),
+    order: Optional[str] = typer.Option(None, "--order", help="bm25 | ts | tokens | misses | cost"),
     prefer: Optional[str] = typer.Option(
         None, "--prefer", "-p", help="rank these roles first (user|assistant)"
     ),
@@ -241,20 +264,28 @@ def sessions_cmd(
         return
     table = Table(title=f"{result['total']} session(s)")
     table.add_column("agent")
-    table.add_column("session", style="cyan", max_width=36)
+    table.add_column("session", style="cyan", max_width=32)
     table.add_column("last activity", style="dim")
     table.add_column("msgs", justify="right")
-    table.add_column("model", max_width=22, overflow="ellipsis")
-    table.add_column("cwd", max_width=32, overflow="ellipsis")
-    table.add_column("title", max_width=40, overflow="ellipsis")
+    table.add_column("tokens", justify="right")
+    table.add_column("cache", justify="right")
+    table.add_column("miss", justify="right")
+    table.add_column("cost", justify="right")
+    table.add_column("model", max_width=20, overflow="ellipsis")
+    table.add_column("title", max_width=36, overflow="ellipsis")
     for s in result["items"]:
+        u = s.get("usage") or {}
+        misses = int(u.get("large_cache_misses") or 0)
         table.add_row(
             rich_escape(s["agent"]),
-            rich_escape(s["session_id"][-36:]),
+            rich_escape(s["session_id"][-32:]),
             (s["last_ts"] or "")[:19],
             str(s["matched_messages"]),
+            _fmt_tok(u.get("total_tokens")),
+            _fmt_pct(u.get("cache_hit_rate")),
+            f"[yellow]{misses}[/yellow]" if misses else "-",
+            _fmt_cost(u.get("cost_usd")),
             rich_escape(", ".join(s.get("models") or []) or "-"),
-            rich_escape(s["cwd"]),
             rich_escape(_MARK.sub("", s["title"] or "")),
         )
     console.print(table)
@@ -521,6 +552,15 @@ def status(as_json: bool = typer.Option(False, "--json")) -> None:
         f"path: {rich_escape(str(st['index_path']))}  size: {st['index_size_bytes']/1e6:.1f}MB"
         f"  tool-index: {t_idx}  last scan: {st['last_scan'] or '-'}"
     )
+    u = st.get("usage") or {}
+    if u.get("has_usage"):
+        console.print(
+            f"tokens: in={_fmt_tok(u.get('input_tokens'))} (fresh={_fmt_tok(u.get('fresh_input_tokens'))}, "
+            f"cache={_fmt_tok(u.get('cache_read_tokens'))}, hit={_fmt_pct(u.get('cache_hit_rate'))})  "
+            f"out={_fmt_tok(u.get('output_tokens'))}  "
+            f"large-cache-misses={u.get('large_cache_misses', 0)}  "
+            f"cost={_fmt_cost(u.get('cost_usd'))}"
+        )
     if srv["running"]:
         web_note = "Web UI on" if srv["web_enabled"] else "Web UI off (API/MCP only)"
         pid_note = f"  pid={srv['pid']}" if srv.get("pid") else ""
@@ -556,12 +596,126 @@ def models(
     table.add_column("model", style="cyan")
     table.add_column("messages", justify="right")
     table.add_column("sessions", justify="right")
-    table.add_column("first", style="dim")
+    table.add_column("input", justify="right")
+    table.add_column("fresh", justify="right")
+    table.add_column("cache%", justify="right")
+    table.add_column("output", justify="right")
+    table.add_column("misses", justify="right")
+    table.add_column("cost", justify="right")
     table.add_column("last", style="dim")
     for r in rows:
-        table.add_row(rich_escape(r["model"]), str(r["messages"]), str(r["sessions"]),
-                      (r["first_ts"] or "")[:19], (r["last_ts"] or "")[:19])
+        u = r.get("usage") or {}
+        misses = int(u.get("large_cache_misses") or 0)
+        table.add_row(
+            rich_escape(r["model"]),
+            str(r["messages"]),
+            str(r["sessions"]),
+            _fmt_tok(u.get("input_tokens")),
+            _fmt_tok(u.get("fresh_input_tokens")),
+            _fmt_pct(u.get("cache_hit_rate")),
+            _fmt_tok(u.get("output_tokens")),
+            f"[yellow]{misses}[/yellow]" if misses else "-",
+            _fmt_cost(u.get("cost_usd")),
+            (r["last_ts"] or "")[:19],
+        )
     console.print(table)
+
+
+@app.command("stats")
+def stats_cmd(
+    agent: str = typer.Argument(..., help="agent name (or 'auto' to resolve by session id)"),
+    session_id: str = typer.Argument(..., help="session id (full or unambiguous prefix)"),
+    threshold: Optional[int] = typer.Option(
+        None, "--threshold", help="override large cache miss fresh-token threshold"
+    ),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show session token, cache hit, fresh input, large cache invalidation, subagent, and cost stats."""
+    cfg = load_config()
+    eff_thr = cfg.cache_miss_threshold if threshold is None else threshold
+    with _open_index() as idx:
+        try:
+            row = idx.resolve_session(agent, session_id)
+        except ValueError as exc:
+            err.print(f"[red]{exc}[/red]")
+            raise typer.Exit(2) from None
+        if row is None:
+            err.print(f"[red]session not found: {agent}/{session_id}[/red]")
+            raise typer.Exit(1)
+        bd = idx.session_usage_breakdown(int(row["id"]), cache_miss_threshold=eff_thr)
+    payload = {
+        "agent": row["agent"],
+        "session_id": row["session_id"],
+        "title": row.get("title") or "",
+        "cwd": row.get("cwd") or "",
+        "subagent": bool(row.get("subagent")),
+        "parent_session_id": row.get("parent_session_id") or "",
+        "msg_count": int(row.get("msg_count") or 0),
+        "models": [m for m in str(row.get("models") or "").split(",") if m],
+        **bd,
+    }
+    if as_json:
+        _print_json(payload)
+        return
+    u = bd["usage"]
+    console.print(
+        f"[bold]{rich_escape(row['agent'])}[/bold]/{rich_escape(row['session_id'])}  "
+        f"{rich_escape(row.get('title') or '-')}"
+    )
+    console.print(
+        f"  input={_fmt_tok(u['input_tokens'])}  fresh={_fmt_tok(u['fresh_input_tokens'])}  "
+        f"cache_read={_fmt_tok(u['cache_read_tokens'])} ({_fmt_pct(u['cache_hit_rate'])})  "
+        f"cache_write={_fmt_tok(u['cache_write_tokens'])}  output={_fmt_tok(u['output_tokens'])}  "
+        f"cost={_fmt_cost(u['cost_usd'])}"
+    )
+    console.print(
+        f"  large_cache_misses={u['large_cache_misses']} "
+        f"(fresh={_fmt_tok(u['large_cache_miss_tokens'])}, threshold>={eff_thr:,})"
+    )
+    if bd["subagents"]:
+        st = Table(title="subagents breakdown")
+        st.add_column("scope")
+        st.add_column("kind")
+        st.add_column("msgs", justify="right")
+        st.add_column("input", justify="right")
+        st.add_column("fresh", justify="right")
+        st.add_column("cache%", justify="right")
+        st.add_column("output", justify="right")
+        st.add_column("misses", justify="right")
+        st.add_column("cost", justify="right")
+        mu = bd["main_usage"]
+        st.add_row(
+            "main", "main", "-", _fmt_tok(mu["input_tokens"]), _fmt_tok(mu["fresh_input_tokens"]),
+            _fmt_pct(mu["cache_hit_rate"]), _fmt_tok(mu["output_tokens"]),
+            str(mu["large_cache_misses"]), _fmt_cost(mu["cost_usd"]),
+        )
+        for sa in bd["subagents"]:
+            su = sa["usage"]
+            st.add_row(
+                rich_escape(str(sa["id"])[-28:]), str(sa["kind"]), str(sa["msg_count"]),
+                _fmt_tok(su["input_tokens"]), _fmt_tok(su["fresh_input_tokens"]),
+                _fmt_pct(su["cache_hit_rate"]), _fmt_tok(su["output_tokens"]),
+                str(su["large_cache_misses"]), _fmt_cost(su["cost_usd"]),
+            )
+        console.print(st)
+    if bd["cache_miss_events"]:
+        mt = Table(title=f"large cache miss events ({len(bd['cache_miss_events'])})")
+        mt.add_column("msg_id", justify="right")
+        mt.add_column("ts", style="dim")
+        mt.add_column("reason")
+        mt.add_column("scope")
+        mt.add_column("input", justify="right")
+        mt.add_column("fresh", justify="right")
+        mt.add_column("cache%", justify="right")
+        mt.add_column("prev_cache", justify="right")
+        for ev in bd["cache_miss_events"][:20]:
+            mt.add_row(
+                str(ev["msg_id"]), (ev["ts"] or "")[:19], ev["reason"],
+                ev["subagent_id"] or ("subagent" if ev["subagent"] else "main"),
+                _fmt_tok(ev["input_tokens"]), _fmt_tok(ev["fresh_input_tokens"]),
+                _fmt_pct(ev["cache_hit_rate"]), _fmt_tok(ev["prev_cache_read_tokens"]),
+            )
+        console.print(mt)
 
 
 @app.command()
