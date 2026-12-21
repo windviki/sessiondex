@@ -48,20 +48,21 @@ sessiondex is an **index layer, not a data lake**:
 
 | agent | storage | format notes |
 |---|---|---|
-| claude | `~/.claude/projects/**.jsonl` | per-session JSONL + subagent transcripts |
+| claude | `~/.claude/projects/**.jsonl` | per-session JSONL + flat & nested workflow subagent transcripts + `ai-title`/`custom-title` |
 | zcode | `~/.zcode/cli/db/db.sqlite` | `session`/`message`/`part` SQLite (same DB and schema in ZCode 3.15 and 3.16+; 3.16 keeps writing sessions there) |
-| kimi | `~/.kimi-code/sessions/**/wire.jsonl` | event stream, per-agent wires |
+| kimi | `~/.kimi-code/sessions/**/wire.jsonl` | event stream, per-agent wires (`state.json` `cwd`/`workDir`) |
 | dsh | `~/.dsh/sessions/**/session.v4.jsonl.zstd` | zstd-compressed envelopes |
 | qoder | `~/.qoder-cn/projects/**.jsonl` | Claude-style JSONL |
 | opencode | `~/.local/share/opencode/opencode.db` | `session`/`message`/`part` SQLite |
 | antigravity | `~/.gemini/antigravity-cli/brain/**/transcript_full.jsonl` + `~/.gemini/antigravity/brain/**/transcript_full.jsonl` | per-conversation step JSONL; `judge` subagents are conversations of their own |
-| copilot | VS Code `User/workspaceStorage/*/chatSessions/*.jsonl` + `*.json` + `~/.copilot/session-state/*/events.jsonl` | patch-stream JSONL and complete JSON snapshots (requests → user message + assistant response items/tools); agent-host event JSONL |
+| copilot | VS Code `User/{workspaceStorage/*/chatSessions,globalStorage/emptyWindowChatSessions,profiles/*}/*.{jsonl,json}` + `~/.copilot/session-state/*/events.jsonl` | patch-stream JSONL and complete JSON snapshots (requests → user message + assistant response items/tools); agent-host event JSONL |
 
 All locations are overridable (`SESSIONDEX_<AGENT>_DIR`, …) — see
 [docs/data-formats.md](docs/data-formats.md) for the reverse-engineered
-schemas. Native Windows paths, portable VS Code, `OPENCODE_DB`, and
-`COPILOT_HOME` are supported; the Windows index defaults to
-`%LOCALAPPDATA%\sessiondex\index.sqlite`. See the
+schemas. Native macOS and Windows paths, portable VS Code, `CLAUDE_CONFIG_DIR`,
+`XDG_DATA_HOME`, `OPENCODE_DB`, and `COPILOT_HOME` are supported; the Windows
+index defaults to `%LOCALAPPDATA%\sessiondex\index.sqlite`. See the
+[macOS guide](docs/macos.md) and the
 [Windows installation and integration guide](docs/windows.md).
 
 ## Quick start

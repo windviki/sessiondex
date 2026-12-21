@@ -35,20 +35,23 @@ class Config:
 
 
 def _env(name: str, default: str) -> str:
-    return os.environ.get(name, default)
+    return os.environ.get(name) or default
 
 
 def default_provider_paths() -> dict[str, Path]:
     """Default session-storage locations for each supported agent."""
     home = _home()
+    isolated = bool(os.environ.get("SESSIONDEX_FAKE_HOME"))
     override = os.environ.get("SESSIONDEX_PROVIDERS_DIR")
+    xdg_data = None if (isolated or override) else os.environ.get("XDG_DATA_HOME")
+    opencode_base = Path(xdg_data).expanduser() if xdg_data else home / ".local" / "share"
     paths = {
         "claude": home / ".claude",
         "zcode": home / ".zcode" / "cli" / "db" / "db.sqlite",
         "kimi": home / ".kimi-code",
         "dsh": home / ".dsh",
         "qoder": home / ".qoder-cn",
-        "opencode": home / ".local" / "share" / "opencode" / "opencode.db",
+        "opencode": opencode_base / "opencode" / "opencode.db",
         "antigravity": home / ".gemini" / "antigravity-cli",
         "copilot": home / ".copilot",
     }
@@ -75,15 +78,14 @@ def default_provider_paths() -> dict[str, Path]:
         "antigravity": "SESSIONDEX_ANTIGRAVITY_DIR",
         "copilot": "SESSIONDEX_COPILOT_DIR",
     }
-    native_env = {"opencode": "OPENCODE_DB", "copilot": "COPILOT_HOME"}
+    native_env = {
+        "claude": "CLAUDE_CONFIG_DIR",
+        "opencode": "OPENCODE_DB",
+        "copilot": "COPILOT_HOME",
+    }
     for agent, path in paths.items():
         env_val = os.environ.get(env_names[agent])
-        if (
-            agent in native_env
-            and not env_val
-            and not override
-            and not os.environ.get("SESSIONDEX_FAKE_HOME")
-        ):
+        if agent in native_env and not env_val and not override and not isolated:
             env_val = os.environ.get(native_env[agent])
         resolved[agent] = Path(env_val).expanduser() if env_val else path
     return resolved

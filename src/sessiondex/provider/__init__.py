@@ -38,7 +38,7 @@ def build_providers(
             continue
         provider = (
             cls(path, cache_dir=(cfg.cache_dir if cfg else None))
-            if agent in ("zcode", "opencode")
+            if agent in ("zcode", "opencode", "antigravity")
             else cls(path)
         )
         if not provider.has_storage():
@@ -54,6 +54,6 @@ def provider_for(agent: str, cfg: Config | None = None) -> Provider:
         raise KeyError(f"unknown agent: {agent}")
     cfg = cfg or load_config()
     root = cfg.provider_path(agent)
-    if agent in ("zcode", "opencode"):
+    if agent in ("zcode", "opencode", "antigravity"):
         return cls(root, cache_dir=cfg.cache_dir)
     return cls(root)

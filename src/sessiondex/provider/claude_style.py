@@ -121,6 +121,15 @@ def parse_claude_line(
     return record, uses, results
 
 
+def _subagent_session_id(path: Path) -> str:
+    """Return the parent session UUID for flat or nested subagent transcripts."""
+    parts = path.parts
+    for idx in range(len(parts) - 1, 0, -1):
+        if parts[idx] == "subagents":
+            return parts[idx - 1]
+    return path.parent.parent.name
+
+
 class ClaudeStyleProvider(Provider):
     """Base implementation for JSONL transcripts in Claude Code layout."""
 
@@ -141,12 +150,13 @@ class ClaudeStyleProvider(Provider):
     def discover(self) -> list[SessionMeta]:
         projects = self._projects_dir()
         sessions: dict[str, SessionMeta] = {}
+        seen_sources: dict[str, set[str]] = {}
         for pattern, is_sub in self.file_globs:
             for path in sorted(projects.glob(pattern)):
                 if not path.is_file():
                     continue
                 if is_sub:
-                    session_id = path.parent.parent.name
+                    session_id = _subagent_session_id(path)
                 else:
                     session_id = path.stem
                 meta = sessions.get(session_id)
@@ -158,14 +168,18 @@ class ClaudeStyleProvider(Provider):
                         subagent=False,
                     )
                     sessions[session_id] = meta
-                meta.sources.append(str(path))
+                    seen_sources[session_id] = set()
+                src = str(path)
+                if src not in seen_sources[session_id]:
+                    seen_sources[session_id].add(src)
+                    meta.sources.append(src)
         return list(sessions.values())
 
     def _session_of(self, path: str) -> SessionMeta:
         p = Path(path)
         if "subagents" in p.parts:
             session = SessionMeta(
-                agent=self.name, session_id=p.parent.parent.name, subagent=True
+                agent=self.name, session_id=_subagent_session_id(p), subagent=True
             )
         else:
             session = SessionMeta(agent=self.name, session_id=p.stem)
@@ -188,6 +202,7 @@ class ClaudeStyleProvider(Provider):
         local.first_ts = session.first_ts
         pending: list[MessageRecord] = []
         calls: dict[str, ToolCall] = {}
+        has_custom_title = False
         from .. import model
 
         with open(path, "rb") as fh:
@@ -197,6 +212,26 @@ class ClaudeStyleProvider(Provider):
                     break  # partially written trailing line; retry next scan
                 line_no += 1
                 offset += len(raw)
+                if not local.subagent and (
+                    b'"custom-title"' in raw or b'"ai-title"' in raw
+                ):
+                    try:
+                        trec = orjson.loads(
+                            raw.removeprefix(b"\xef\xbb\xbf") if line_no == 1 else raw
+                        )
+                    except orjson.JSONDecodeError:
+                        trec = None
+                    if isinstance(trec, dict):
+                        ttype = trec.get("type")
+                        if ttype == "custom-title":
+                            ct = trec.get("customTitle") or trec.get("title")
+                            if isinstance(ct, str) and ct.strip():
+                                session.title = ct.strip()
+                                has_custom_title = True
+                        elif ttype == "ai-title" and not has_custom_title:
+                            at = trec.get("aiTitle") or trec.get("title")
+                            if isinstance(at, str) and at.strip():
+                                session.title = at.strip()
                 rec, uses, results = parse_claude_line(
                     raw,
                     agent=self.name,

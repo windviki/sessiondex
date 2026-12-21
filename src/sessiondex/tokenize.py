@@ -13,6 +13,7 @@ as ``搜索 ch011`` work as AND of ``"搜索"`` and ``"ch011"``.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 # Han + extensions, kana, hangul, CJK compat, fullwidth forms, CJK punctuation
 _CJK = (
@@ -24,8 +25,16 @@ _CJK_RUN = re.compile(f"[{_CJK}]+")
 _LATIN_RUN = re.compile(r"[A-Za-z0-9_]+")
 
 
+def _normalize_text(text: str) -> str:
+    """Normalize non-ASCII text to NFC so macOS NFD filenames/Hangul/kana match NFC queries."""
+    if not text or text.isascii():
+        return text
+    return unicodedata.normalize("NFC", text)
+
+
 def tokenize(text: str) -> list[str]:
     """Return index tokens for *text* (words + CJK bigrams)."""
+    text = _normalize_text(text)
     tokens: list[str] = []
     pos = 0
     for m in _CJK_RUN.finditer(text):
@@ -87,6 +96,7 @@ def fts_query(query: str, fields: list[str] | None = None) -> str:
     """Build an FTS5 MATCH expression: AND of per-run phrases, optionally
     scoped to a subset of FTS columns (``text``, ``reasoning``, ``tools``,
     ``outputs``)."""
+    query = _normalize_text(query)
     cols = normalize_fields(fields)
     parts: list[str] = []
     pos = 0

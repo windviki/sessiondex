@@ -6,8 +6,8 @@ from .claude_style import ClaudeStyleProvider
 
 class ClaudeProvider(ClaudeStyleProvider):
     name = "claude"
-    # main transcripts plus per-session subagent transcripts
+    # main transcripts plus flat and nested workflow subagent transcripts
     file_globs = [
         ("*/*.jsonl", False),
-        ("*/*/subagents/*.jsonl", True),
+        ("*/*/subagents/**/*.jsonl", True),
     ]

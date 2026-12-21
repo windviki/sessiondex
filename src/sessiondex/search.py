@@ -4,9 +4,11 @@ from __future__ import annotations
 import datetime as _dt
 import html
 import re
+import unicodedata
 from typing import Any
 
 from . import tokenize
+from .config import _home
 from .index import Index
 
 _CJK_CHAR = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]")
@@ -14,12 +16,28 @@ _WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:/|//)")
 
 
 def _cwd_sql(cwd: str, col: str) -> tuple[str, str]:
-    """Build a SQLite GLOB predicate for *cwd* normalizing Windows slashes
-    and case (drive/UNC/backslash paths) while keeping POSIX paths exact."""
-    norm = cwd.replace("\\", "/")
-    glob = norm if any(c in norm for c in "*?[") else norm + "*"
+    """Build a SQLite GLOB predicate for *cwd* expanding leading ``~``,
+    stripping bare trailing slashes (common from zsh tab-completion), and
+    normalizing Windows slashes and case while keeping POSIX paths exact."""
+    if not cwd.isascii():
+        cwd = unicodedata.normalize("NFC", cwd)
+    expanded = cwd
+    if expanded == "~" or expanded.startswith(("~/", "~\\")):
+        home = str(_home())
+        expanded = home + expanded[1:]
+    norm = expanded.replace("\\", "/")
+    has_glob = any(c in norm for c in "*?[")
+    if not has_glob:
+        # Strip trailing slash unless it's POSIX root "/" or Windows drive root "C:/"
+        while len(norm) > 1 and norm.endswith("/") and not (
+            len(norm) == 3 and norm[0].isalpha() and norm[1] == ":"
+        ):
+            norm = norm[:-1]
+        glob = norm + "*"
+    else:
+        glob = norm
     col_norm = f"replace({col}, '\\', '/')"
-    if "\\" in cwd or _WIN_PATH_RE.match(norm):
+    if "\\" in expanded or _WIN_PATH_RE.match(norm):
         return f"lower({col_norm}) GLOB ?", glob.lower()
     return f"{col_norm} GLOB ?", glob
 

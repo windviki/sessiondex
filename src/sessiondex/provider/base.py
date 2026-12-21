@@ -9,6 +9,7 @@ from __future__ import annotations
 import abc
 import datetime as _dt
 import json
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import unquote, urlsplit
@@ -25,6 +26,8 @@ def file_uri_path(value: Any) -> str:
         path = unquote(parts.path)
     except (TypeError, ValueError):
         return ""
+    if path and not path.isascii():
+        path = unicodedata.normalize("NFC", path)
     if parts.netloc and parts.netloc.lower() != "localhost":
         netloc = unquote(parts.netloc)
         if len(netloc) == 2 and netloc[0].isalpha() and netloc[1] == ":":

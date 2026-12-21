@@ -47,19 +47,21 @@ sessiondex 是**索引层，不是数据湖**：
 
 | agent | 存储位置 | 格式要点 |
 |---|---|---|
-| claude | `~/.claude/projects/**.jsonl` | 每会话一个 JSONL + 子 agent 转录 |
+| claude | `~/.claude/projects/**.jsonl` | 每会话一个 JSONL + 扁平与嵌套 workflow 子 agent 转录 + `ai-title`/`custom-title` |
 | zcode | `~/.zcode/cli/db/db.sqlite` | session/message/part 三表 SQLite（ZCode 3.15 与 3.16+ 用同一个库、同一套 schema，3.16 仍把会话写在这里） |
-| kimi | `~/.kimi-code/sessions/**/wire.jsonl` | 事件流，每 agent 一条 wire |
+| kimi | `~/.kimi-code/sessions/**/wire.jsonl` | 事件流，每 agent 一条 wire（兼容 `state.json` 的 `cwd`/`workDir`） |
 | dsh | `~/.dsh/sessions/**/session.v4.jsonl.zstd` | zstd 压缩的信封记录 |
 | qoder | `~/.qoder-cn/projects/**.jsonl` | Claude 风格 JSONL |
 | opencode | `~/.local/share/opencode/opencode.db` | session/message/part 三表 SQLite |
 | antigravity | `~/.gemini/antigravity-cli/brain/**/transcript_full.jsonl` + `~/.gemini/antigravity/brain/**/transcript_full.jsonl` | 每会话一个步骤 JSONL；`judge` 子 agent 是独立会话 |
-| copilot | VS Code `User/workspaceStorage/*/chatSessions/*.jsonl` + `*.json` + `~/.copilot/session-state/*/events.jsonl` | 补丁流 JSONL 与完整 JSON 快照（requests → 用户消息 + 助手响应项/工具）；agent-host 事件 JSONL |
+| copilot | VS Code `User/{workspaceStorage/*/chatSessions,globalStorage/emptyWindowChatSessions,profiles/*}/*.{jsonl,json}` + `~/.copilot/session-state/*/events.jsonl` | 补丁流 JSONL 与完整 JSON 快照（requests → 用户消息 + 助手响应项/工具）；agent-host 事件 JSONL |
 
 所有路径可用环境变量覆盖（`SESSIONDEX_<AGENT>_DIR` 等）。八种格式的字段级
-逆向结论见 [docs/data-formats.md](docs/data-formats.md)。现已适配原生 Windows
-路径、便携版 VS Code、`OPENCODE_DB` 和 `COPILOT_HOME`；Windows 索引默认位于
+逆向结论见 [docs/data-formats.md](docs/data-formats.md)。现已适配原生 macOS 与
+Windows 路径、便携版 VS Code、`CLAUDE_CONFIG_DIR`、`XDG_DATA_HOME`、
+`OPENCODE_DB` 和 `COPILOT_HOME`；Windows 索引默认位于
 `%LOCALAPPDATA%\sessiondex\index.sqlite`。详见
+[macOS 安装与集成指南](docs/macos.md)与
 [Windows 安装与集成指南](docs/windows.md)。
 
 ## 快速开始

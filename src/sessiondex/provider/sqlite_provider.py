@@ -17,8 +17,10 @@ upserted by its stable message id.
 """
 from __future__ import annotations
 
+import hashlib
 import shutil
 import sqlite3
+import tempfile
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any, Callable, Iterator
 
@@ -71,18 +73,34 @@ def _open_snapshot(db_path: Path, cache_dir: Path) -> sqlite3.Connection:
         wst = wal.stat()
         stamp = max(stamp, wst.st_mtime_ns)
         wal_size = wst.st_size
-    snap_dir = cache_dir / "snapshots" / f"{db_path.stem}-{stamp}-{wal_size}"
-    snap_dir.mkdir(parents=True, exist_ok=True)
+    path_hash = hashlib.sha256(str(db_path.resolve()).encode("utf-8", "surrogateescape")).hexdigest()[:8]
+    snap_prefix = f"{db_path.stem}-{path_hash}"
+    snaps_root = cache_dir / "snapshots"
+    snaps_root.mkdir(parents=True, exist_ok=True)
+    snap_dir = snaps_root / f"{snap_prefix}-{stamp}-{wal_size}"
     target = snap_dir / db_path.name
     if not target.exists():
-        shutil.copy2(db_path, target)
-        if wal.is_file():
-            shutil.copy2(wal, target.with_name(target.name + "-wal"))
+        # Copy db + wal into a staging directory first, then rename atomically so
+        # concurrent readers never open the snapshot before -wal finishes copying.
+        staging = Path(tempfile.mkdtemp(prefix=f".{snap_prefix}-", dir=snaps_root))
+        try:
+            shutil.copy2(db_path, staging / db_path.name)
+            if wal.is_file():
+                shutil.copy2(wal, staging / f"{db_path.name}-wal")
+            try:
+                staging.rename(snap_dir)
+            except OSError:
+                if not target.exists():
+                    raise
+                shutil.rmtree(staging, ignore_errors=True)
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
     conn = sqlite3.connect(str(target), timeout=5)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=3000")
     # drop older snapshots of the same database
-    for old in (cache_dir / "snapshots").glob(f"{db_path.stem}-*"):
+    for old in snaps_root.glob(f"{snap_prefix}-*"):
         if old != snap_dir:
             shutil.rmtree(old, ignore_errors=True)
     return conn

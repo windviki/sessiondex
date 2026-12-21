@@ -45,7 +45,7 @@ import orjson
 from ..config import _home, default_provider_paths
 from ..model import MessageRecord, SessionMeta, ToolCall
 from .base import Provider, file_uri_path, parse_iso_ms, summarize_input
-from .sqlite_provider import sqlite_readonly_uri
+from .sqlite_provider import _open_snapshot, sqlite_readonly_uri
 
 _USER_REQUEST = re.compile(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.S)
 _TASK_MESSAGE = re.compile(
@@ -263,10 +263,11 @@ class AntigravityProvider(Provider):
     kind = "jsonl"
     supports_append = True
 
-    def __init__(self, root: Path | str | None = None):
+    def __init__(self, root: Path | str | None = None, cache_dir: Path | None = None):
         if root is None:
             root = default_provider_paths()["antigravity"]
         super().__init__(root)
+        self.cache_dir = cache_dir
 
     def _extra_roots(self) -> list[Path]:
         """Also discover ~/.gemini/antigravity when using the default CLI root."""
@@ -303,27 +304,39 @@ class AntigravityProvider(Provider):
 
     def _summaries(self, root: Path | None = None) -> dict[str, dict] | None:
         """Per-conversation title / workspace / parent link, or None when the
-        database cannot be read. It belongs to a running CLI, so it is opened
-        read-only and any failure (locked, missing, a newer schema) just
-        yields no metadata."""
+        database cannot be read. It belongs to a running CLI/App, so it is
+        opened read-only with an optional snapshot fallback for stale WALs;
+        any failure (locked, missing, a newer schema) yields no metadata."""
         base = self.root if root is None else root
         db = base / "conversation_summaries.db"
         if not db.is_file():
             return None
+        query = (
+            "SELECT conversation_id, title, workspace_uris, parent_conversation_id"
+            " FROM conversation_summaries"
+        )
+        rows = None
+        conn: sqlite3.Connection | None = None
         try:
             conn = sqlite3.connect(sqlite_readonly_uri(db), uri=True, timeout=5)
-        except sqlite3.Error:
-            return None
-        try:
             conn.execute("PRAGMA busy_timeout=3000")
-            rows = conn.execute(
-                "SELECT conversation_id, title, workspace_uris, parent_conversation_id"
-                " FROM conversation_summaries"
-            ).fetchall()
+            rows = conn.execute(query).fetchall()
+        except sqlite3.DatabaseError:
+            if conn is not None:
+                conn.close()
+                conn = None
+            if self.cache_dir is None:
+                return None
+            try:
+                conn = _open_snapshot(db, self.cache_dir)
+                rows = conn.execute(query).fetchall()
+            except (sqlite3.Error, OSError):
+                return None
         except sqlite3.Error:
             return None
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
         return {
             str(row[0]): {
                 "title": str(row[1] or ""),

@@ -349,7 +349,7 @@ class KimiProvider(Provider):
                     agent=self.name,
                     session_id=str(data.get("id") or session_dir.name),
                     title=str(data.get("title") or ""),
-                    cwd=str(data.get("cwd") or ""),
+                    cwd=str(data.get("cwd") or data.get("workDir") or ""),
                     file_path=str(session_dir),
                     first_ts=parse_iso_ms(data.get("createdAt")),
                     last_ts=parse_iso_ms(data.get("updatedAt")),

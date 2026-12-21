@@ -19,8 +19,13 @@ stored for display.
 ## Claude Code — `~/.claude/projects/<sanitized-cwd>/<uuid>.jsonl`
 
 - One JSONL file per session; file name = session UUID; subagent
-  transcripts at `<proj>/<uuid>/subagents/agent-*.jsonl` (`isSidechain: true`).
-- Record: `type` ∈ `user|assistant|system|summary|…`; timestamps are ISO
+  transcripts at `<proj>/<uuid>/subagents/agent-*.jsonl` and nested workflow
+  runs at `<proj>/<uuid>/subagents/<nested...>/agent-*.jsonl`
+  (`isSidechain: true`). Honors `CLAUDE_CONFIG_DIR` as well as
+  `SESSIONDEX_CLAUDE_DIR`.
+- Record: `type` ∈ `user|assistant|system|summary|ai-title|custom-title|…`;
+  `custom-title` (`customTitle`) and `ai-title` (`aiTitle`) populate the
+  session title (custom titles take precedence). Timestamps are ISO
   8601 strings; `cwd` on every record; `message.content` is a string or a
   block array (`text`, `thinking`, `tool_use`, `tool_result`).
 - `tool_use` blocks carry the tool name; `tool_result` blocks arrive inside
@@ -34,9 +39,9 @@ input is usually a plain string content.
 
 ## Kimi Code — `~/.kimi-code/sessions/wd_<name>_<hash>/session_<uuid>/`
 
-- `state.json`: `{id, title, cwd, createdAt, updatedAt, agents{main, agent-N}}` —
-  timestamps are epoch ms **or** ISO strings depending on version. `title` is
-  used when present.
+- `state.json`: `{id, title, cwd|workDir, createdAt, updatedAt, agents{main, agent-N}}` —
+  timestamps are epoch ms **or** ISO strings depending on version. Both `cwd`
+  and newer `workDir` are read; `title` is used when present.
 - Per agent stream `agents/<agentId>/wire.jsonl` (event protocol ~1.5):
   - `agent.message.appended` → `message.message.{role, content[]}` (text
     blocks `{"type":"text"}`, thinking blocks use the key **`think`**);
@@ -87,8 +92,8 @@ Same three-table shape as ZCode: `session.id` `ses_…`,
 epoch-ms `time_created`/`time_updated`; `message.data.role`; `part.data`
 with `text` / `reasoning` / `tool` (`data.tool` is the tool name,
 `state.input/output` the payload). The path is the same on native Windows.
-sessiondex honors OpenCode's `OPENCODE_DB` override as well as
-`SESSIONDEX_OPENCODE_DB`.
+sessiondex honors `SESSIONDEX_OPENCODE_DB`, OpenCode's `OPENCODE_DB`, and
+`XDG_DATA_HOME` (`$XDG_DATA_HOME/opencode/opencode.db`).
 
 ## Antigravity (`agy`) — `~/.gemini/antigravity-cli/` and `~/.gemini/antigravity/`
 
@@ -125,18 +130,21 @@ not set (deduplicated by conversation id).
   on disk, so a transcript without a database is skipped whenever the
   summaries database is readable and does not list it.
 
-## VS Code Copilot Chat — `User/workspaceStorage/<hash>/chatSessions/<uuid>.jsonl` or `.json`
+## VS Code Copilot Chat — `User/{workspaceStorage/<hash>/chatSessions,globalStorage/emptyWindowChatSessions,profiles/*}/*.{jsonl,json}`
 
 - Depending on the VS Code version, a conversation is either a JSONL **patch
   stream** or a complete version-3 JSON **snapshot**. Both contain `sessionId`,
   `creationDate`, optional `customTitle`, and `requests[]`; snapshots are read
   directly, including pretty-printed JSON, while patch streams are replayed.
+  Sessions opened in an empty window live under
+  `User/globalStorage/emptyWindowChatSessions/` (and per-profile equivalents
+  under `User/profiles/<id>/`) with no workspace folder.
 - The workspace folder comes from
   the sibling `workspaceStorage/<hash>/workspace.json` (`folder` / `workspace`
-  `file://` URI, percent-decoded; `vscode-remote://` URIs also decode to their
-  remote path). On Windows the user root is
-  `%APPDATA%\Code\User` (with corresponding Insiders/VSCodium editions), on
-  macOS `~/Library/Application Support/Code/User`, and on Linux
+  `file://` URI, percent-decoded and NFC-normalized; `vscode-remote://` URIs
+  also decode to their remote path). On Windows the user root is
+  `%APPDATA%\Code\User` (with corresponding Insiders/Exploration/VSCodium
+  editions), on macOS `~/Library/Application Support/Code/User`, and on Linux
   `~/.config/Code/User`. Portable VS Code is discovered via
   `%VSCODE_PORTABLE%\user-data\User`. Drive-letter and UNC file URIs are
   converted to native-usable paths.
@@ -186,5 +194,5 @@ when the WAL needs recovery and no writer is alive; sessiondex then copies
 db + `-wal` into its cache dir and recovers the snapshot there. The agent's
 own database is never written to. Antigravity's summaries database is
 only consulted for titles, workspaces and parent links: it is opened
-`mode=ro`, and a locked or unreadable file leaves the transcripts
-indexable without that metadata.
+`mode=ro` with the same snapshot-copy fallback when a stale WAL needs recovery,
+and an unreadable file leaves the transcripts indexable without that metadata.

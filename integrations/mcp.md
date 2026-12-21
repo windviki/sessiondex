@@ -9,11 +9,14 @@ transports:
 - **HTTP** (needs `sessiondex serve`): `http://127.0.0.1:8765/mcp`
 
 Replace `<SESSIONDEX>` below with the absolute path to your sessiondex CLI,
-e.g. `/home/you/sessiondex/.venv/bin/sessiondex` on Unix or
-`C:/work/sessiondex/.venv/Scripts/sessiondex.exe` on Windows. Absolute `.exe`
-paths work when Windows agents spawn the server without an activated venv;
-forward slashes avoid JSON backslash escaping. See
-[docs/windows.md](../docs/windows.md) for installation and discovery paths.
+e.g. `/Users/you/sessiondex/.venv/bin/sessiondex` on macOS,
+`/home/you/sessiondex/.venv/bin/sessiondex` on Linux, or
+`C:/work/sessiondex/.venv/Scripts/sessiondex.exe` on Windows. Absolute paths
+ensure GUI apps on macOS (which do not inherit `~/.zshrc` `PATH`) and Windows
+agents can spawn the server without an activated venv; forward slashes avoid
+JSON backslash escaping. See [docs/macos.md](../docs/macos.md) and
+[docs/windows.md](../docs/windows.md) for platform installation and discovery
+paths.
 
 The generic skill at `integrations/skills/search-sessions/SKILL.md` works for
 any agent that can run shell commands — install it if MCP is unavailable.

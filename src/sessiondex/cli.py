@@ -36,7 +36,8 @@ def _open_index() -> Iterator[Index]:
     cfg = load_config()
     if not cfg.index_path.exists():
         err.print(
-            f"[yellow]index not found at {cfg.index_path}; run `sessiondex scan` first[/yellow]"
+            f"[yellow]index not found at {rich_escape(str(cfg.index_path))};"
+            " run `sessiondex scan` first[/yellow]"
         )
         raise typer.Exit(1)
     idx = Index(cfg.index_path)
@@ -106,7 +107,7 @@ def scan(
     console.print(table)
     console.print(
         f"[green]{stats.total_messages}[/green] messages indexed in"
-        f" {stats.duration_s:.1f}s -> {cfg.index_path}"
+        f" {stats.duration_s:.1f}s -> {rich_escape(str(cfg.index_path))}"
     )
 
 
@@ -510,7 +511,7 @@ def status(as_json: bool = typer.Option(False, "--json")) -> None:
     console.print(table)
     t_idx = "ready" if st.get("tools_indexed") else "pending (run `sessiondex scan`)"
     console.print(
-        f"path: {st['index_path']}  size: {st['index_size_bytes']/1e6:.1f}MB"
+        f"path: {rich_escape(str(st['index_path']))}  size: {st['index_size_bytes']/1e6:.1f}MB"
         f"  tool-index: {t_idx}  last scan: {st['last_scan'] or '-'}"
     )
 

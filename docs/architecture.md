@@ -109,15 +109,18 @@ What is stored vs. indexed:
 Deletion semantics: contentless FTS rows cannot be deleted without their
 original text, so re-parsed or removed messages leave orphan postings.
 Every query INNER JOINs `messages` on the FTS rowid, so orphans never
-surface; their space is reclaimed by `--full` rebuilds. `messages.id` is
-AUTOINCREMENT so rowids are never reused (a reused rowid would attach stale
-postings to a new message). Schema changes bump `meta.schema_version`;
-opening an older index wipes it (it is fully rebuildable) and the next scan
-repopulates.
+surface; their space is reclaimed by `--full` rebuilds (which drop tables and
+run `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` so freed pages shrink on disk).
+`messages.id` is AUTOINCREMENT so rowids are never reused (a reused rowid would
+attach stale postings to a new message). Schema changes bump
+`meta.schema_version`; opening an older index wipes and compacts it (it is
+fully rebuildable) and the next scan repopulates.
 
 ### 4. Tokenizer (`tokenize.py`)
 
-ASCII runs → lowercase word tokens. CJK runs (Han, kana, hangul, fullwidth)
+Non-ASCII input is normalized to Unicode NFC first (so macOS NFD filenames,
+Hangul Jamo, and decomposed kana match NFC queries). ASCII runs → lowercase
+word tokens. CJK runs (Han, kana, hangul, fullwidth)
 → all consecutive bigrams (1-char runs stay single tokens). The same
 function runs at index time (space-joined stream into FTS) and query time
 (each run becomes an FTS phrase, runs ANDed). Result: CJK substring

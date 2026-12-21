@@ -52,8 +52,8 @@ _KIND1_KEY_RE = re.compile(
 )
 
 
-def _vscode_workspace_storage_dirs(home: Path) -> list[Path]:
-    """Default VS Code (and compatible forks) workspaceStorage directories."""
+def _vscode_user_dirs(home: Path) -> list[Path]:
+    """Default VS Code (and compatible forks) User data directories."""
     isolated = bool(os.environ.get("SESSIONDEX_FAKE_HOME"))
     xdg_config = None if isolated else os.environ.get("XDG_CONFIG_HOME")
     appdata_env = None if isolated else os.environ.get("APPDATA")
@@ -61,12 +61,17 @@ def _vscode_workspace_storage_dirs(home: Path) -> list[Path]:
     appdata = Path(appdata_env).expanduser() if appdata_env else home / "AppData" / "Roaming"
     dirs: list[Path] = []
     for base in (home / "Library" / "Application Support", config_home, appdata):
-        for edition in ("Code", "Code - Insiders", "VSCodium"):
-            dirs.append(base / edition / "User" / "workspaceStorage")
+        for edition in ("Code", "Code - Insiders", "Code - Exploration", "VSCodium"):
+            dirs.append(base / edition / "User")
     portable = None if isolated else os.environ.get("VSCODE_PORTABLE")
     if portable:
-        dirs.append(Path(portable).expanduser() / "user-data" / "User" / "workspaceStorage")
+        dirs.append(Path(portable).expanduser() / "user-data" / "User")
     return list(dict.fromkeys(dirs))
+
+
+def _vscode_workspace_storage_dirs(home: Path) -> list[Path]:
+    """Default VS Code (and compatible forks) workspaceStorage directories."""
+    return [user_dir / "workspaceStorage" for user_dir in _vscode_user_dirs(home)]
 
 
 def _uri_path(value: Any) -> str:
@@ -83,6 +88,8 @@ def _normalize_vscode_path(value: Any) -> str:
 
 def _workspace_cwd(chat_file: Path) -> str:
     """cwd from the workspaceStorage/<hash>/workspace.json next to chatSessions/."""
+    if chat_file.parent.name == "emptyWindowChatSessions":
+        return ""
     ws_dir = chat_file.parent.parent
     try:
         obj = json.loads((ws_dir / "workspace.json").read_text(encoding="utf-8-sig"))
@@ -779,7 +786,8 @@ class CopilotProvider(Provider):
     # -- discovery ---------------------------------------------------------
 
     def _extra_chat_stores(self) -> list[Path]:
-        """VS Code workspaceStorage roots when using the built-in ~/.copilot default."""
+        """VS Code workspaceStorage, emptyWindowChatSessions, and profile roots
+        when using the built-in ~/.copilot default."""
         if os.environ.get("SESSIONDEX_COPILOT_DIR") or os.environ.get("SESSIONDEX_PROVIDERS_DIR"):
             return []
         default_root = default_provider_paths().get("copilot")
@@ -791,9 +799,13 @@ class CopilotProvider(Provider):
         except OSError:
             return []
         home = _home()
-        dirs = _vscode_workspace_storage_dirs(home)
+        candidates: list[Path] = []
+        for user_dir in _vscode_user_dirs(home):
+            candidates.append(user_dir / "workspaceStorage")
+            candidates.append(user_dir / "globalStorage" / "emptyWindowChatSessions")
+            candidates.append(user_dir / "profiles")
         # the ~/.copilot default itself is one of the scanned roots already
-        return [d for d in dirs if d.is_dir()]
+        return [d for d in dict.fromkeys(candidates) if d.is_dir()]
 
     def has_storage(self) -> bool:
         return self.root.exists() or bool(self._extra_chat_stores())
@@ -805,14 +817,28 @@ class CopilotProvider(Provider):
         for root in roots:
             if not root.is_dir():
                 continue
-            for directory in (
+            patterns: list[str] = [
                 "chatSessions",
                 "*/chatSessions",
                 "workspaceStorage/*/chatSessions",
                 "workspaceStorage/chatSessions",
-            ):
+                "emptyWindowChatSessions",
+                "globalStorage/emptyWindowChatSessions",
+                "*/globalStorage/emptyWindowChatSessions",
+                "*/workspaceStorage/*/chatSessions",
+                "profiles/*/globalStorage/emptyWindowChatSessions",
+                "profiles/*/workspaceStorage/*/chatSessions",
+            ]
+            if root.name in ("chatSessions", "emptyWindowChatSessions"):
+                patterns.insert(0, ".")
+            for directory in patterns:
                 for extension in ("jsonl", "json"):
-                    for path in sorted(root.glob(f"{directory}/*.{extension}")):
+                    glob_pat = (
+                        f"*.{extension}"
+                        if directory == "."
+                        else f"{directory}/*.{extension}"
+                    )
+                    for path in sorted(root.glob(glob_pat)):
                         if not path.is_file():
                             continue
                         key = str(path.resolve())
@@ -896,7 +922,7 @@ class CopilotProvider(Provider):
         return SessionMeta(
             agent=self.name,
             session_id=info.get("id") or events.parent.name,
-            title=info.get("name") or "",
+            title=info.get("name") or info.get("summary") or info.get("title") or "",
             cwd=info.get("cwd") or "",
             file_path=str(events),
             first_ts=parse_iso_ms(info.get("created_at")) or mtime,

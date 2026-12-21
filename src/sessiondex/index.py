@@ -159,10 +159,20 @@ class Index:
                 "DROP TABLE IF EXISTS sessions;"
                 "DROP TABLE IF EXISTS meta;"
             )
+            self._reclaim_space()
             self.conn.executescript(SCHEMA)
             self.set_meta("tools_indexed", "1")
         self.set_meta("schema_version", str(SCHEMA_VERSION))
         return had_content
+
+    def _reclaim_space(self) -> None:
+        """Compact an empty/rebuilt database so dropped pages actually shrink on disk."""
+        try:
+            self.conn.commit()
+            self.conn.execute("VACUUM")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
 
     def tools_indexed(self) -> bool:
         """Whether the auxiliary ``message_tools`` lookup table is populated."""
@@ -601,7 +611,8 @@ class Index:
 
     def rebuild(self) -> None:
         """Drop all index content (cheaper than row-by-row deletes on large
-        FTS tables; keeps the database file). Reclaims orphan postings."""
+        FTS tables; keeps the database file). Reclaims orphan postings and
+        truncates freed pages on disk."""
         with self.conn:
             self.conn.execute("DROP TABLE IF EXISTS messages_fts")
             self.conn.execute("DROP TABLE IF EXISTS message_tools")
@@ -609,6 +620,8 @@ class Index:
             self.conn.execute("DROP TABLE IF EXISTS sources")
             self.conn.execute("DROP TABLE IF EXISTS sessions")
             self.conn.execute("DROP TABLE IF EXISTS meta")
+        self._reclaim_space()
+        with self.conn:
             self.conn.executescript(SCHEMA)
             self.set_meta("schema_version", str(SCHEMA_VERSION))
             self.set_meta("tools_indexed", "1")
