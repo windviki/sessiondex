@@ -622,13 +622,13 @@ def test_cli_handles_brackets_in_index_path(tmp_path, monkeypatch):
     # Missing index error prints cleanly
     r_missing = runner.invoke(cli_app, ["status"])
     assert r_missing.exit_code == 1
-    assert "cache [v2]" in r_missing.output
+    assert "cache [v2]" in " ".join(r_missing.output.split())
 
     # Scan and status succeed with bracketed path
     r_scan = runner.invoke(cli_app, ["scan", "--quiet"])
     assert r_scan.exit_code == 0, r_scan.output
-    assert "cache [v2]" in r_scan.output
+    assert "cache [v2]" in " ".join(r_scan.output.split())
 
     r_status = runner.invoke(cli_app, ["status"])
     assert r_status.exit_code == 0, r_status.output
-    assert "cache [v2]" in r_status.output
+    assert "cache [v2]" in " ".join(r_status.output.split())
