@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import unquote, urlsplit
@@ -103,6 +104,8 @@ def _workspace_cwd(chat_file: Path) -> str:
         if not cwd and isinstance(val, str) and val.lower().startswith("vscode-remote://"):
             try:
                 cwd = _normalize_vscode_path(unquote(urlsplit(val).path))
+                if cwd and not cwd.isascii():
+                    cwd = unicodedata.normalize("NFC", cwd)
             except (TypeError, ValueError):
                 cwd = ""
         if cwd:
@@ -817,20 +820,28 @@ class CopilotProvider(Provider):
         for root in roots:
             if not root.is_dir():
                 continue
-            patterns: list[str] = [
-                "chatSessions",
-                "*/chatSessions",
-                "workspaceStorage/*/chatSessions",
-                "workspaceStorage/chatSessions",
-                "emptyWindowChatSessions",
-                "globalStorage/emptyWindowChatSessions",
-                "*/globalStorage/emptyWindowChatSessions",
-                "*/workspaceStorage/*/chatSessions",
-                "profiles/*/globalStorage/emptyWindowChatSessions",
-                "profiles/*/workspaceStorage/*/chatSessions",
-            ]
             if root.name in ("chatSessions", "emptyWindowChatSessions"):
-                patterns.insert(0, ".")
+                patterns: tuple[str, ...] = (".",)
+            elif root.name == "workspaceStorage":
+                patterns = ("*/chatSessions", "chatSessions")
+            elif root.name == "profiles":
+                patterns = (
+                    "*/globalStorage/emptyWindowChatSessions",
+                    "*/workspaceStorage/*/chatSessions",
+                )
+            else:
+                patterns = (
+                    "chatSessions",
+                    "*/chatSessions",
+                    "workspaceStorage/*/chatSessions",
+                    "workspaceStorage/chatSessions",
+                    "emptyWindowChatSessions",
+                    "globalStorage/emptyWindowChatSessions",
+                    "*/globalStorage/emptyWindowChatSessions",
+                    "*/workspaceStorage/*/chatSessions",
+                    "profiles/*/globalStorage/emptyWindowChatSessions",
+                    "profiles/*/workspaceStorage/*/chatSessions",
+                )
             for directory in patterns:
                 for extension in ("jsonl", "json"):
                     glob_pat = (

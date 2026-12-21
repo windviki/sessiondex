@@ -286,8 +286,37 @@ def test_claude_nested_workflow_subagents_and_title_records(tmp_path):
         assert nested_hits["total"] == 1
         assert nested_hits["items"][0]["session"]["session_id"] == sid
         assert search_mod.search_messages(idx, "FLATSUBMARKER", subagent=True)["total"] == 1
+
+        # Later ai-title in an incremental append must NOT overwrite custom-title
+        with main.open("ab") as fh:
+            fh.write(
+                orjson.dumps({"type": "ai-title", "sessionId": sid, "aiTitle": "Appended AI Title"})
+                + b"\n"
+            )
+        scan(idx, providers={"claude": provider})
+        assert idx.get_session("claude", sid)["title"] == "Pinned Custom Title"
     finally:
         idx.close()
+
+    # Main transcript under an ancestor directory named "subagents" stays non-subagent
+    tricky_root = tmp_path / "subagents" / "claude-root"
+    tricky_sid = "bbbbbbbb-1111-4222-8333-000000000003"
+    tricky_main = tricky_root / "projects" / "-Users-alice-demo" / f"{tricky_sid}.jsonl"
+    write_jsonl(tricky_main, [
+        {
+            "type": "user",
+            "sessionId": tricky_sid,
+            "timestamp": "2026-10-20T12:00:00Z",
+            "cwd": "/Users/alice/demo",
+            "message": {"role": "user", "content": "NOTSUBAGENTMARKER"},
+        }
+    ])
+    tricky_provider = ClaudeProvider(tricky_root)
+    tricky_out = []
+    tricky_provider.scan_source(str(tricky_main), tricky_provider.discover()[0], None, tricky_out.append)
+    assert len(tricky_out) == 1
+    assert tricky_out[0].subagent is False
+    assert tricky_out[0].session_id == tricky_sid
 
     # Session with only ai-title uses it
     sid2 = "aaaaaaaa-1111-4222-8333-000000000002"
@@ -443,12 +472,23 @@ def test_unicode_nfd_nfc_tokenization_search_and_file_uri(tmp_path):
     assert tokenize.tokenize(japanese_nfd) == tokenize.tokenize(japanese_nfc)
     assert tokenize.tokenize(accent_nfd) == tokenize.tokenize(accent_nfc)
 
-    # NFD percent-encoded file:// URI decodes to NFC path
+    # NFD percent-encoded file:// and vscode-remote:// URIs decode to NFC paths
     assert file_uri_path("file:///Users/alice/Cafe%CC%81/proj") == "/Users/alice/Café/proj"
+    from sessiondex.provider.copilot import _workspace_cwd
+
+    remote_ws = tmp_path / "workspaceStorage" / "nfd-remote"
+    remote_chat = remote_ws / "chatSessions" / "s1.jsonl"
+    remote_chat.parent.mkdir(parents=True)
+    (remote_ws / "workspace.json").write_text(
+        json.dumps({"folder": "vscode-remote://ssh-remote%2Bhost/Users/alice/Cafe%CC%81"}),
+        encoding="utf-8",
+    )
+    assert _workspace_cwd(remote_chat) == "/Users/alice/Café"
 
     idx = Index(tmp_path / "index.sqlite")
     try:
-        srow = idx.upsert_session(SessionMeta(agent="claude", session_id="nfd-test"))
+        nfd_cwd = f"/Users/alice/{accent_nfd}"
+        srow = idx.upsert_session(SessionMeta(agent="claude", session_id="nfd-test", cwd=nfd_cwd))
         idx.upsert_message(
             MessageRecord(
                 agent="claude",
@@ -460,8 +500,13 @@ def test_unicode_nfd_nfc_tokenization_search_and_file_uri(tmp_path):
             ),
             srow,
         )
-        assert search_mod.search_messages(idx, korean_nfc)["total"] == 1
-        assert search_mod.search_messages(idx, japanese_nfc)["total"] == 1
+        # NFC queries match NFD text AND highlight snippets with <mark>, plus match NFD cwd
+        k_hits = search_mod.search_messages(idx, korean_nfc, cwd=f"/Users/alice/{accent_nfc}")
+        assert k_hits["total"] == 1
+        assert "<mark>" in k_hits["items"][0]["snippet"]
+        j_hits = search_mod.search_messages(idx, japanese_nfc)
+        assert j_hits["total"] == 1
+        assert "<mark>" in j_hits["items"][0]["snippet"]
         assert search_mod.search_messages(idx, korean_nfd)["total"] == 1
     finally:
         idx.close()

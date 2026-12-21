@@ -121,8 +121,16 @@ def parse_claude_line(
     return record, uses, results
 
 
-def _subagent_session_id(path: Path) -> str:
+def _subagent_session_id(path: Path, projects_dir: Path | None = None) -> str:
     """Return the parent session UUID for flat or nested subagent transcripts."""
+    if projects_dir is not None:
+        try:
+            rel_parts = path.relative_to(projects_dir).parts
+            for idx in range(len(rel_parts) - 1, 0, -1):
+                if rel_parts[idx] == "subagents":
+                    return rel_parts[idx - 1]
+        except ValueError:
+            pass
     parts = path.parts
     for idx in range(len(parts) - 1, 0, -1):
         if parts[idx] == "subagents":
@@ -156,7 +164,7 @@ class ClaudeStyleProvider(Provider):
                 if not path.is_file():
                     continue
                 if is_sub:
-                    session_id = _subagent_session_id(path)
+                    session_id = _subagent_session_id(path, projects)
                 else:
                     session_id = path.stem
                 meta = sessions.get(session_id)
@@ -177,9 +185,16 @@ class ClaudeStyleProvider(Provider):
 
     def _session_of(self, path: str) -> SessionMeta:
         p = Path(path)
-        if "subagents" in p.parts:
+        projects = self._projects_dir()
+        try:
+            check_parts = p.relative_to(projects).parts
+        except ValueError:
+            check_parts = p.parts
+        if "subagents" in check_parts:
             session = SessionMeta(
-                agent=self.name, session_id=_subagent_session_id(p), subagent=True
+                agent=self.name,
+                session_id=_subagent_session_id(p, projects),
+                subagent=True,
             )
         else:
             session = SessionMeta(agent=self.name, session_id=p.stem)
@@ -202,7 +217,7 @@ class ClaudeStyleProvider(Provider):
         local.first_ts = session.first_ts
         pending: list[MessageRecord] = []
         calls: dict[str, ToolCall] = {}
-        has_custom_title = False
+        has_custom_title = bool((state or {}).get("has_custom_title"))
         from .. import model
 
         with open(path, "rb") as fh:
@@ -262,7 +277,10 @@ class ClaudeStyleProvider(Provider):
                     pending.append(rec)
         for rec in pending:
             emit(rec)
-        return {"offset": offset, "line": line_no}
+        out_state: dict[str, Any] = {"offset": offset, "line": line_no}
+        if has_custom_title:
+            out_state["has_custom_title"] = True
+        return out_state
 
     def iter_messages(
         self, session: SessionMeta, include_raw: bool = False

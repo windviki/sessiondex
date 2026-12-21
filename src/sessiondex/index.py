@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -215,6 +216,11 @@ class Index:
     # -- sessions ----------------------------------------------------------
 
     def upsert_session(self, meta: SessionMeta) -> int:
+        cwd = (
+            unicodedata.normalize("NFC", meta.cwd)
+            if meta.cwd and not meta.cwd.isascii()
+            else meta.cwd
+        )
         cur = self.conn.execute(
             """
             INSERT INTO sessions(agent, session_id, title, cwd, file_path, sources,
@@ -233,7 +239,7 @@ class Index:
                 meta.agent,
                 meta.session_id,
                 meta.title,
-                meta.cwd,
+                cwd,
                 meta.file_path,
                 orjson.dumps(meta.sources).decode(),
                 int(meta.subagent),

@@ -181,6 +181,8 @@ def make_snippet(text: str, query: str | None, width: int = 160) -> str:
     """HTML snippet of *text* around the first query match, ``<mark>``-ed."""
     if not text:
         return ""
+    if not text.isascii():
+        text = unicodedata.normalize("NFC", text)
     if query:
         terms = tokenize.tokenize(query)
         patterns = []
