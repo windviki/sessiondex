@@ -37,20 +37,23 @@ The index defaults to `~/.cache/sessiondex/index.sqlite` (or
 Running `sessiondex scan --full` rebuilds the index and runs `VACUUM` + WAL
 checkpointing so freed pages are reclaimed on disk.
 
-## Local Web UI & configuration (`config.toml`)
+## Local Web UI, git-style `config`, and login autostart (`launchd`)
 
-Start the embedded local Web UI for human search and browsing:
+Start the embedded local Web UI or manage configuration and macOS login autostart:
 
 ```bash
-sessiondex config --init            # writes ~/.config/sessiondex/config.toml (web.enabled = true)
-sessiondex web --open               # launches http://127.0.0.1:8765/ and opens your browser
-sessiondex serve --detach           # or run in the background (check with `sessiondex status`)
-sessiondex stop                     # stop a detached background server
+sessiondex config --init                 # writes ~/.config/sessiondex/config.toml & registers LaunchAgent
+sessiondex config --list --show-origin   # print all resolved settings with source
+sessiondex config service.autostart false # disable & remove ~/Library/LaunchAgents/com.sessiondex.server.plist
+sessiondex web --open                    # launches http://127.0.0.1:8765/ and opens your browser
+sessiondex service status                # inspect running server and launchd registration
+sessiondex service ensure                # start on demand when autostart is disabled
+sessiondex stop                          # stop the background server
 ```
 
-To keep REST/MCP only and disable hosting the Web UI page, set `[web] enabled = false`
-in `~/.config/sessiondex/config.toml` (or initialize with `sessiondex config --init --no-web`,
-set `SESSIONDEX_WEB=0`, or pass `sessiondex serve --no-web`). Precedence is:
+To keep REST/MCP only and disable hosting the Web UI page, run `sessiondex config web.enabled false`
+(or initialize with `sessiondex config --init --no-web`, set `SESSIONDEX_WEB=0`, or pass
+`sessiondex serve --no-web`). Precedence is:
 CLI flags > `SESSIONDEX_*` environment variables > `config.toml` > defaults.
 
 ## Agent storage discovered on macOS
@@ -114,39 +117,19 @@ Per-agent registration snippets (including macOS VS Code's
 `~/.gemini/config/mcp_config.json`) live in [integrations/mcp.md](../integrations/mcp.md).
 Skill installation instructions live in [integrations/skills.md](../integrations/skills.md).
 
-## Optional: periodic background scan with `launchd`
+## Login autostart service (`launchd`)
 
-Because sessiondex needs no daemon, a lightweight `launchd` user agent is enough
-to keep the index fresh every 10 minutes. Save as
-`~/Library/LaunchAgents/com.sessiondex.scan.plist` (adjusting paths):
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.sessiondex.scan</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/Users/you/path/to/sessiondex/.venv/bin/sessiondex</string>
-    <string>scan</string>
-    <string>--quiet</string>
-  </array>
-  <key>StartInterval</key>
-  <integer>600</integer>
-  <key>RunAtLoad</key>
-  <true/>
-</dict>
-</plist>
-```
-
-Load or unload it with:
+By default (`service.autostart = true`), `sessiondex service install`,
+`sessiondex config --init`, or `sessiondex serve --detach` registers a user-level
+`launchd` LaunchAgent at `~/Library/LaunchAgents/com.sessiondex.server.plist`
+(running `sessiondex serve --log-to-file` with `RunAtLoad = true` and crash restart
+via `KeepAlive.SuccessfulExit = false`).
 
 ```bash
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.sessiondex.scan.plist
-launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.sessiondex.scan.plist
+sessiondex service install              # install & load LaunchAgent
+sessiondex service status               # inspect runtime + launchd status
+sessiondex service disable              # set service.autostart = false & remove plist
+sessiondex service ensure               # idempotent on-demand start (used by agents when autostart is off)
 ```
 
 ## Verify an installation

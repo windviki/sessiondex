@@ -19,9 +19,31 @@ tool calls AND tool outputs — all fully searchable). Query and export via
 `sessiondex` instead of scanning directories or writing one-off Python dump
 scripts.
 
+## Service Pre-flight (Autostart / On-Demand Start)
+
+`sessiondex` ships a cross-platform login autostart service (`systemd` on Linux,
+`launchd` on macOS, Registry Run / Startup on Windows), enabled by default
+(`service.autostart = true`) and configurable via `sessiondex config service.autostart false|true`
+or the Web UI Settings panel.
+
+**Important when autostart is disabled or the service is stopped:**
+Before relying on the local HTTP API, Web UI, or background auto-scanning — or if
+`sessiondex status` / `sessiondex service status` reports `stopped`, HTTP requests
+fail to connect, or the index is missing/stale — **start the service first**:
+
+```bash
+sessiondex service ensure --json   # idempotent: no-op if running; starts daemon if stopped
+```
+
+(Or call the MCP tool **`ensure_service`**.) `service ensure` respects
+`service.autostart = false` — it starts the local daemon on demand for the current
+session without re-enabling OS login autostart.
+
 ## Commands (CLI)
 
 ```bash
+sessiondex service ensure [--json]                    # check & start local service if stopped (agent pre-flight)
+sessiondex service status|start|stop|restart|install|uninstall|enable|disable [--json]
 sessiondex search "keywords" [filters] --json         # message-level hits
 sessiondex sessions "keywords" [filters] --json       # one row per conversation (with usage/cache/cost & best_snippet; --order bm25|ts|tokens|misses|cost)
 sessiondex stats <agent|auto> <id-or-prefix> --json   # session & subagent token/cache/fresh/cache-miss/cost breakdown
@@ -30,12 +52,13 @@ sessiondex export <agent|auto> <id-or-prefix> -P <parts> -f <fmt> [-o FILE] # st
 sessiondex show <agent|auto> <id-or-prefix> [--around <msg_id>] --json      # full original messages
 sessiondex scan [--prune]                             # incremental refresh if stale
 sessiondex agents / sessiondex tools / sessiondex models [--json]           # discover values
-sessiondex web [--detach] [--open] / sessiondex stop / sessiondex config    # optional local Web UI & config.toml
+sessiondex config [--list [--show-origin] | <key> [value] | --unset <key>]  # git-style config print / read / write
+sessiondex web [--detach] [--open] / sessiondex stop                        # optional local Web UI
 ```
 
-MCP tools (`search_sessions`, `list_sessions`, `get_session_messages`,
-`export_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`)
-take the same parameters if registered.
+MCP tools (`ensure_service`, `search_sessions`, `list_sessions`,
+`get_session_messages`, `export_session`, `list_agents`, `list_tools`,
+`list_models`, `refresh_index`) take the same parameters if registered.
 
 ## Natural language → parameters
 
@@ -153,7 +176,9 @@ huge command output from dominating the export.
 
 ## Recommended workflow
 
-1. If results look stale or the index is missing, run `sessiondex scan`
+1. If the local service may not be running (e.g. `service.autostart = false`),
+   run `sessiondex service ensure --json` (or call MCP `ensure_service`) first;
+   if results look stale or the index is missing, run `sessiondex scan`
    (or `refresh_index`).
 2. Locate via `sessions` (`list_sessions`) or `search` (`search_sessions`).
    Add `--in text` when tool outputs cause false positives.

@@ -169,21 +169,26 @@ thinking, tool inputs, and tool outputs when reading on demand.
 
 ### 7. Interfaces
 
-- `config.py` — layered configuration (`CLI > SESSIONDEX_* env > config.toml > defaults`)
-  with a `[web] enabled` toggle to opt out of hosting the Web UI.
+- `config.py` — layered configuration (`CLI > SESSIONDEX_* env > config.toml > defaults`),
+  typed key schema, source/origin tracking, and comment-preserving atomic TOML single-key
+  read/write/unset (`[web] enabled`, `[service] autostart`, etc.).
+- `service.py` — cross-platform user-level login autostart (`systemd --user` / XDG autostart
+  on Linux, `launchd` LaunchAgent on macOS, `HKCU\...\Run` / Startup folder on Windows) and
+  idempotent `ensure_service()` for agent on-demand startup when autostart is disabled.
 - `web/index.html` — zero-build, zero-CDN embedded single-page Web UI served at
   `/` when enabled (proxy-safe relative `./api/` paths, dark/light themes, 8-agent
   workspace/recent browsing, combinable FTS search with jump-to-match, turn outline,
-  edit diff rendering, insights heatmap & keyword cloud, and direct multi-format export).
+  edit diff rendering, insights heatmap & keyword cloud, Settings modal, and direct multi-format export).
 - `daemon.py` — cross-platform background server lifecycle (`server.json` state,
   `/api/health` readiness probe, stale PID cleanup, `serve --detach`, `stop`, `web`).
-- `cli.py` (typer) — `scan` / `search` / `sessions` / `show` / `export` /
-  `models` / `status` / `agents` / `tools` / `serve` / `web` / `stop` / `config` / `mcp`.
-- `api.py` (FastAPI) — REST + optional embedded Web UI + optional background scan
-  thread (dedicated SQLite connection per scan/read in WAL mode) + MCP streamable-HTTP
-  mounted at `/mcp`; optional bearer-token auth and same-origin/loopback CSRF checks.
-- `mcp_server.py` — one `MCPServer` (mcp 2.x; FastMCP for 1.x) exposing eight
-  tools (`search_sessions`, `list_sessions`, `get_session_messages`,
+- `cli.py` (typer) — `scan` / `search` / `sessions` / `stats` / `show` / `export` /
+  `models` / `status` / `agents` / `tools` / `serve` / `web` / `stop` / `service` / `config` / `mcp`.
+- `api.py` (FastAPI) — REST + optional embedded Web UI + config/autostart management
+  (`/api/config`, `/api/service/sync`) + optional background scan thread (dedicated SQLite
+  connection per scan/read in WAL mode) + MCP streamable-HTTP mounted at `/mcp`; optional
+  bearer-token auth and same-origin/loopback CSRF checks.
+- `mcp_server.py` — one `MCPServer` (mcp 2.x; FastMCP for 1.x) exposing nine
+  tools (`ensure_service`, `search_sessions`, `list_sessions`, `get_session_messages`,
   `export_session`, `list_agents`, `list_tools`, `list_models`,
   `refresh_index`); stdio via `sessiondex mcp`.
 

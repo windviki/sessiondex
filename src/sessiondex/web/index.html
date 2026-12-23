@@ -726,12 +726,87 @@ button { cursor: pointer; }
   background: var(--panel); border: 1px solid var(--line2); border-radius: 14px;
   box-shadow: var(--shadow); overflow: hidden;
 }
+.modal.wide { width: min(840px, 100%); }
 .modal-head {
   padding: 12px 16px; border-bottom: 1px solid var(--line);
   display: flex; align-items: center; justify-content: space-between;
 }
 .modal-head h3 { margin: 0; font-size: 14.5px; }
 .modal-body { padding: 14px 16px; overflow-y: auto; flex: 1; }
+
+/* ---- Settings Modal ---- */
+.cfg-wrap { display: flex; flex-direction: column; gap: 12px; }
+.cfg-banner {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 9px 12px; border-radius: 9px; background: var(--bg2); border: 1px solid var(--line);
+  font-size: 12px;
+}
+.cfg-banner.warn { background: var(--warn-bg); border-color: rgba(245,179,73,.42); color: var(--fg); }
+.cfg-banner.err { background: var(--err-bg); border-color: rgba(255,112,112,.45); color: var(--err); }
+.cfg-banner.ok { background: var(--ok-bg); border-color: rgba(92,214,154,.4); }
+.cfg-sec {
+  background: var(--bg2); border: 1px solid var(--line); border-radius: 10px;
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+}
+.cfg-sec-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px;
+  color: var(--dim); padding-bottom: 6px; border-bottom: 1px solid var(--line);
+}
+.cfg-row {
+  display: grid; grid-template-columns: minmax(195px, 240px) 1fr auto; align-items: center; gap: 10px;
+}
+.cfg-lbl { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cfg-lbl-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cfg-key { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--fg); }
+.cfg-desc { font-size: 11px; color: var(--dim2); line-height: 1.35; }
+.cfg-inp {
+  width: 100%; height: 31px; padding: 0 9px; border-radius: 7px;
+  border: 1px solid var(--line2); background: var(--panel); color: var(--fg);
+  font-family: var(--mono); font-size: 12px;
+}
+.cfg-inp:focus { outline: none; border-color: var(--acc); box-shadow: 0 0 0 2px var(--acc-bg); }
+.cfg-ctrl { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.src-pill {
+  font-size: 9.5px; font-family: var(--mono); padding: 1px 5px; border-radius: 4px;
+  background: var(--panel); color: var(--dim2); border: 1px solid var(--line);
+}
+.src-pill.is-file { color: var(--acc); border-color: rgba(90,162,255,.38); background: var(--acc-bg); }
+.src-pill.is-env { color: var(--warn); border-color: rgba(245,179,73,.45); background: var(--warn-bg); font-weight: 600; }
+.src-pill.is-ok { color: var(--ok); border-color: rgba(92,214,154,.4); background: var(--ok-bg); font-weight: 600; }
+.switch {
+  position: relative; display: inline-flex; align-items: center; cursor: pointer; user-select: none; gap: 8px;
+}
+.switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+.switch-track {
+  width: 36px; height: 20px; border-radius: 99px; background: var(--line2);
+  position: relative; transition: background .15s; flex-shrink: 0;
+}
+.switch-track::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px;
+  border-radius: 50%; background: #fff; transition: transform .15s;
+}
+.switch input:checked + .switch-track { background: var(--acc); }
+.switch input:checked + .switch-track::after { transform: translateX(16px); }
+.cfg-svc-box {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 8px 10px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line);
+  font-size: 11.5px; color: var(--dim);
+}
+.cfg-details summary {
+  list-style: none; cursor: pointer; display: flex; align-items: center; justify-content: space-between;
+  font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px;
+  color: var(--dim); user-select: none;
+}
+.cfg-details summary::-webkit-details-marker { display: none; }
+.cfg-details[open] summary { padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--line); }
+.cfg-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding-top: 10px; border-top: 1px solid var(--line);
+}
+@media (max-width: 680px) {
+  .cfg-row { grid-template-columns: 1fr; gap: 6px; }
+}
 .toast {
   position: fixed; right: 18px; bottom: 18px; z-index: 90;
   padding: 9px 14px; border-radius: 10px; background: var(--panel2);
@@ -877,6 +952,9 @@ button { cursor: pointer; }
     </button>
     <button class="btn icon-only" id="btnOutlineToggle" title="Toggle turn outline (])">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+    </button>
+    <button class="btn icon-only" id="btnSettings" title="Settings (config.toml &amp; autostart) (,)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
     </button>
     <button class="btn icon-only" id="btnTheme" title="Toggle Light / Dark theme">
       <svg id="icoSun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
@@ -1240,9 +1318,11 @@ button { cursor: pointer; }
   }
 
   // ---- Modal ----
-  function openModal(title, htmlContent) {
+  function openModal(title, htmlContent, opts = {}) {
     $("modalTitle").textContent = title;
     $("modalBody").innerHTML = htmlContent;
+    const box = $("modalBackdrop").querySelector(".modal");
+    if (box) box.classList.toggle("wide", Boolean(opts.wide));
     $("modalBackdrop").classList.remove("hidden");
   }
   function closeModal() {
@@ -1280,6 +1360,7 @@ button { cursor: pointer; }
         <div><span class="kbd">f</span></div><div>Toggle in-session Find bar (when reading a session)</div>
         <div><span class="kbd">n</span> / <span class="kbd">Shift+N</span></div><div>Next / previous in-session Find match</div>
         <div><span class="kbd">[</span> / <span class="kbd">]</span></div><div>Toggle left sidebar / right turn outline</div>
+        <div><span class="kbd">,</span></div><div>Open Settings (<code>config.toml</code> &amp; autostart)</div>
         <div><span class="kbd">?</span></div><div>Show this help</div>
       </div>
       <p style="margin:14px 0 0;font-size:12px;color:var(--dim)">
@@ -1287,6 +1368,295 @@ button { cursor: pointer; }
         Hold <b>Shift</b> while clicking <b>Scan</b> to also prune deleted source files.
       </p>`
     );
+  }
+
+  // ---- Settings Modal (config.toml & autostart service) ----
+  function _srcPill(source) {
+    if (!source || source === "default") return `<span class="src-pill">default</span>`;
+    if (source.startsWith("env:")) {
+      return `<span class="src-pill is-env" title="Overridden by environment variable (${esc(source)})">${esc(source)}</span>`;
+    }
+    return `<span class="src-pill is-file" title="${esc(source)}">config.toml</span>`;
+  }
+
+  function _entryMap(cfgData) {
+    const map = {};
+    for (const e of (cfgData.entries || [])) map[e.key] = e;
+    return map;
+  }
+
+  async function showSettingsModal(notice = null) {
+    openModal("Settings", `<div class="center-msg" style="margin:24px auto"><span class="spinner"></span><p>Loading configuration...</p></div>`, { wide: true });
+    try {
+      const data = await apiJson("./api/config");
+      renderSettingsModal(data, notice);
+    } catch (e) {
+      openModal("Settings", `<div class="cfg-banner err">Failed to load configuration: ${esc(e.message)}</div>`, { wide: true });
+    }
+  }
+
+  function renderSettingsModal(data, notice = null) {
+    const em = _entryMap(data);
+    const svc = data.service_status || {};
+    const pendingUnset = new Set();
+
+    const boolRow = (key, labelNote = "") => {
+      const e = em[key];
+      if (!e) return "";
+      const checked = e.file_value !== null ? Boolean(e.file_value) : Boolean(e.value);
+      const resetBtn = e.file_value !== null
+        ? `<button type="button" class="mini-btn" data-cfg-unset="${esc(key)}" title="Revert to default (${esc(String(e.default))})">Reset</button>`
+        : `<span></span>`;
+      return (
+        `<div class="cfg-row" data-cfg-row="${esc(key)}">` +
+          `<div class="cfg-lbl">` +
+            `<div class="cfg-lbl-top"><span class="cfg-key">${esc(key)}</span>${_srcPill(e.source)}</div>` +
+            `<span class="cfg-desc">${esc(e.description)}${labelNote ? ` · ${labelNote}` : ""}</span>` +
+          `</div>` +
+          `<div class="cfg-ctrl">` +
+            `<label class="switch">` +
+              `<input type="checkbox" data-cfg-key="${esc(key)}" data-cfg-type="bool" ${checked ? "checked" : ""}>` +
+              `<span class="switch-track"></span>` +
+              `<span style="font-size:12px;color:var(--fg)" data-bool-lbl="${esc(key)}">${checked ? "Enabled" : "Disabled"}</span>` +
+            `</label>` +
+          `</div>` +
+          `${resetBtn}` +
+        `</div>`
+      );
+    };
+
+    const textRow = (key, inputType = "text", extraNote = "") => {
+      const e = em[key];
+      if (!e) return "";
+      const curVal = e.file_value !== null ? String(e.file_value) : String(e.value ?? "");
+      const resetBtn = e.file_value !== null
+        ? `<button type="button" class="mini-btn" data-cfg-unset="${esc(key)}" title="Revert to default (${esc(String(e.default ?? ""))})">Reset</button>`
+        : `<span></span>`;
+      const minAttr = e.min_value !== null && e.min_value !== undefined ? ` min="${e.min_value}"` : "";
+      const maxAttr = e.max_value !== null && e.max_value !== undefined ? ` max="${e.max_value}"` : "";
+      return (
+        `<div class="cfg-row" data-cfg-row="${esc(key)}">` +
+          `<div class="cfg-lbl">` +
+            `<div class="cfg-lbl-top"><span class="cfg-key">${esc(key)}</span>${_srcPill(e.source)}</div>` +
+            `<span class="cfg-desc">${esc(e.description)}${extraNote ? ` · ${extraNote}` : ""}</span>` +
+          `</div>` +
+          `<div class="cfg-ctrl">` +
+            `<input class="cfg-inp" type="${inputType}" data-cfg-key="${esc(key)}" data-cfg-type="${esc(e.type)}" value="${esc(curVal)}" placeholder="${esc(String(e.default ?? ""))}"${minAttr}${maxAttr}>` +
+          `</div>` +
+          `${resetBtn}` +
+        `</div>`
+      );
+    };
+
+    const tokEntry = em["server.token"] || {};
+    const tokSet = Boolean(data.server && data.server.token_set);
+    const tokRow =
+      `<div class="cfg-row" data-cfg-row="server.token">` +
+        `<div class="cfg-lbl">` +
+          `<div class="cfg-lbl-top"><span class="cfg-key">server.token</span>${_srcPill(tokEntry.source)}${tokSet ? '<span class="src-pill is-ok">set</span>' : ""}</div>` +
+          `<span class="cfg-desc">${esc(tokEntry.description || "")}</span>` +
+        `</div>` +
+        `<div class="cfg-ctrl">` +
+          `<input class="cfg-inp" type="password" id="cfgTokenInp" placeholder="${tokSet ? "Leave blank to keep existing token" : "Leave empty for open localhost access"}" autocomplete="new-password">` +
+        `</div>` +
+        `${tokEntry.file_value !== null ? `<button type="button" class="mini-btn" id="btnClearTok" title="Remove token from config.toml">Clear</button>` : `<span></span>`}` +
+      `</div>`;
+
+    const providerKeys = (data.entries || []).filter((e) => e.section === "providers").map((e) => e.key);
+    const noticeHtml = notice
+      ? `<div class="cfg-banner ${esc(notice.kind || "ok")}">${esc(notice.text)}</div>`
+      : "";
+
+    const html = `
+      <form id="settingsForm" class="cfg-wrap">
+        <div id="cfgNoticeSlot">${noticeHtml}</div>
+        <div class="cfg-banner">
+          <span class="src-pill ${data.config_exists ? "is-ok" : ""}">${data.config_exists ? "loaded" : "not created yet"}</span>
+          <span class="mono" style="font-size:11.5px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(data.config_path)}">${esc(data.config_path)}</span>
+          <button type="button" class="mini-btn" id="btnCopyCfgPath">Copy Path</button>
+        </div>
+
+        <div class="cfg-sec">
+          <div class="cfg-sec-head">
+            <span>Background Service &amp; Autostart</span>
+            <span class="src-pill ${svc.installed ? "is-ok" : ""}">${esc(svc.platform || "")} · ${esc(svc.backend || "")} · ${svc.installed ? "installed" : "not installed"}</span>
+          </div>
+          ${boolRow("service.autostart", "synced immediately")}
+          <div class="cfg-svc-box">
+            <div style="min-width:0;flex:1">
+              <div class="mono" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(svc.service_path || "")}">${esc(svc.service_path || "")}</div>
+              <div style="font-size:11px;color:var(--dim2);margin-top:2px">When autostart is off, agents can start the service on demand with <code>sessiondex service ensure</code> or MCP <code>ensure_service</code>.</div>
+            </div>
+            <button type="button" class="btn" id="btnSyncAutostart" style="height:28px;font-size:11.5px">Sync Autostart</button>
+          </div>
+        </div>
+
+        <div class="cfg-sec">
+          <div class="cfg-sec-head"><span>Server &amp; Web UI</span><span style="font-size:10.5px;font-weight:400;text-transform:none">Restart service to apply</span></div>
+          ${boolRow("web.enabled", "disabling hides / after restart")}
+          ${textRow("server.host", "text")}
+          ${textRow("server.port", "number")}
+          ${textRow("server.scan_interval", "number")}
+          ${tokRow}
+        </div>
+
+        <div class="cfg-sec">
+          <div class="cfg-sec-head"><span>Stats &amp; Index</span></div>
+          ${textRow("stats.large_cache_miss_tokens", "number", "applies immediately")}
+          ${textRow("index.cache_dir", "text")}
+          ${textRow("index.path", "text")}
+        </div>
+
+        <details class="cfg-sec cfg-details">
+          <summary><span>Agent Storage Paths (${providerKeys.length})</span><span style="font-weight:400;font-size:11px;text-transform:none">Click to expand</span></summary>
+          <div style="display:flex;flex-direction:column;gap:10px">
+            ${providerKeys.map((k) => textRow(k, "text")).join("")}
+          </div>
+        </details>
+
+        <div class="cfg-foot">
+          <span style="font-size:11px;color:var(--dim2)">CLI: <code>sessiondex config --list</code> · <code>sessiondex config &lt;key&gt; &lt;value&gt;</code></span>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn" id="btnCancelSettings">Close</button>
+            <button type="submit" class="btn primary" id="btnSaveSettings">Save Settings</button>
+          </div>
+        </div>
+      </form>`;
+
+    openModal("Settings", html, { wide: true });
+
+    const form = $("settingsForm");
+    if (!form) return;
+
+    // Live toggle label updates
+    form.querySelectorAll('input[data-cfg-type="bool"]').forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const lbl = form.querySelector(`[data-bool-lbl="${CSS.escape(cb.dataset.cfgKey)}"]`);
+        if (lbl) lbl.textContent = cb.checked ? "Enabled" : "Disabled";
+      });
+    });
+
+    const copyBtn = $("btnCopyCfgPath");
+    if (copyBtn) copyBtn.addEventListener("click", () => copyText(data.config_path || "", "Config path copied"));
+
+    const cancelBtn = $("btnCancelSettings");
+    if (cancelBtn) cancelBtn.addEventListener("click", closeModal);
+
+    // Per-field reset (unset)
+    form.querySelectorAll("[data-cfg-unset]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const key = btn.dataset.cfgUnset;
+        btn.disabled = true;
+        try {
+          const res = await apiJson("./api/config", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ key, unset: true }),
+          });
+          const msg = res.restart_required
+            ? `Reverted ${key} to default. Restart service (\`sessiondex service restart\`) to apply.`
+            : `Reverted ${key} to default.`;
+          toast(`Reset ${key}`);
+          renderSettingsModal(res.config, { kind: res.restart_required ? "warn" : "ok", text: msg });
+        } catch (err) {
+          btn.disabled = false;
+          $("cfgNoticeSlot").innerHTML = `<div class="cfg-banner err">${esc(err.message)}</div>`;
+        }
+      });
+    });
+
+    const clearTokBtn = $("btnClearTok");
+    if (clearTokBtn) {
+      clearTokBtn.addEventListener("click", () => {
+        pendingUnset.add("server.token");
+        const inp = $("cfgTokenInp");
+        if (inp) { inp.value = ""; inp.placeholder = "Token will be cleared on Save"; }
+        clearTokBtn.textContent = "Will clear";
+        clearTokBtn.disabled = true;
+      });
+    }
+
+    const syncBtn = $("btnSyncAutostart");
+    if (syncBtn) {
+      syncBtn.addEventListener("click", async () => {
+        syncBtn.disabled = true;
+        try {
+          const cb = form.querySelector('input[data-cfg-key="service.autostart"]');
+          const res = await apiJson("./api/service/sync", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(cb ? { autostart: cb.checked } : {}),
+          });
+          const sr = res.service_sync || {};
+          const msg = `Autostart ${sr.action || "synced"} (${sr.backend || ""})${sr.note ? ` — ${sr.note}` : ""}`;
+          toast(msg);
+          renderSettingsModal(res.config, { kind: "ok", text: msg });
+        } catch (err) {
+          syncBtn.disabled = false;
+          $("cfgNoticeSlot").innerHTML = `<div class="cfg-banner err">${esc(err.message)}</div>`;
+        }
+      });
+    }
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const updates = {};
+      const unset = Array.from(pendingUnset);
+
+      form.querySelectorAll("[data-cfg-key]").forEach((inp) => {
+        const key = inp.dataset.cfgKey;
+        const kind = inp.dataset.cfgType;
+        const orig = em[key];
+        if (!orig) return;
+        if (kind === "bool") {
+          const baseVal = orig.file_value !== null ? Boolean(orig.file_value) : Boolean(orig.value);
+          if (inp.checked !== baseVal) updates[key] = inp.checked;
+        } else {
+          const baseStr = orig.file_value !== null ? String(orig.file_value) : String(orig.value ?? "");
+          const curStr = inp.value.trim();
+          if (curStr !== baseStr) {
+            updates[key] = kind === "int" ? (curStr === "" ? curStr : Number(curStr)) : curStr;
+          }
+        }
+      });
+
+      const tokInp = $("cfgTokenInp");
+      if (tokInp && tokInp.value.trim()) {
+        updates["server.token"] = tokInp.value.trim();
+        const idx = unset.indexOf("server.token");
+        if (idx !== -1) unset.splice(idx, 1);
+      }
+
+      if (!Object.keys(updates).length && !unset.length) {
+        toast("No changes to save");
+        return;
+      }
+
+      const saveBtn = $("btnSaveSettings");
+      if (saveBtn) saveBtn.disabled = true;
+      try {
+        const res = await apiJson("./api/config", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ updates, unset }),
+        });
+        const parts = [];
+        if (res.updated && res.updated.length) parts.push(`updated ${res.updated.join(", ")}`);
+        if (res.unset && res.unset.length) parts.push(`reset ${res.unset.join(", ")}`);
+        let msg = `Saved to config.toml (${parts.join("; ")}).`;
+        if (res.service_sync) {
+          msg += ` Autostart ${res.service_sync.action} (${res.service_sync.backend}).`;
+        }
+        if (res.restart_required) {
+          msg += " Restart service (`sessiondex service restart`) for server/index changes to take effect.";
+        }
+        toast("Settings saved");
+        renderSettingsModal(res.config, { kind: res.restart_required ? "warn" : "ok", text: msg });
+      } catch (err) {
+        if (saveBtn) saveBtn.disabled = false;
+        $("cfgNoticeSlot").innerHTML = `<div class="cfg-banner err">${esc(err.message)}</div>`;
+      }
+    });
   }
 
   // ---- Safe Markdown Renderer (fixes double-escaping & XSS from old viewer) ----
@@ -2465,6 +2835,7 @@ button { cursor: pointer; }
     $("btnSidebar").addEventListener("click", () => $("sidebar").classList.toggle("collapsed"));
     $("btnHome").addEventListener("click", () => loadInsights());
     $("btnInsights").addEventListener("click", () => loadInsights());
+    $("btnSettings").addEventListener("click", () => showSettingsModal());
     $("btnHelp").addEventListener("click", () => showHelpModal());
     $("btnTheme").addEventListener("click", () => {
       const cur = document.body.getAttribute("data-theme");
@@ -2918,6 +3289,9 @@ button { cursor: pointer; }
       if (e.key === "/") {
         e.preventDefault();
         $("qInput").focus();
+      } else if (e.key === ",") {
+        e.preventDefault();
+        showSettingsModal();
       } else if (e.key === "?") {
         e.preventDefault();
         showHelpModal();

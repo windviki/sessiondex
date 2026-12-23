@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx
 
-from .config import Config
+from .config import Config, _default_cache_dir, _home
 
 
 def state_path(cfg: Config) -> Path:
@@ -237,6 +237,10 @@ def spawn_detached(
     env = os.environ.copy()
     if cfg.config_path is not None and not env.get("SESSIONDEX_CONFIG"):
         env["SESSIONDEX_CONFIG"] = str(cfg.config_path)
+    if not env.get("SESSIONDEX_CACHE_DIR") and cfg.cache_dir != _default_cache_dir(_home()):
+        env["SESSIONDEX_CACHE_DIR"] = str(cfg.cache_dir)
+    if not env.get("SESSIONDEX_INDEX") and cfg.index_path != cfg.cache_dir / "index.sqlite":
+        env["SESSIONDEX_INDEX"] = str(cfg.index_path)
 
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
@@ -247,6 +251,7 @@ def spawn_detached(
         popen_kwargs["creationflags"] = (
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             | getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         )
     else:
         popen_kwargs["start_new_session"] = True

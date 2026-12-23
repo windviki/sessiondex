@@ -13,10 +13,13 @@ Default config file location (override via ``SESSIONDEX_CONFIG``):
 
 Set ``[web] enabled = false`` in ``config.toml`` (or ``SESSIONDEX_WEB=0``) to
 opt out of hosting the local Web UI while keeping the REST API and MCP intact.
+Set ``[service] autostart = false`` (or ``SESSIONDEX_AUTOSTART=0``) to disable
+OS login autostart registration.
 """
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import sys
@@ -28,6 +31,209 @@ APP_NAME = "sessiondex"
 
 _FALSE_STRINGS = {"0", "false", "no", "off", "disable", "disabled"}
 _TRUE_STRINGS = {"1", "true", "yes", "on", "enable", "enabled"}
+
+_PROVIDER_ENV_NAMES: dict[str, str] = {
+    "claude": "SESSIONDEX_CLAUDE_DIR",
+    "zcode": "SESSIONDEX_ZCODE_DB",
+    "kimi": "SESSIONDEX_KIMI_DIR",
+    "dsh": "SESSIONDEX_DSH_DIR",
+    "qoder": "SESSIONDEX_QODER_DIR",
+    "opencode": "SESSIONDEX_OPENCODE_DB",
+    "antigravity": "SESSIONDEX_ANTIGRAVITY_DIR",
+    "copilot": "SESSIONDEX_COPILOT_DIR",
+}
+
+_PROVIDER_NATIVE_ENV: dict[str, str] = {
+    "claude": "CLAUDE_CONFIG_DIR",
+    "opencode": "OPENCODE_DB",
+    "copilot": "COPILOT_HOME",
+}
+
+
+@dataclass(frozen=True)
+class ConfigKeySpec:
+    """Schema metadata for one dotted configuration key (``section.field``)."""
+
+    key: str
+    section: str
+    field: str
+    kind: str  # "str" | "int" | "bool" | "path"
+    env: str
+    description: str
+    native_env: str | None = None
+    sensitive: bool = False
+    nullable: bool = False
+    min_value: int | None = None
+    max_value: int | None = None
+    restart_required: bool = True
+
+
+CONFIG_SCHEMA: tuple[ConfigKeySpec, ...] = (
+    ConfigKeySpec(
+        key="server.host",
+        section="server",
+        field="host",
+        kind="str",
+        env="SESSIONDEX_HOST",
+        description="Bind host for the local HTTP/Web/MCP server",
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="server.port",
+        section="server",
+        field="port",
+        kind="int",
+        env="SESSIONDEX_PORT",
+        description="Bind port for the local HTTP/Web/MCP server (1-65535)",
+        min_value=1,
+        max_value=65535,
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="server.scan_interval",
+        section="server",
+        field="scan_interval",
+        kind="int",
+        env="SESSIONDEX_SCAN_INTERVAL",
+        description="Seconds between background index scans in `serve` (0 disables)",
+        min_value=0,
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="server.token",
+        section="server",
+        field="token",
+        kind="str",
+        env="SESSIONDEX_TOKEN",
+        description="Optional bearer token protecting REST API, Web UI APIs, and MCP",
+        sensitive=True,
+        nullable=True,
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="web.enabled",
+        section="web",
+        field="enabled",
+        kind="bool",
+        env="SESSIONDEX_WEB",
+        description="Host the embedded local Web UI at /",
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="service.autostart",
+        section="service",
+        field="autostart",
+        kind="bool",
+        env="SESSIONDEX_AUTOSTART",
+        description="Register platform login autostart service (systemd / launchd / Windows)",
+        restart_required=False,
+    ),
+    ConfigKeySpec(
+        key="stats.large_cache_miss_tokens",
+        section="stats",
+        field="large_cache_miss_tokens",
+        kind="int",
+        env="SESSIONDEX_CACHE_MISS_THRESHOLD",
+        description="Fresh prompt token threshold to flag a large cache miss event",
+        min_value=0,
+        restart_required=False,
+    ),
+    ConfigKeySpec(
+        key="index.cache_dir",
+        section="index",
+        field="cache_dir",
+        kind="path",
+        env="SESSIONDEX_CACHE_DIR",
+        description="Cache directory holding index, server state, and logs",
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="index.path",
+        section="index",
+        field="path",
+        kind="path",
+        env="SESSIONDEX_INDEX",
+        description="Path to the SQLite FTS5 index file",
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="providers.claude",
+        section="providers",
+        field="claude",
+        kind="path",
+        env="SESSIONDEX_CLAUDE_DIR",
+        native_env="CLAUDE_CONFIG_DIR",
+        description="Claude Code storage directory (~/.claude)",
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="providers.zcode",
+        section="providers",
+        field="zcode",
+        kind="path",
+        env="SESSIONDEX_ZCODE_DB",
+        description="ZCode SQLite database path (~/.zcode/cli/db/db.sqlite)",
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="providers.kimi",
+        section="providers",
+        field="kimi",
+        kind="path",
+        env="SESSIONDEX_KIMI_DIR",
+        description="Kimi Code storage directory (~/.kimi-code)",
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="providers.dsh",
+        section="providers",
+        field="dsh",
+        kind="path",
+        env="SESSIONDEX_DSH_DIR",
+        description="dsh (DeepSeek CLI) storage directory (~/.dsh)",
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="providers.qoder",
+        section="providers",
+        field="qoder",
+        kind="path",
+        env="SESSIONDEX_QODER_DIR",
+        description="Qoder storage directory (~/.qoder-cn)",
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="providers.opencode",
+        section="providers",
+        field="opencode",
+        kind="path",
+        env="SESSIONDEX_OPENCODE_DB",
+        native_env="OPENCODE_DB",
+        description="OpenCode SQLite database path",
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="providers.antigravity",
+        section="providers",
+        field="antigravity",
+        kind="path",
+        env="SESSIONDEX_ANTIGRAVITY_DIR",
+        description="Antigravity (agy) storage directory (~/.gemini/antigravity-cli)",
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="providers.copilot",
+        section="providers",
+        field="copilot",
+        kind="path",
+        env="SESSIONDEX_COPILOT_DIR",
+        native_env="COPILOT_HOME",
+        description="Copilot CLI / VS Code Copilot storage root (~/.copilot)",
+        restart_required=True,
+    ),
+)
+
+CONFIG_SCHEMA_MAP: dict[str, ConfigKeySpec] = {spec.key: spec for spec in CONFIG_SCHEMA}
 
 
 def _home() -> Path:
@@ -48,6 +254,7 @@ class Config:
     web_enabled: bool = True
     config_path: Path | None = None
     cache_miss_threshold: int = 20000
+    autostart: bool = True
 
     def provider_path(self, agent: str) -> Path | None:
         return self.providers.get(agent)
@@ -169,6 +376,13 @@ def default_config_path() -> Path:
     return _default_config_dir(_home()) / "config.toml"
 
 
+def resolve_config_path(config_path: Path | str | None = None) -> Path:
+    """Return the target config.toml path (explicit argument or platform default)."""
+    if config_path:
+        return _expand_path(str(config_path))
+    return default_config_path()
+
+
 def _read_config_file(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
@@ -188,28 +402,15 @@ def _expand_path(raw: str) -> Path:
     return Path(raw).expanduser()
 
 
-def default_provider_paths(
-    config_providers: dict[str, Any] | None = None,
-) -> dict[str, Path]:
-    """Default session-storage locations for each supported agent."""
+def _base_provider_paths() -> dict[str, Path]:
     home = _home()
     isolated = bool(os.environ.get("SESSIONDEX_FAKE_HOME"))
     override = os.environ.get("SESSIONDEX_PROVIDERS_DIR")
     xdg_data = None if (isolated or override) else os.environ.get("XDG_DATA_HOME")
     opencode_base = Path(xdg_data).expanduser() if xdg_data else home / ".local" / "share"
-    paths = {
-        "claude": home / ".claude",
-        "zcode": home / ".zcode" / "cli" / "db" / "db.sqlite",
-        "kimi": home / ".kimi-code",
-        "dsh": home / ".dsh",
-        "qoder": home / ".qoder-cn",
-        "opencode": opencode_base / "opencode" / "opencode.db",
-        "antigravity": home / ".gemini" / "antigravity-cli",
-        "copilot": home / ".copilot",
-    }
     if override:  # tests / multi-machine setups: SESSIONDEX_PROVIDERS_DIR=<root>
         root = Path(override).expanduser()
-        paths = {
+        return {
             "claude": root / "claude",
             "zcode": root / "zcode" / "db.sqlite",
             "kimi": root / "kimi",
@@ -219,25 +420,29 @@ def default_provider_paths(
             "antigravity": root / "antigravity",
             "copilot": root / "copilot",
         }
+    return {
+        "claude": home / ".claude",
+        "zcode": home / ".zcode" / "cli" / "db" / "db.sqlite",
+        "kimi": home / ".kimi-code",
+        "dsh": home / ".dsh",
+        "qoder": home / ".qoder-cn",
+        "opencode": opencode_base / "opencode" / "opencode.db",
+        "antigravity": home / ".gemini" / "antigravity-cli",
+        "copilot": home / ".copilot",
+    }
+
+
+def default_provider_paths(
+    config_providers: dict[str, Any] | None = None,
+) -> dict[str, Path]:
+    """Default session-storage locations for each supported agent."""
+    isolated = bool(os.environ.get("SESSIONDEX_FAKE_HOME"))
+    override = os.environ.get("SESSIONDEX_PROVIDERS_DIR")
+    paths = _base_provider_paths()
     resolved: dict[str, Path] = {}
-    env_names = {
-        "claude": "SESSIONDEX_CLAUDE_DIR",
-        "zcode": "SESSIONDEX_ZCODE_DB",
-        "kimi": "SESSIONDEX_KIMI_DIR",
-        "dsh": "SESSIONDEX_DSH_DIR",
-        "qoder": "SESSIONDEX_QODER_DIR",
-        "opencode": "SESSIONDEX_OPENCODE_DB",
-        "antigravity": "SESSIONDEX_ANTIGRAVITY_DIR",
-        "copilot": "SESSIONDEX_COPILOT_DIR",
-    }
-    native_env = {
-        "claude": "CLAUDE_CONFIG_DIR",
-        "opencode": "OPENCODE_DB",
-        "copilot": "COPILOT_HOME",
-    }
     cfg_map = config_providers if isinstance(config_providers, dict) else {}
     for agent, path in paths.items():
-        env_val = os.environ.get(env_names[agent])
+        env_val = os.environ.get(_PROVIDER_ENV_NAMES[agent])
         if env_val:
             resolved[agent] = Path(env_val).expanduser()
             continue
@@ -245,8 +450,8 @@ def default_provider_paths(
         if isinstance(cfg_val, str) and cfg_val.strip() and not override:
             resolved[agent] = _expand_path(cfg_val.strip())
             continue
-        if agent in native_env and not override and not isolated:
-            nat = os.environ.get(native_env[agent])
+        if agent in _PROVIDER_NATIVE_ENV and not override and not isolated:
+            nat = os.environ.get(_PROVIDER_NATIVE_ENV[agent])
             if nat:
                 resolved[agent] = Path(nat).expanduser()
                 continue
@@ -269,12 +474,14 @@ def _default_cache_dir(home: Path, platform: str | None = None) -> Path:
 def render_default_config(
     *,
     web_enabled: bool = True,
+    autostart: bool = True,
     host: str = "127.0.0.1",
     port: int = 8765,
     scan_interval: int = 300,
 ) -> str:
     """Return a documented starter ``config.toml``."""
     web_val = "true" if web_enabled else "false"
+    autostart_val = "true" if autostart else "false"
     return (
         "# sessiondex configuration\n"
         "# Precedence: CLI flags > SESSIONDEX_* environment variables > this file > defaults\n\n"
@@ -286,6 +493,9 @@ def render_default_config(
         "[web]\n"
         "# Set enabled = false to disable hosting the local Web UI page at /\n"
         f"enabled = {web_val}\n\n"
+        "[service]\n"
+        "# Automatically start the local background service on OS login (systemd / launchd / Windows)\n"
+        f"autostart = {autostart_val}\n\n"
         "[stats]\n"
         "# Fresh (uncached + cache-write) prompt tokens threshold to flag a large cache miss\n"
         "large_cache_miss_tokens = 20000\n\n"
@@ -308,19 +518,21 @@ def write_default_config(
     path: Path | str | None = None,
     *,
     web_enabled: bool = True,
+    autostart: bool = True,
     host: str = "127.0.0.1",
     port: int = 8765,
     scan_interval: int = 300,
     overwrite: bool = False,
 ) -> Path:
     """Create a starter ``config.toml`` at *path* (or the platform default)."""
-    target = Path(path).expanduser() if path else default_config_path()
+    target = resolve_config_path(path)
     if target.exists() and not overwrite:
         raise FileExistsError(f"config file already exists: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
         render_default_config(
             web_enabled=web_enabled,
+            autostart=autostart,
             host=host,
             port=port,
             scan_interval=scan_interval,
@@ -330,11 +542,27 @@ def write_default_config(
     return target
 
 
+def _extract_autostart_raw(
+    service_sec: dict[str, Any],
+    server_sec: dict[str, Any],
+    file_cfg: dict[str, Any],
+) -> tuple[Any, bool]:
+    if "autostart" in service_sec:
+        return service_sec.get("autostart"), True
+    if "autostart" in server_sec:
+        return server_sec.get("autostart"), True
+    auto_sec = file_cfg.get("autostart")
+    if isinstance(auto_sec, dict) and "enabled" in auto_sec:
+        return auto_sec.get("enabled"), True
+    return None, False
+
+
 def load_config(config_path: Path | str | None = None) -> Config:
-    cfg_path = Path(config_path).expanduser() if config_path else default_config_path()
+    cfg_path = resolve_config_path(config_path)
     file_cfg = _read_config_file(cfg_path)
     server_sec = file_cfg.get("server") if isinstance(file_cfg.get("server"), dict) else {}
     web_sec = file_cfg.get("web") if isinstance(file_cfg.get("web"), dict) else {}
+    service_sec = file_cfg.get("service") if isinstance(file_cfg.get("service"), dict) else {}
     stats_sec = file_cfg.get("stats") if isinstance(file_cfg.get("stats"), dict) else {}
     index_sec = file_cfg.get("index") if isinstance(file_cfg.get("index"), dict) else {}
     providers_sec = (
@@ -382,6 +610,15 @@ def load_config(config_path: Path | str | None = None) -> Config:
     env_web = os.environ.get("SESSIONDEX_WEB")
     web_enabled = _parse_bool(env_web, web_from_file) if env_web else web_from_file
 
+    cfg_auto_raw, _ = _extract_autostart_raw(service_sec, server_sec, file_cfg)
+    autostart_from_file = _parse_bool(cfg_auto_raw, True)
+    env_autostart = os.environ.get("SESSIONDEX_AUTOSTART")
+    autostart = (
+        _parse_bool(env_autostart, autostart_from_file)
+        if env_autostart
+        else autostart_from_file
+    )
+
     cfg_cm_thr = stats_sec.get("large_cache_miss_tokens")
     default_cm_thr = (
         str(cfg_cm_thr)
@@ -401,4 +638,508 @@ def load_config(config_path: Path | str | None = None) -> Config:
         web_enabled=web_enabled,
         config_path=cfg_path if cfg_path.is_file() else None,
         cache_miss_threshold=cache_miss_threshold,
+        autostart=autostart,
     )
+
+
+# -- Git-style single-key config inspection & comment-preserving TOML editor --
+
+
+def get_key_spec(key: str) -> ConfigKeySpec:
+    """Resolve a dotted config key to its schema spec or raise KeyError."""
+    norm = key.strip()
+    spec = CONFIG_SCHEMA_MAP.get(norm)
+    if spec is None:
+        valid = ", ".join(s.key for s in CONFIG_SCHEMA)
+        raise KeyError(f"unknown config key {key!r}. Valid keys: {valid}")
+    return spec
+
+
+def coerce_config_value(key: str, raw: Any) -> Any:
+    """Validate and coerce *raw* to the typed value for *key*.
+
+    Returns ``None`` for nullable keys (e.g. ``server.token``) when given ``None``
+    or an empty string so callers can cleanly unset them.
+    """
+    spec = get_key_spec(key)
+    if spec.kind == "bool":
+        if isinstance(raw, str) and not raw.strip():
+            raise ValueError(f"{spec.key} requires a boolean value (true/false)")
+        return _parse_bool(raw, True)
+    if spec.kind == "int":
+        if isinstance(raw, bool):
+            raise ValueError(f"{spec.key} requires an integer, got boolean {raw!r}")
+        try:
+            if isinstance(raw, int):
+                val = raw
+            else:
+                s = str(raw).strip()
+                if not re.fullmatch(r"[+-]?\d+", s):
+                    raise ValueError
+                val = int(s)
+        except (ValueError, TypeError):
+            raise ValueError(f"{spec.key} requires an integer value, got {raw!r}") from None
+        if spec.min_value is not None and val < spec.min_value:
+            raise ValueError(f"{spec.key} must be >= {spec.min_value}, got {val}")
+        if spec.max_value is not None and val > spec.max_value:
+            raise ValueError(f"{spec.key} must be <= {spec.max_value}, got {val}")
+        return val
+    if spec.kind in ("str", "path"):
+        if raw is None:
+            if spec.nullable:
+                return None
+            raise ValueError(f"{spec.key} cannot be empty")
+        s = str(raw).strip()
+        if not s:
+            if spec.nullable:
+                return None
+            raise ValueError(f"{spec.key} cannot be empty")
+        return s
+    raise ValueError(f"unsupported config kind {spec.kind!r}")
+
+
+def format_scalar(value: Any, *, kind: str | None = None) -> str:
+    """Format a resolved config value as a clean git-config style scalar string."""
+    if value is None:
+        return ""
+    if kind == "bool" or isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _format_toml_value(value: Any, kind: str) -> str:
+    if kind == "bool":
+        return "true" if bool(value) else "false"
+    if kind == "int":
+        return str(int(value))
+    # JSON string escaping is valid TOML basic string escaping (handles Windows backslashes safely)
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _split_inline_comment(rhs: str) -> tuple[str, str]:
+    """Split a TOML value line's RHS into (value_part, trailing_comment_with_ws)."""
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(rhs):
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_quote == '"':
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+            elif ch == "#":
+                # Keep preceding whitespace with the comment
+                ws_start = idx
+                while ws_start > 0 and rhs[ws_start - 1] in (" ", "\t"):
+                    ws_start -= 1
+                return rhs[:ws_start], rhs[ws_start:]
+    return rhs.rstrip(), ""
+
+
+_SECTION_HEADER_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
+_KEY_ASSIGN_RE = re.compile(r'^(\s*)(?:"([^"]+)"|\'([^\']+)\'|([A-Za-z0-9_-]+))(\s*=\s*)(.*)$')
+
+
+def _parse_section_name(line: str) -> str | None:
+    m = _SECTION_HEADER_RE.match(line)
+    if not m:
+        return None
+    parts = [p.strip().strip('"').strip("'") for p in m.group(1).split(".")]
+    return ".".join(parts)
+
+
+def _match_key_line(line: str, field: str) -> re.Match[str] | None:
+    m = _KEY_ASSIGN_RE.match(line)
+    if not m:
+        return None
+    found = m.group(2) or m.group(3) or m.group(4)
+    return m if found == field else None
+
+
+def _edit_toml_key(
+    text: str,
+    section: str,
+    field: str,
+    formatted_val: str | None,
+) -> tuple[str, bool]:
+    """Set (or remove when *formatted_val* is ``None``) ``[section] field`` in TOML text.
+
+    Preserves unrelated sections, ordering, and comments.
+    Returns ``(new_text, changed_or_existed)``.
+    """
+    lines = text.splitlines()
+    sec_start: int | None = None
+    sec_end = len(lines)
+    current_sec: str | None = None
+
+    for idx, line in enumerate(lines):
+        parsed_sec = _parse_section_name(line)
+        if parsed_sec is not None:
+            if current_sec == section:
+                sec_end = idx
+                break
+            current_sec = parsed_sec
+            if parsed_sec == section:
+                sec_start = idx
+
+    if formatted_val is None:
+        # UNSET: remove active assignment lines for `field` inside `[section]`
+        if sec_start is None:
+            return text, False
+        removed = False
+        new_lines: list[str] = []
+        for idx, line in enumerate(lines):
+            if sec_start < idx < sec_end and _match_key_line(line, field):
+                removed = True
+                continue
+            new_lines.append(line)
+        if not removed:
+            return text, False
+        out = "\n".join(new_lines)
+        return (out + "\n") if (out and not out.endswith("\n")) else out, True
+
+    # SET: update existing line in-place or insert inside [section] (or append new [section])
+    if sec_start is not None:
+        for idx in range(sec_start + 1, sec_end):
+            m = _match_key_line(lines[idx], field)
+            if m is not None:
+                indent = m.group(1)
+                _, comment = _split_inline_comment(m.group(6))
+                lines[idx] = f"{indent}{field} = {formatted_val}{comment}"
+                return "\n".join(lines) + "\n", True
+        # Insert before trailing blank lines of the section
+        insert_at = sec_end
+        while insert_at > sec_start + 1 and not lines[insert_at - 1].strip():
+            insert_at -= 1
+        lines.insert(insert_at, f"{field} = {formatted_val}")
+        return "\n".join(lines) + "\n", True
+
+    # Section doesn't exist yet — append cleanly
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if lines:
+        lines.append("")
+    lines.append(f"[{section}]")
+    lines.append(f"{field} = {formatted_val}")
+    return "\n".join(lines) + "\n", True
+
+
+def _write_toml_atomic(path: Path, text: str, *, restrict_perms: bool = False) -> None:
+    # Validate round-trip before touching disk
+    _loads_toml(text)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    if restrict_perms and os.name != "nt":
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+    tmp.replace(path)
+
+
+def inspect_config(
+    config_path: Path | str | None = None,
+    *,
+    include_secrets: bool = False,
+) -> dict[str, Any]:
+    """Return full resolved config with per-key defaults, file values, and origin sources."""
+    cfg_path = resolve_config_path(config_path)
+    exists = cfg_path.is_file()
+    file_cfg = _read_config_file(cfg_path)
+    cfg = load_config(cfg_path)
+
+    server_sec = file_cfg.get("server") if isinstance(file_cfg.get("server"), dict) else {}
+    web_sec = file_cfg.get("web") if isinstance(file_cfg.get("web"), dict) else {}
+    service_sec = file_cfg.get("service") if isinstance(file_cfg.get("service"), dict) else {}
+    stats_sec = file_cfg.get("stats") if isinstance(file_cfg.get("stats"), dict) else {}
+    index_sec = file_cfg.get("index") if isinstance(file_cfg.get("index"), dict) else {}
+    providers_sec = (
+        file_cfg.get("providers") if isinstance(file_cfg.get("providers"), dict) else {}
+    )
+
+    file_origin = f"file:{cfg_path}"
+    default_cache = _default_cache_dir(_home())
+    default_index = cfg.cache_dir / "index.sqlite"
+    base_providers = _base_provider_paths()
+    override_dir = os.environ.get("SESSIONDEX_PROVIDERS_DIR")
+    isolated = bool(os.environ.get("SESSIONDEX_FAKE_HOME"))
+
+    def _entry(
+        key: str,
+        value: Any,
+        default: Any,
+        file_value: Any,
+        source: str,
+    ) -> dict[str, Any]:
+        spec = CONFIG_SCHEMA_MAP[key]
+        display_val = value
+        display_file = file_value
+        if spec.sensitive and not include_secrets:
+            display_val = "********" if value else None
+            display_file = "********" if file_value else None
+        return {
+            "key": spec.key,
+            "section": spec.section,
+            "field": spec.field,
+            "type": spec.kind,
+            "value": display_val,
+            "default": default,
+            "file_value": display_file,
+            "source": source,
+            "env": spec.env,
+            "native_env": spec.native_env,
+            "description": spec.description,
+            "sensitive": spec.sensitive,
+            "nullable": spec.nullable,
+            "min_value": spec.min_value,
+            "max_value": spec.max_value,
+            "restart_required": spec.restart_required,
+        }
+
+    entries: list[dict[str, Any]] = []
+
+    # server.host
+    f_host = server_sec.get("host") if isinstance(server_sec.get("host"), str) and server_sec.get("host").strip() else None
+    s_host = "env:SESSIONDEX_HOST" if os.environ.get("SESSIONDEX_HOST") else (file_origin if f_host is not None else "default")
+    entries.append(_entry("server.host", cfg.host, "127.0.0.1", f_host, s_host))
+
+    # server.port
+    raw_port = server_sec.get("port")
+    f_port = raw_port if isinstance(raw_port, int) and not isinstance(raw_port, bool) else None
+    s_port = "env:SESSIONDEX_PORT" if os.environ.get("SESSIONDEX_PORT") else (file_origin if f_port is not None else "default")
+    entries.append(_entry("server.port", cfg.port, 8765, f_port, s_port))
+
+    # server.scan_interval
+    raw_iv = server_sec.get("scan_interval")
+    f_iv = raw_iv if isinstance(raw_iv, int) and not isinstance(raw_iv, bool) else None
+    s_iv = "env:SESSIONDEX_SCAN_INTERVAL" if os.environ.get("SESSIONDEX_SCAN_INTERVAL") else (file_origin if f_iv is not None else "default")
+    entries.append(_entry("server.scan_interval", cfg.scan_interval, 300, f_iv, s_iv))
+
+    # server.token
+    raw_tok = server_sec.get("token")
+    f_tok = raw_tok.strip() if isinstance(raw_tok, str) and raw_tok.strip() else None
+    s_tok = "env:SESSIONDEX_TOKEN" if os.environ.get("SESSIONDEX_TOKEN") else (file_origin if f_tok is not None else "default")
+    entries.append(_entry("server.token", cfg.token, None, f_tok, s_tok))
+
+    # web.enabled
+    has_f_web = "enabled" in web_sec or "web" in server_sec
+    f_web = _parse_bool(web_sec.get("enabled") if "enabled" in web_sec else server_sec.get("web"), True) if has_f_web else None
+    s_web = "env:SESSIONDEX_WEB" if os.environ.get("SESSIONDEX_WEB") else (file_origin if has_f_web else "default")
+    entries.append(_entry("web.enabled", cfg.web_enabled, True, f_web, s_web))
+
+    # service.autostart
+    raw_auto, has_f_auto = _extract_autostart_raw(service_sec, server_sec, file_cfg)
+    f_auto = _parse_bool(raw_auto, True) if has_f_auto else None
+    s_auto = "env:SESSIONDEX_AUTOSTART" if os.environ.get("SESSIONDEX_AUTOSTART") else (file_origin if has_f_auto else "default")
+    entries.append(_entry("service.autostart", cfg.autostart, True, f_auto, s_auto))
+
+    # stats.large_cache_miss_tokens
+    raw_cm = stats_sec.get("large_cache_miss_tokens")
+    f_cm = raw_cm if isinstance(raw_cm, int) and not isinstance(raw_cm, bool) else None
+    s_cm = "env:SESSIONDEX_CACHE_MISS_THRESHOLD" if os.environ.get("SESSIONDEX_CACHE_MISS_THRESHOLD") else (file_origin if f_cm is not None else "default")
+    entries.append(_entry("stats.large_cache_miss_tokens", cfg.cache_miss_threshold, 20000, f_cm, s_cm))
+
+    # index.cache_dir
+    raw_cd = index_sec.get("cache_dir")
+    f_cd = raw_cd.strip() if isinstance(raw_cd, str) and raw_cd.strip() else None
+    s_cd = "env:SESSIONDEX_CACHE_DIR" if os.environ.get("SESSIONDEX_CACHE_DIR") else (file_origin if f_cd is not None else "default")
+    entries.append(_entry("index.cache_dir", str(cfg.cache_dir), str(default_cache), f_cd, s_cd))
+
+    # index.path
+    raw_ip = index_sec.get("path")
+    f_ip = raw_ip.strip() if isinstance(raw_ip, str) and raw_ip.strip() else None
+    s_ip = "env:SESSIONDEX_INDEX" if os.environ.get("SESSIONDEX_INDEX") else (file_origin if f_ip is not None else "default")
+    entries.append(_entry("index.path", str(cfg.index_path), str(default_index), f_ip, s_ip))
+
+    # providers.*
+    for agent, env_name in _PROVIDER_ENV_NAMES.items():
+        key = f"providers.{agent}"
+        raw_p = providers_sec.get(agent)
+        f_p = raw_p.strip() if isinstance(raw_p, str) and raw_p.strip() else None
+        nat_env = _PROVIDER_NATIVE_ENV.get(agent)
+        if os.environ.get(env_name):
+            src = f"env:{env_name}"
+        elif override_dir:
+            src = "env:SESSIONDEX_PROVIDERS_DIR"
+        elif f_p is not None:
+            src = file_origin
+        elif nat_env and not isolated and os.environ.get(nat_env):
+            src = f"env:{nat_env}"
+        else:
+            src = "default"
+        entries.append(
+            _entry(key, str(cfg.providers[agent]), str(base_providers[agent]), f_p, src)
+        )
+
+    return {
+        "config_path": str(cfg_path),
+        "config_exists": exists,
+        "server": {
+            "host": cfg.host,
+            "port": cfg.port,
+            "scan_interval": cfg.scan_interval,
+            "token_set": bool(cfg.token),
+        },
+        "web": {
+            "enabled": cfg.web_enabled,
+        },
+        "service": {
+            "autostart": cfg.autostart,
+        },
+        "stats": {
+            "large_cache_miss_tokens": cfg.cache_miss_threshold,
+        },
+        "index": {
+            "cache_dir": str(cfg.cache_dir),
+            "path": str(cfg.index_path),
+        },
+        "providers": {k: str(v) for k, v in cfg.providers.items()},
+        "entries": entries,
+    }
+
+
+def get_config_entry(
+    key: str,
+    *,
+    config_path: Path | str | None = None,
+    include_secrets: bool = True,
+) -> dict[str, Any]:
+    """Return metadata, resolved value, and source for a single config *key*."""
+    spec = get_key_spec(key)
+    info = inspect_config(config_path, include_secrets=include_secrets)
+    for entry in info["entries"]:
+        if entry["key"] == spec.key:
+            return entry
+    raise KeyError(spec.key)  # pragma: no cover
+
+
+def update_config_values(
+    updates: dict[str, Any] | None = None,
+    unset: list[str] | None = None,
+    *,
+    config_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Atomically set and/or unset one or more keys in ``config.toml``.
+
+    All keys and values are validated before touching the file on disk.
+    """
+    updates = dict(updates or {})
+    unset_list = list(unset or [])
+
+    # 1. Validate everything upfront
+    validated_sets: list[tuple[ConfigKeySpec, Any]] = []
+    validated_unsets: list[ConfigKeySpec] = []
+
+    for raw_k in unset_list:
+        validated_unsets.append(get_key_spec(raw_k))
+
+    for raw_k, raw_v in updates.items():
+        spec = get_key_spec(raw_k)
+        coerced = coerce_config_value(spec.key, raw_v)
+        if coerced is None and spec.nullable:
+            validated_unsets.append(spec)
+        else:
+            validated_sets.append((spec, coerced))
+
+    target = resolve_config_path(config_path)
+    text = target.read_text(encoding="utf-8-sig") if target.is_file() else ""
+    if text:
+        # Ensure existing file parses before mutating it
+        _read_config_file(target)
+
+    updated_keys: list[str] = []
+    unset_keys: list[str] = []
+    existed_map: dict[str, bool] = {}
+
+    for spec in validated_unsets:
+        text, existed = _edit_toml_key(text, spec.section, spec.field, None)
+        existed_map[spec.key] = existed
+        # Also remove legacy aliases if unsetting web.enabled / service.autostart
+        if spec.key == "web.enabled":
+            text, ex2 = _edit_toml_key(text, "server", "web", None)
+            existed_map[spec.key] = existed or ex2
+        elif spec.key == "service.autostart":
+            text, ex2 = _edit_toml_key(text, "server", "autostart", None)
+            text, ex3 = _edit_toml_key(text, "autostart", "enabled", None)
+            existed_map[spec.key] = existed or ex2 or ex3
+        if spec.key not in unset_keys:
+            unset_keys.append(spec.key)
+
+    has_secret_write = False
+    for spec, coerced in validated_sets:
+        fmt_val = _format_toml_value(coerced, spec.kind)
+        text, _ = _edit_toml_key(text, spec.section, spec.field, fmt_val)
+        if spec.key == "server.token":
+            has_secret_write = True
+        updated_keys.append(spec.key)
+
+    # Write file if we set any key or if file already existed and we removed something
+    should_write = bool(validated_sets) or (target.is_file() and any(existed_map.values()))
+    if should_write:
+        _write_toml_atomic(target, text, restrict_perms=has_secret_write)
+
+    fresh = inspect_config(target, include_secrets=False)
+    changed_specs = [spec for spec, _ in validated_sets] + validated_unsets
+    restart_required = any(spec.restart_required for spec in changed_specs)
+    autostart_touched = any(spec.key == "service.autostart" for spec in changed_specs)
+
+    return {
+        "config_path": str(target),
+        "updated": updated_keys,
+        "unset": unset_keys,
+        "existed": existed_map,
+        "restart_required": restart_required,
+        "autostart_touched": autostart_touched,
+        "config": fresh,
+    }
+
+
+def set_config_value(
+    key: str,
+    raw_value: Any,
+    *,
+    config_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Set a single dotted config *key* in ``config.toml`` (git-config style)."""
+    spec = get_key_spec(key)
+    before = get_config_entry(spec.key, config_path=config_path, include_secrets=False)
+    res = update_config_values({spec.key: raw_value}, config_path=config_path)
+    after = get_config_entry(spec.key, config_path=config_path, include_secrets=False)
+    return {
+        "key": spec.key,
+        "previous_value": before["value"],
+        "value": after["value"],
+        "file_value": after["file_value"],
+        "source": after["source"],
+        "env_override": after["source"].startswith("env:"),
+        "config_path": res["config_path"],
+        "restart_required": spec.restart_required,
+        "autostart_touched": spec.key == "service.autostart",
+    }
+
+
+def unset_config_value(
+    key: str,
+    *,
+    config_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Unset (remove) a single dotted config *key* from ``config.toml``."""
+    spec = get_key_spec(key)
+    before = get_config_entry(spec.key, config_path=config_path, include_secrets=False)
+    res = update_config_values(unset=[spec.key], config_path=config_path)
+    after = get_config_entry(spec.key, config_path=config_path, include_secrets=False)
+    return {
+        "key": spec.key,
+        "existed": bool(res["existed"].get(spec.key, False)),
+        "previous_value": before["value"],
+        "value": after["value"],
+        "source": after["source"],
+        "config_path": res["config_path"],
+        "restart_required": spec.restart_required,
+        "autostart_touched": spec.key == "service.autostart",
+    }

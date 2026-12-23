@@ -9,7 +9,7 @@ import json
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional
 
-from . import __version__, exporter, reader, search as search_mod
+from . import __version__, daemon, exporter, reader, search as search_mod, service
 from .config import Config, load_config
 from .index import Index
 from .scanner import scan
@@ -42,9 +42,14 @@ def build_mcp(cfg: Config | None = None) -> Any:
         version=__version__,
         instructions=(
             "Search, inspect, and export local AI coding-agent session histories "
-            "(claude/zcode/kimi/dsh/qoder/opencode/antigravity/copilot). Search first, then "
-            "use export_session (with format='outline' for large sessions, parts= to "
-            "pick specific fields, or output_path= to write transcripts directly to disk) "
+            "(claude/zcode/kimi/dsh/qoder/opencode/antigravity/copilot). "
+            "sessiondex runs a local background service (REST API, Web UI, periodic auto-scan; "
+            "OS login autostart is enabled by default via `service.autostart=true` and can be "
+            "disabled in config). If autostart is disabled or the local service is not running, "
+            "call `ensure_service` (or run `sessiondex service ensure`) FIRST before relying on "
+            "HTTP endpoints, the Web UI, or background scanning. "
+            "Search first, then use export_session (with format='outline' for large sessions, "
+            "parts= to pick specific fields, or output_path= to write transcripts directly to disk) "
             "or get_session_messages for targeted slices."
         ),
     )
@@ -56,6 +61,17 @@ def build_mcp(cfg: Config | None = None) -> Any:
             yield idx
         finally:
             idx.close()
+
+    def _maybe_add_service_hint(idx: Index, result: dict[str, Any]) -> None:
+        if result.get("total", 0) == 0 and daemon.read_server_state(cfg) is None:
+            st = idx.stats()
+            if st.get("sessions", 0) == 0:
+                result["service_running"] = False
+                result["service_hint"] = (
+                    "Local sessiondex background service is not running (e.g. service.autostart=false "
+                    "or not started yet) and the index has no sessions. Call ensure_service() "
+                    "(or run `sessiondex service ensure`) and refresh_index() first."
+                )
 
     def _dates(date_from: Optional[str], date_to: Optional[str]):
         return (
@@ -119,6 +135,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
                     limit=max(1, min(limit, 100)),
                     offset=max(0, offset),
                 )
+                _maybe_add_service_hint(idx, result)
         except ValueError as exc:
             return json.dumps({"error": str(exc)})
         return json.dumps(result, ensure_ascii=False)
@@ -164,6 +181,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
                     limit=max(1, min(limit, 100)),
                     offset=max(0, offset),
                 )
+                _maybe_add_service_hint(idx, result)
         except ValueError as exc:
             return json.dumps({"error": str(exc)})
         return json.dumps(result, ensure_ascii=False)
@@ -366,6 +384,27 @@ def build_mcp(cfg: Config | None = None) -> Any:
         with _open_idx() as idx:
             stats = scan(idx, cfg=cfg, full=full, only=_csv(agent), prune=prune)
             return json.dumps(stats.to_dict(), ensure_ascii=False)
+
+    @mcp.tool()
+    def ensure_service(start: bool = True) -> str:
+        """Check or start the local sessiondex background service (HTTP API + Web UI + periodic scan).
+
+        Use this first whenever `service.autostart` is disabled in config or the local
+        service is not running yet (e.g. before opening the Web UI, calling HTTP endpoints,
+        or relying on background scanning).
+        - start=true (default): idempotently starts the local service in the background if
+          stopped, without re-enabling OS login autostart when `service.autostart=false`.
+        - start=false: read-only check returning runtime & OS autostart status.
+        """
+        try:
+            res = service.ensure_service(
+                cfg,
+                start=start,
+                sync_if_enabled=False,
+            )
+        except RuntimeError as exc:
+            return json.dumps({"running": False, "started": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps(res, ensure_ascii=False)
 
     return mcp
 

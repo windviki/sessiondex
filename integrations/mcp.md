@@ -1,6 +1,6 @@
 # Registering sessiondex as a tool in your agents
 
-sessiondex ships an MCP server (`search_sessions`, `list_sessions`,
+sessiondex ships an MCP server (`ensure_service`, `search_sessions`, `list_sessions`,
 `get_session_messages`, `export_session`, `list_agents`, `list_tools`,
 `list_models`, `refresh_index`) with two
 transports:
@@ -184,14 +184,21 @@ Or add the stdio server directly to `~/.gemini/config/mcp_config.json`:
 }
 ```
 
-## HTTP mode & local Web UI (optional, all agents)
+## HTTP mode, autostart & local Web UI (optional, all agents)
 
 ```bash
+sessiondex service ensure   # idempotent: start background service if stopped (useful when autostart is off)
 sessiondex web              # 127.0.0.1:8765: Web UI + REST API + /mcp endpoint
 sessiondex serve --detach   # run in the background (`sessiondex stop` to stop)
-sessiondex serve --no-web   # REST + /mcp only (or set [web] enabled = false in config.toml / SESSIONDEX_WEB=0)
+sessiondex serve --no-web   # REST + /mcp only (or `sessiondex config web.enabled false` / SESSIONDEX_WEB=0)
 curl "http://127.0.0.1:8765/api/search?q=ch011&agent=zcode&date_from=today"
 ```
+
+Login autostart is enabled by default (`service.autostart = true`) and can be turned off
+via `sessiondex config service.autostart false` or `sessiondex service disable`. When
+autostart is off, agents can call the MCP `ensure_service` tool or run
+`sessiondex service ensure` before relying on HTTP endpoints, the Web UI, or periodic
+background indexing.
 
 Set `SESSIONDEX_TOKEN` (or `[server] token` in `config.toml`) to require
 `Authorization: Bearer <token>`.

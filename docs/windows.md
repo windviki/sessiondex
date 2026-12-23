@@ -36,21 +36,31 @@ The index defaults to `%LOCALAPPDATA%\sessiondex\index.sqlite` (or
 `%USERPROFILE%\AppData\Local\sessiondex\index.sqlite` when `LOCALAPPDATA` is
 unset). `SESSIONDEX_CACHE_DIR` and `SESSIONDEX_INDEX` override these locations.
 
-## Local Web UI & configuration (`config.toml`)
+## Local Web UI, git-style `config`, and Windows login autostart
 
 The optional TOML config file defaults to `%APPDATA%\sessiondex\config.toml`
-(override with `SESSIONDEX_CONFIG`):
+(override with `SESSIONDEX_CONFIG` or `-f`):
 
 ```powershell
-& .\.venv\Scripts\sessiondex.exe config --init         # creates config.toml (web.enabled = true)
-& .\.venv\Scripts\sessiondex.exe web --open            # hosts http://127.0.0.1:8765/ and opens browser
-& .\.venv\Scripts\sessiondex.exe serve --detach        # or run detached in the background
-& .\.venv\Scripts\sessiondex.exe stop                  # stop the background server
+& .\.venv\Scripts\sessiondex.exe config --init                 # creates config.toml & registers Windows login autostart
+& .\.venv\Scripts\sessiondex.exe config --list --show-origin   # print all resolved settings with origin
+& .\.venv\Scripts\sessiondex.exe config service.autostart false # disable & remove autostart entry
+& .\.venv\Scripts\sessiondex.exe service status                # inspect server + autostart status
+& .\.venv\Scripts\sessiondex.exe service ensure                # idempotent on-demand start (when autostart is off)
+& .\.venv\Scripts\sessiondex.exe web --open                    # hosts http://127.0.0.1:8765/ and opens browser
+& .\.venv\Scripts\sessiondex.exe stop                          # stop the background server
 ```
 
-Set `[web] enabled = false` in `config.toml` (or run `config --init --no-web`,
-set `$env:SESSIONDEX_WEB = "0"`, or pass `--no-web`) to disable hosting the Web UI
-while keeping the REST API and MCP endpoint active.
+By default (`service.autostart = true`), Windows autostart registers a user-level
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry (`sessiondex`) using
+`pythonw.exe` when present so no console window flashes on login (falling back to
+`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\sessiondex.cmd` if registry
+access is restricted). Disable anytime with `sessiondex config service.autostart false`,
+`sessiondex service disable`, `$env:SESSIONDEX_AUTOSTART = "0"`, or the Web UI Settings panel.
+
+Set `[web] enabled = false` (or run `sessiondex config web.enabled false`,
+`config --init --no-web`, set `$env:SESSIONDEX_WEB = "0"`, or pass `--no-web`)
+to disable hosting the Web UI while keeping the REST API and MCP endpoint active.
 
 ## Agent storage discovered on Windows
 

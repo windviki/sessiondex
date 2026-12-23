@@ -11,6 +11,7 @@ in ``config.toml``, ``SESSIONDEX_WEB=0``, or ``sessiondex serve --no-web``.
 from __future__ import annotations
 
 import hmac
+import os
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
@@ -21,8 +22,14 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse
 
-from . import __version__, exporter, reader, search as search_mod
-from .config import Config, load_config
+from . import __version__, exporter, reader, search as search_mod, service
+from .config import (
+    Config,
+    default_config_path,
+    inspect_config,
+    load_config,
+    update_config_values,
+)
 from .index import Index
 from .scanner import scan
 
@@ -132,6 +139,36 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
     idx_lock = threading.Lock()
     stop_event = threading.Event()
     state = {"last_scan": None, "scanning": False}
+    live = {
+        "cache_miss_threshold": cfg.cache_miss_threshold,
+        "autostart": cfg.autostart,
+    }
+
+    def _cfg_file_target() -> Path:
+        return cfg.config_path or default_config_path()
+
+    def _can_sync_service() -> bool:
+        if os.environ.get("SESSIONDEX_NO_SERVICE_SYNC"):
+            return False
+        if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("SESSIONDEX_FAKE_HOME"):
+            return False
+        return True
+
+    def _config_payload() -> dict:
+        target = _cfg_file_target()
+        info = inspect_config(target, include_secrets=False)
+        eff_cfg = load_config(target) if target.is_file() else cfg
+        info["service_status"] = service.autostart_status(eff_cfg)
+        info["runtime"] = {
+            "host": cfg.host,
+            "port": cfg.port,
+            "web_enabled": cfg.web_enabled,
+            "scan_interval": cfg.scan_interval,
+            "auth_required": bool(cfg.token),
+            "cache_miss_threshold": live["cache_miss_threshold"],
+            "autostart": live["autostart"],
+        }
+        return info
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -218,7 +255,100 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         st["scanning"] = state["scanning"]
         st["web_enabled"] = cfg.web_enabled
         st["auth_required"] = bool(cfg.token)
+        st["autostart_enabled"] = live["autostart"]
         return st
+
+    @app.get("/api/config")
+    def get_config() -> dict:
+        try:
+            return _config_payload()
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    @app.put("/api/config")
+    def put_config(request: Request, body: dict) -> dict:
+        if not _valid_origin(request):
+            raise HTTPException(403, "cross-origin request rejected")
+        if not isinstance(body, dict):
+            raise HTTPException(422, "body must be a JSON object")
+        updates: dict = {}
+        unset_keys: list[str] = []
+        if "key" in body:
+            k = body.get("key")
+            if not isinstance(k, str) or not k.strip():
+                raise HTTPException(422, "key must be a non-empty string")
+            if body.get("unset"):
+                unset_keys.append(k)
+            elif "value" in body:
+                updates[k] = body["value"]
+            else:
+                raise HTTPException(422, "provide 'value' or 'unset': true with 'key'")
+        if "updates" in body and body["updates"] is not None:
+            if not isinstance(body["updates"], dict):
+                raise HTTPException(422, "'updates' must be a JSON object")
+            updates.update(body["updates"])
+        if "unset" in body and isinstance(body["unset"], list):
+            for k in body["unset"]:
+                if not isinstance(k, str) or not k.strip():
+                    raise HTTPException(422, "'unset' items must be non-empty strings")
+                unset_keys.append(k)
+        if not updates and not unset_keys:
+            raise HTTPException(422, "no config updates or unset keys provided")
+
+        target = _cfg_file_target()
+        try:
+            res = update_config_values(updates=updates, unset=unset_keys, config_path=target)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from None
+
+        fresh_cfg = load_config(target)
+        live["cache_miss_threshold"] = fresh_cfg.cache_miss_threshold
+        live["autostart"] = fresh_cfg.autostart
+
+        sync_res = None
+        if res["autostart_touched"] and _can_sync_service():
+            # Never pass stop=True from the live HTTP handler so we don't kill ourselves mid-response
+            sync_res = service.sync_autostart(fresh_cfg, start=False, stop=False)
+
+        payload = _config_payload()
+        return {
+            "config_path": res["config_path"],
+            "updated": res["updated"],
+            "unset": res["unset"],
+            "restart_required": res["restart_required"],
+            "autostart_touched": res["autostart_touched"],
+            "service_sync": sync_res,
+            "config": payload,
+        }
+
+    @app.post("/api/service/sync")
+    def sync_service_endpoint(request: Request, body: Optional[dict] = None) -> dict:
+        if not _valid_origin(request):
+            raise HTTPException(403, "cross-origin request rejected")
+        target = _cfg_file_target()
+        if isinstance(body, dict) and "autostart" in body:
+            try:
+                update_config_values(
+                    updates={"service.autostart": body["autostart"]},
+                    config_path=target,
+                )
+            except (KeyError, ValueError) as exc:
+                raise HTTPException(422, str(exc)) from None
+        fresh_cfg = load_config(target) if target.is_file() else cfg
+        live["autostart"] = fresh_cfg.autostart
+        sync_res = (
+            service.sync_autostart(fresh_cfg, start=False, stop=False)
+            if _can_sync_service()
+            else {
+                **service.autostart_status(fresh_cfg),
+                "action": "skipped",
+                "note": "service sync disabled in test environment",
+            }
+        )
+        return {
+            "service_sync": sync_res,
+            "config": _config_payload(),
+        }
 
     @app.post("/api/scan")
     def trigger_scan(request: Request, full: bool = False, prune: bool = False) -> dict:
@@ -385,7 +515,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                 idx, None, agents=[row["agent"]], session_id=row["session_id"], limit=1
             )
             stats = idx.session_usage_breakdown(
-                int(row["id"]), cache_miss_threshold=cfg.cache_miss_threshold
+                int(row["id"]), cache_miss_threshold=live["cache_miss_threshold"]
             )
         detail = dict(row)
         detail.pop("id", None)
@@ -408,7 +538,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                 raise HTTPException(404, "session not found")
             stats = idx.session_usage_breakdown(
                 int(row["id"]),
-                cache_miss_threshold=cfg.cache_miss_threshold if threshold is None else threshold,
+                cache_miss_threshold=live["cache_miss_threshold"] if threshold is None else threshold,
             )
         return {
             "agent": row["agent"],

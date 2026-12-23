@@ -77,23 +77,46 @@ sessiondex web        # local Web UI + REST API + MCP at http://127.0.0.1:8765/
 sessiondex serve -d   # or run detached in the background (`sessiondex stop` to stop)
 ```
 
-### Local Web UI & configuration (`config.toml`)
+### Local Web UI, git-style `config`, and cross-platform autostart service
 
 `sessiondex web` / `sessiondex serve` hosts a zero-build, offline-ready single-page
 Web UI at `http://127.0.0.1:8765/` (also compatible with code-server `/proxy/<port>/`)
 for fast human search, workspace/project browsing, turn-outline navigation, diff-highlighted
-tool inspection, activity heatmaps, keyword clouds, and one-click session export across
-all 8 agents.
+tool inspection, activity heatmaps, keyword clouds, in-app Settings (`,`), and one-click
+session export across all 8 agents.
 
-Hosting the Web UI is **optional** and controlled via a TOML config file
+Configuration lives in a TOML file
 (`~/.config/sessiondex/config.toml` on macOS/Linux, `%APPDATA%\sessiondex\config.toml` on
-Windows; override with `SESSIONDEX_CONFIG`):
+Windows; override with `SESSIONDEX_CONFIG` or `-f/--file`). Print or read/write individual
+settings in `git config` style (or edit them from the Web UI **Settings** dialog):
 
 ```bash
-sessiondex config --init            # create starter config.toml (web.enabled = true)
-sessiondex config --init --no-web   # create config.toml with Web UI hosting disabled
-sessiondex serve --no-web           # or disable per-run (or set SESSIONDEX_WEB=0)
-sessiondex status                   # inspect index stats and running server URL
+sessiondex config                           # print full resolved config table & sources
+sessiondex config --list --show-origin      # flat key=value list with default/file/env origin
+sessiondex config web.enabled               # read a single setting (also: --get <key>)
+sessiondex config server.port 9000          # write a single setting to config.toml
+sessiondex config service.autostart false   # turn off OS login autostart & uninstall service
+sessiondex config --unset server.port       # revert a setting back to default
+sessiondex config --init [--no-web] [--no-autostart]
+```
+
+**Cross-platform login autostart & agent on-demand start:**
+- OS login autostart (`systemd --user` / XDG autostart on Linux, `launchd` LaunchAgent on
+  macOS, Registry `HKCU\...\Run` / Startup folder on Windows) is **enabled by default**
+  (`service.autostart = true`) and registered automatically by `sessiondex config --init`,
+  `sessiondex service install/enable`, or `sessiondex serve -d` / `web -d`.
+- Turn autostart off anytime via `sessiondex config service.autostart false`,
+  `sessiondex service disable`, `SESSIONDEX_AUTOSTART=0`, or the Web UI Settings panel.
+- When autostart is disabled or the service is not running yet, agents and scripts can
+  idempotently start it on demand via **`sessiondex service ensure`** (or MCP tool
+  **`ensure_service`**) without re-enabling OS login autostart:
+
+```bash
+sessiondex service status                   # inspect running server + OS autostart registration
+sessiondex service ensure                   # idempotent: start background service if stopped
+sessiondex service install / uninstall      # register or remove OS login autostart
+sessiondex service enable / disable         # toggle service.autostart in config.toml + sync OS
+sessiondex service start / stop / restart
 ```
 
 Precedence: CLI flags > `SESSIONDEX_*` environment variables > `config.toml` > defaults.
@@ -176,23 +199,26 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
   by `sessiondex web` or `sessiondex serve` (opt-out via `[web] enabled = false`
   in `config.toml`, `SESSIONDEX_WEB=0`, or `--no-web`). Supports all 8 agents,
   workspace grouping, combinable filters, jump-to-match highlighting, turn outline,
-  edit diffs, raw record inspection, insights heatmap/keyword cloud, and direct export.
+  edit diffs, raw record inspection, insights heatmap/keyword cloud, Settings modal (`,`),
+  and direct export.
 - **CLI** — `scan` / `search` / `sessions` / `stats` / `models` / `show` / `export` /
   `status` / `agents` / `tools` / `serve` (`--detach`, `--web/--no-web`) /
-  `web` / `stop` / `config` / `mcp` (all list/search commands
-  take `--json`; `show`/`export`/`stats` accept unambiguous session-id prefixes and
-  `auto` agent resolution; `sessions`/`models`/`stats`/`export` include token,
-  fresh-input, cache-hit, large-cache-miss, subagent-breakdown, and native-cost telemetry).
+  `web` / `stop` / `service` (`status`/`ensure`/`start`/`stop`/`restart`/`install`/`uninstall`/`enable`/`disable`/`sync`) /
+  `config` (`--list`, `--show-origin`, `<key>`, `<key> <value>`, `--unset`, `--init`, `--raw`, `--path`, `--json`) / `mcp`
+  (all list/search commands take `--json`; `show`/`export`/`stats` accept unambiguous
+  session-id prefixes and `auto` agent resolution; `sessions`/`models`/`stats`/`export`
+  include token, fresh-input, cache-hit, large-cache-miss, subagent-breakdown, and native-cost telemetry).
 - **REST API** — FastAPI on `127.0.0.1:8765` (bind/token configurable), live
   OpenAPI docs at `/docs`. Endpoints: `/api/search`, `/api/sessions`,
   `/api/sessions/{agent}/{id}/stats`, `/api/sessions/{agent}/{id}/messages`,
   `/api/sessions/{agent}/{id}/outline`, `/api/sessions/{agent}/{id}/export`,
   `/api/workspaces`, `/api/insights`, `/api/agents`, `/api/tools`, `/api/models`,
-  `/api/scan`, `/api/health`, `/api/messages/read`. Details in [docs/api.md](docs/api.md).
+  `/api/config` (`GET`/`PUT`), `/api/service/sync`, `/api/scan`, `/api/health`,
+  `/api/messages/read`. Details in [docs/api.md](docs/api.md).
 - **MCP server** — stdio (`sessiondex mcp`) or streamable-HTTP (`/mcp` while
-  serving). Tools: `search_sessions`, `list_sessions`, `get_session_messages`,
-  `export_session`, `list_agents`, `list_tools`, `list_models`,
-  `refresh_index`. Registration snippets for all eight agents live in
+  serving). Tools: `ensure_service`, `search_sessions`, `list_sessions`,
+  `get_session_messages`, `export_session`, `list_agents`, `list_tools`,
+  `list_models`, `refresh_index`. Registration snippets for all eight agents live in
   [integrations/mcp.md](integrations/mcp.md).
 - **Agent skill & plugins** — a natural-language → parameter mapping guide
   ([integrations/skills/search-sessions/SKILL.md](integrations/skills/search-sessions/SKILL.md))

@@ -1,4 +1,4 @@
-"""Command-line interface: scan / search / sessions / show / export / models / serve / web / stop / config / status / mcp."""
+"""Command-line interface: scan / search / sessions / show / export / models / serve / web / stop / service / config / status / mcp."""
 from __future__ import annotations
 
 import dataclasses
@@ -16,8 +16,18 @@ from rich.console import Console
 from rich.markup import escape as rich_escape
 from rich.table import Table
 
-from . import __version__, daemon, exporter, reader, search as search_mod
-from .config import default_config_path, load_config, write_default_config
+from . import __version__, daemon, exporter, reader, search as search_mod, service
+from .config import (
+    default_config_path,
+    format_scalar,
+    get_config_entry,
+    inspect_config,
+    load_config,
+    resolve_config_path,
+    set_config_value,
+    unset_config_value,
+    write_default_config,
+)
 from .index import Index
 from .scanner import scan_config
 
@@ -27,6 +37,13 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
+service_app = typer.Typer(
+    name="service",
+    help="Manage the local background service and cross-platform login autostart.",
+    no_args_is_help=True,
+    add_completion=False,
+)
+app.add_typer(service_app, name="service")
 console = Console()
 err = Console(stderr=True)
 
@@ -39,7 +56,7 @@ def _open_index() -> Iterator[Index]:
     if not cfg.index_path.exists():
         err.print(
             f"[yellow]index not found at {rich_escape(str(cfg.index_path))};"
-            " run `sessiondex scan` first[/yellow]"
+            " start the local service with `sessiondex service ensure` or run `sessiondex scan` first[/yellow]"
         )
         raise typer.Exit(1)
     idx = Index(cfg.index_path)
@@ -522,9 +539,9 @@ def export_cmd(
 
 @app.command()
 def status(as_json: bool = typer.Option(False, "--json")) -> None:
-    """Show index statistics, config path, and local HTTP/Web server status."""
+    """Show index statistics, config path, autostart state, and local HTTP/Web server status."""
     cfg = load_config()
-    srv = daemon.server_status(cfg, probe=True)
+    srv = service.service_status(cfg, probe=True)
     with _open_index() as idx:
         st = idx.stats()
         st["last_scan"] = time.strftime(
@@ -534,8 +551,10 @@ def status(as_json: bool = typer.Option(False, "--json")) -> None:
     if as_json:
         st["agents"] = agents_list
         st["server"] = srv
+        st["service"] = srv
         st["config_path"] = str(cfg.config_path) if cfg.config_path else None
         st["web_enabled"] = cfg.web_enabled
+        st["autostart_enabled"] = cfg.autostart
         _print_json(st)
         return
     table = Table(title="sessiondex index")
@@ -570,8 +589,14 @@ def status(as_json: bool = typer.Option(False, "--json")) -> None:
     else:
         cfg_note = "enabled" if cfg.web_enabled else "disabled in config"
         console.print(
-            f"server: [dim]stopped[/dim] (web UI {cfg_note}; start with `sessiondex web` or `sessiondex serve`)"
+            f"server: [dim]stopped[/dim] (web UI {cfg_note}; start with `sessiondex service ensure` or `sessiondex web`)"
         )
+    auto_cfg = "[green]enabled[/green]" if srv["autostart_enabled"] else "[yellow]disabled[/yellow]"
+    auto_inst = "installed" if srv["autostart_installed"] else "not installed"
+    console.print(
+        f"autostart: {auto_cfg} ({rich_escape(srv['backend'])}: {auto_inst};"
+        f" toggle via `sessiondex config service.autostart true|false`)"
+    )
 
 
 @app.command()
@@ -749,6 +774,24 @@ def tools(
         console.print(f"{rich_escape(t['tool']):<30} {t['count']}")
 
 
+def _can_sync_service_implicitly() -> bool:
+    if os.environ.get("SESSIONDEX_NO_SERVICE_SYNC"):
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("SESSIONDEX_FAKE_HOME"):
+        return False
+    return True
+
+
+def _redirect_stdio_to_log(cfg) -> object | None:
+    """Redirect stdout/stderr to server.log when running headless (e.g. pythonw.exe / OS autostart)."""
+    lp = daemon.log_path(cfg)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lp, "a", encoding="utf-8", buffering=1)
+    sys.stdout = fh
+    sys.stderr = fh
+    return fh
+
+
 @app.command()
 def serve(
     host: Optional[str] = typer.Option(None, "--host"),
@@ -759,13 +802,22 @@ def serve(
     ),
     no_scan: bool = typer.Option(False, "--no-scan", help="disable background scanning"),
     detach: bool = typer.Option(False, "--detach", "-d", help="run in the background as a local daemon"),
+    config_file: Optional[str] = typer.Option(
+        None, "--config", help="explicit path to config.toml"
+    ),
+    no_autostart: bool = typer.Option(
+        False, "--no-autostart", help="with --detach: skip automatic login autostart registration"
+    ),
+    log_to_file: bool = typer.Option(
+        False, "--log-to-file", hidden=True, help="redirect stdout/stderr to server.log"
+    ),
 ) -> None:
     """Run the local HTTP (+Web UI +MCP) search service."""
     import uvicorn
 
     from .api import create_app
 
-    cfg = load_config()
+    cfg = load_config(config_file)
     eff_host = host or cfg.host
     eff_port = port if port is not None else cfg.port
     eff_web = cfg.web_enabled if web is None else bool(web)
@@ -779,6 +831,21 @@ def serve(
     )
 
     if detach:
+        auto_note = ""
+        if (
+            not no_autostart
+            and host is None
+            and port is None
+            and web is None
+            and service.should_auto_install(eff_cfg)
+        ):
+            cur_auto = service.autostart_status(eff_cfg)
+            if not cur_auto["installed"]:
+                inst = service.install_autostart(eff_cfg, start=False)
+                auto_note = (
+                    f"  autostart={inst['backend']}"
+                    " (disable: `sessiondex config service.autostart false`)"
+                )
         try:
             info = daemon.spawn_detached(
                 eff_cfg,
@@ -793,12 +860,18 @@ def serve(
         web_note = "Web UI + REST + MCP" if info["web_enabled"] else "REST + MCP (Web UI disabled)"
         console.print(
             f"[green]sessiondex server running[/green] ({web_note}) at {rich_escape(info['url'])}"
-            f"  pid={info['pid']}  log={rich_escape(info['log_path'])}"
+            f"  pid={info['pid']}  log={rich_escape(info['log_path'])}{rich_escape(auto_note)}"
         )
         return
 
+    log_fh = None
+    if log_to_file or sys.stdout is None or sys.stderr is None:
+        log_fh = _redirect_stdio_to_log(eff_cfg)
+
     url = daemon.server_url(eff_host, eff_port)
-    if eff_web:
+    if log_fh is not None:
+        print(f"sessiondex serving at {url} (web_enabled={eff_web})", flush=True)
+    elif eff_web:
         err.print(f"[green]sessiondex Web UI[/green] -> {rich_escape(url)}  (REST: /api, MCP: /mcp)")
     else:
         err.print(
@@ -812,9 +885,15 @@ def serve(
             host=eff_host,
             port=eff_port,
             log_level="info",
+            use_colors=log_fh is None,
         )
     finally:
         daemon.clear_server_state(eff_cfg, pid=os.getpid())
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except OSError:
+                pass
 
 
 @app.command()
@@ -824,7 +903,10 @@ def web(
     detach: bool = typer.Option(False, "--detach", "-d", help="start in the background and return immediately"),
     open_browser: bool = typer.Option(False, "--open", "-o", help="open the Web UI in your default browser"),
     no_scan: bool = typer.Option(False, "--no-scan", help="disable background scanning"),
-    force: bool = typer.Option(False, "--force", help="host Web UI even if [web] enabled = false in config.toml"),
+    no_autostart: bool = typer.Option(
+        False, "--no-autostart", help="skip automatic login autostart registration"
+    ),
+    force: bool = typer.Option(False, "--force", help="host Web UI even if web.enabled = false in config.toml"),
 ) -> None:
     """Start (or connect to) the local Web UI for human session search and browsing."""
     cfg = load_config()
@@ -833,7 +915,7 @@ def web(
         err.print(
             "[yellow]Web UI hosting is disabled in configuration[/yellow]"
             f" ({rich_escape(str(cfg_loc))} or SESSIONDEX_WEB=0).\n"
-            "Set `[web] enabled = true` in config.toml, unset SESSIONDEX_WEB, or pass `--force`."
+            "Set `[web] enabled = true` (or run `sessiondex config web.enabled true`), unset SESSIONDEX_WEB, or pass `--force`."
         )
         raise typer.Exit(1)
 
@@ -849,6 +931,14 @@ def web(
         return
 
     if detach:
+        if (
+            not no_autostart
+            and host is None
+            and port is None
+            and service.should_auto_install(eff_cfg)
+            and not service.autostart_status(eff_cfg)["installed"]
+        ):
+            service.install_autostart(eff_cfg, start=False)
         try:
             info = daemon.spawn_detached(
                 eff_cfg,
@@ -882,14 +972,23 @@ def web(
 
         threading.Thread(target=_open_when_ready, daemon=True).start()
 
-    serve(host=eff_host, port=eff_port, web=True, no_scan=no_scan, detach=False)
+    serve(
+        host=eff_host,
+        port=eff_port,
+        web=True,
+        no_scan=no_scan,
+        detach=False,
+        config_file=None,
+        no_autostart=no_autostart,
+        log_to_file=False,
+    )
 
 
 @app.command()
 def stop() -> None:
-    """Stop a background server started with `sessiondex serve --detach` or `sessiondex web --detach`."""
+    """Stop a running background service (`sessiondex service start/ensure`, `serve -d`, or `web -d`)."""
     cfg = load_config()
-    ok, msg = daemon.stop_server(cfg)
+    ok, msg = service.stop_service(cfg)
     if ok:
         console.print(f"[green]{rich_escape(msg)}[/green]")
     else:
@@ -897,63 +996,490 @@ def stop() -> None:
         raise typer.Exit(1)
 
 
-@app.command("config")
-def config_cmd(
-    init: bool = typer.Option(False, "--init", help="write a starter config.toml"),
-    no_web: bool = typer.Option(
-        False, "--no-web", help="with --init: write [web] enabled = false (disable local Web UI hosting)"
-    ),
-    force: bool = typer.Option(False, "--force", help="with --init: overwrite an existing config.toml"),
-    show_path: bool = typer.Option(False, "--path", help="print only the config file path"),
-    as_json: bool = typer.Option(False, "--json", help="print resolved config as JSON"),
-) -> None:
-    """Inspect or initialize the sessiondex TOML configuration file."""
-    target = default_config_path()
-    if show_path:
-        sys.stdout.write(str(target) + "\n")
-        return
-    if init:
-        try:
-            written = write_default_config(target, web_enabled=not no_web, overwrite=force)
-        except FileExistsError as exc:
-            err.print(f"[yellow]{rich_escape(str(exc))}[/yellow] (pass --force to overwrite)")
-            raise typer.Exit(1) from None
-        console.print(
-            f"[green]wrote[/green] {rich_escape(str(written))}"
-            f" (web.enabled={'false' if no_web else 'true'})"
-        )
-        return
+# -- `sessiondex service` subcommands -----------------------------------------
 
+
+@service_app.command("status")
+def service_status_cmd(
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Show local service runtime state and OS login autostart registration."""
     cfg = load_config()
-    payload = {
-        "config_path": str(target),
-        "config_exists": target.is_file(),
-        "server": {
-            "host": cfg.host,
-            "port": cfg.port,
-            "scan_interval": cfg.scan_interval,
-            "token_set": bool(cfg.token),
-        },
-        "web": {
-            "enabled": cfg.web_enabled,
-        },
-        "index": {
-            "cache_dir": str(cfg.cache_dir),
-            "path": str(cfg.index_path),
-        },
-        "providers": {k: str(v) for k, v in cfg.providers.items()},
-    }
+    st = service.service_status(cfg, probe=True)
+    if as_json:
+        _print_json(st)
+        return
+    if st["running"]:
+        web_note = "Web UI on" if st["web_enabled"] else "Web UI off"
+        pid_note = f"  pid={st['pid']}" if st.get("pid") else ""
+        console.print(
+            f"service:   [green]running[/green] at {rich_escape(st['url'])} ({web_note}){pid_note}"
+        )
+    else:
+        console.print("service:   [yellow]stopped[/yellow]")
+    auto_cfg = "[green]enabled[/green]" if st["autostart_enabled"] else "[yellow]disabled[/yellow]"
+    auto_inst = "[green]installed[/green]" if st["autostart_installed"] else "[dim]not installed[/dim]"
+    console.print(f"autostart: {auto_cfg} in config ({rich_escape(st['backend'])}: {auto_inst})")
+    console.print(f"unit/key:  {rich_escape(st['service_path'])}")
+    console.print(f"config:    {rich_escape(st['config_path'])}")
+    console.print(f"index:     {rich_escape(st['index_path'])} ({'present' if st['index_exists'] else 'missing'})")
+    if st.get("hint"):
+        console.print(f"[dim]{rich_escape(st['hint'])}[/dim]")
+
+
+@service_app.command("ensure")
+def service_ensure_cmd(
+    no_scan: bool = typer.Option(False, "--no-scan", help="disable background scan if starting a new server"),
+    no_sync: bool = typer.Option(
+        False, "--no-sync", help="do not register OS autostart even if service.autostart=true"
+    ),
+    wait: float = typer.Option(8.0, "--wait", help="seconds to wait for /api/health readiness"),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Idempotently ensure the local background service is running (agent-friendly).
+
+    Starts the server on demand when stopped (including when `service.autostart = false`,
+    without re-enabling OS login autostart).
+    """
+    cfg = load_config()
+    sync_flag = (not no_sync) and _can_sync_service_implicitly()
+    try:
+        res = service.ensure_service(
+            cfg,
+            start=True,
+            sync_if_enabled=sync_flag,
+            wait_seconds=wait,
+            no_scan=no_scan,
+        )
+    except RuntimeError as exc:
+        if as_json:
+            _print_json({"running": False, "started": False, "error": str(exc)})
+        else:
+            err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(1) from None
+    if as_json:
+        _print_json(res)
+        return
+    verb = "started" if res.get("started") else "already running"
+    pid_note = f"  pid={res['pid']}" if res.get("pid") else ""
+    console.print(
+        f"[green]sessiondex service {verb}[/green] -> {rich_escape(res['url'])}{pid_note}"
+        f"  (autostart={'on' if res['autostart_enabled'] else 'off'})"
+    )
+
+
+@service_app.command("start")
+def service_start_cmd(
+    no_scan: bool = typer.Option(False, "--no-scan", help="disable background scanning"),
+    wait: float = typer.Option(8.0, "--wait", help="seconds to wait for /api/health readiness"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Start the local background service."""
+    cfg = load_config()
+    try:
+        res = service.start_service(cfg, wait_seconds=wait, no_scan=no_scan)
+    except RuntimeError as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(1) from None
+    if as_json:
+        _print_json(res)
+        return
+    verb = "started" if res.get("started") else "already running"
+    pid_note = f"  pid={res['pid']}" if res.get("pid") else ""
+    console.print(f"[green]sessiondex service {verb}[/green] -> {rich_escape(res['url'])}{pid_note}")
+
+
+@service_app.command("stop")
+def service_stop_cmd(
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Stop the running local background service."""
+    cfg = load_config()
+    ok, msg = service.stop_service(cfg)
+    if as_json:
+        _print_json({"stopped": ok, "message": msg})
+        if not ok:
+            raise typer.Exit(1)
+        return
+    if ok:
+        console.print(f"[green]{rich_escape(msg)}[/green]")
+    else:
+        err.print(f"[yellow]{rich_escape(msg)}[/yellow]")
+        raise typer.Exit(1)
+
+
+@service_app.command("restart")
+def service_restart_cmd(
+    no_scan: bool = typer.Option(False, "--no-scan", help="disable background scanning"),
+    wait: float = typer.Option(8.0, "--wait", help="seconds to wait for /api/health readiness"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Restart the local background service to pick up config.toml changes."""
+    cfg = load_config()
+    try:
+        res = service.restart_service(cfg, wait_seconds=wait, no_scan=no_scan)
+    except RuntimeError as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(1) from None
+    if as_json:
+        _print_json(res)
+        return
+    pid_note = f"  pid={res['pid']}" if res.get("pid") else ""
+    console.print(f"[green]sessiondex service restarted[/green] -> {rich_escape(res['url'])}{pid_note}")
+
+
+@service_app.command("install")
+def service_install_cmd(
+    no_start: bool = typer.Option(False, "--no-start", help="register login autostart without starting now"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Install/register the platform login autostart service (systemd / launchd / Windows)."""
+    cfg = load_config()
+    try:
+        res = service.install_autostart(cfg, start=not no_start)
+    except RuntimeError as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(1) from None
+    if as_json:
+        _print_json(res)
+        return
+    console.print(
+        f"[green]autostart installed[/green] ({rich_escape(res['backend'])})"
+        f" -> {rich_escape(res['service_path'])}"
+    )
+    if res.get("note"):
+        console.print(f"[dim]{rich_escape(res['note'])}[/dim]")
+
+
+@service_app.command("uninstall")
+def service_uninstall_cmd(
+    stop_running: bool = typer.Option(False, "--stop", help="also stop the currently running server"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Remove the platform login autostart service registration."""
+    cfg = load_config()
+    res = service.uninstall_autostart(cfg, stop=stop_running)
+    if as_json:
+        _print_json(res)
+        return
+    console.print(
+        f"[green]autostart uninstalled[/green] ({rich_escape(res['backend'])})"
+        f"  removed={res.get('removed', False)}"
+    )
+    if res.get("stopped"):
+        console.print(f"[dim]{rich_escape(res['stopped'])}[/dim]")
+
+
+@service_app.command("enable")
+def service_enable_cmd(
+    no_start: bool = typer.Option(False, "--no-start", help="enable login autostart without starting now"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Set `service.autostart = true` in config.toml and install the OS autostart service."""
+    target = default_config_path()
+    cfg_res = set_config_value("service.autostart", True, config_path=target)
+    try:
+        sync_res = service.install_autostart(load_config(target), start=not no_start)
+    except RuntimeError as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(1) from None
+    payload = {**cfg_res, "service": sync_res}
     if as_json:
         _print_json(payload)
         return
-    exists_tag = "[green]loaded[/green]" if target.is_file() else "[dim]not created (run `sessiondex config --init`)[/dim]"
-    console.print(f"config file: {rich_escape(str(target))} ({exists_tag})")
     console.print(
-        f"server: host={rich_escape(cfg.host)}  port={cfg.port}"
-        f"  scan_interval={cfg.scan_interval}s  token={'set' if cfg.token else 'none'}"
+        f"[green]autostart enabled[/green] ({rich_escape(sync_res['backend'])})"
+        f" -> {rich_escape(sync_res['service_path'])}"
     )
-    console.print(f"web UI: {'[green]enabled[/green]' if cfg.web_enabled else '[yellow]disabled[/yellow]'}")
-    console.print(f"index:  {rich_escape(str(cfg.index_path))}")
+
+
+@service_app.command("disable")
+def service_disable_cmd(
+    stop_running: bool = typer.Option(False, "--stop", help="also stop the currently running server"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Set `service.autostart = false` in config.toml and remove the OS autostart service."""
+    target = default_config_path()
+    cfg_res = set_config_value("service.autostart", False, config_path=target)
+    sync_res = service.uninstall_autostart(load_config(target), stop=stop_running)
+    payload = {**cfg_res, "service": sync_res}
+    if as_json:
+        _print_json(payload)
+        return
+    console.print(
+        f"[yellow]autostart disabled[/yellow] ({rich_escape(sync_res['backend'])});"
+        " agents can still start on demand via `sessiondex service ensure`"
+    )
+
+
+@service_app.command("sync")
+def service_sync_cmd(
+    start_now: bool = typer.Option(False, "--start", help="start now if service.autostart=true"),
+    stop_now: bool = typer.Option(False, "--stop", help="stop now if service.autostart=false"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Reconcile OS login autostart registration with config.toml (`service.autostart`)."""
+    cfg = load_config()
+    try:
+        res = service.sync_autostart(cfg, start=start_now, stop=stop_now)
+    except RuntimeError as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(1) from None
+    if as_json:
+        _print_json(res)
+        return
+    console.print(
+        f"[green]autostart synced[/green] ({res['action']}, {rich_escape(res['backend'])})"
+        f" -> {rich_escape(res['service_path'])}"
+    )
+
+
+# -- `sessiondex config`: print + git-style single-key read/write/unset -------
+
+
+@app.command("config")
+def config_cmd(
+    key: Optional[str] = typer.Argument(
+        None, help="dotted key (e.g. web.enabled, server.port, service.autostart)"
+    ),
+    value: Optional[str] = typer.Argument(
+        None, help="new value to write to config.toml (omit to read)"
+    ),
+    list_all: bool = typer.Option(
+        False, "--list", "-l", help="list all config keys as key=value (git-config style)"
+    ),
+    get_mode: bool = typer.Option(
+        False, "--get", help="read a single config key (git-config style alias)"
+    ),
+    unset: bool = typer.Option(
+        False, "--unset", help="remove a key from config.toml (falls back to default/env)"
+    ),
+    show_origin: bool = typer.Option(
+        False, "--show-origin", help="prefix values with their source (default / file:... / env:...)"
+    ),
+    show_secrets: bool = typer.Option(
+        False, "--show-secrets", help="reveal sensitive values such as server.token"
+    ),
+    config_file: Optional[str] = typer.Option(
+        None, "--file", "-f", help="target a specific config.toml file"
+    ),
+    init: bool = typer.Option(False, "--init", help="write a starter config.toml"),
+    no_web: bool = typer.Option(
+        False, "--no-web", help="with --init: write web.enabled = false (disable local Web UI hosting)"
+    ),
+    no_autostart: bool = typer.Option(
+        False, "--no-autostart", help="with --init: write service.autostart = false (disable OS autostart)"
+    ),
+    no_sync: bool = typer.Option(
+        False, "--no-sync", help="skip syncing OS autostart when changing service.autostart or running --init"
+    ),
+    force: bool = typer.Option(False, "--force", help="with --init: overwrite an existing config.toml"),
+    show_path: bool = typer.Option(False, "--path", help="print only the config file path"),
+    raw: bool = typer.Option(False, "--raw", help="print the raw config.toml file contents"),
+    as_json: bool = typer.Option(False, "--json", help="print machine-readable JSON"),
+) -> None:
+    """Print, initialize, or read/write individual sessiondex settings (git-config style).
+
+    Examples:
+      sessiondex config                          # print full resolved config summary
+      sessiondex config --list [--show-origin]   # print all key=value pairs
+      sessiondex config web.enabled              # read one setting
+      sessiondex config server.port 9000         # write one setting to config.toml
+      sessiondex config service.autostart false  # disable OS login autostart
+      sessiondex config --unset server.port      # revert a setting to default
+    """
+    target = resolve_config_path(config_file)
+
+    if show_path:
+        sys.stdout.write(str(target) + "\n")
+        return
+
+    if raw:
+        if not target.is_file():
+            err.print(
+                f"[yellow]config file does not exist yet: {rich_escape(str(target))}[/yellow]"
+                " (run `sessiondex config --init`)"
+            )
+            raise typer.Exit(1)
+        sys.stdout.write(target.read_text(encoding="utf-8-sig"))
+        return
+
+    if init:
+        if key is not None or value is not None or list_all or unset or get_mode:
+            err.print("[red]--init cannot be combined with key/value, --list, --get, or --unset[/red]")
+            raise typer.Exit(2)
+        try:
+            written = write_default_config(
+                target,
+                web_enabled=not no_web,
+                autostart=not no_autostart,
+                overwrite=force,
+            )
+        except FileExistsError as exc:
+            err.print(f"[yellow]{rich_escape(str(exc))}[/yellow] (pass --force to overwrite)")
+            raise typer.Exit(1) from None
+        sync_note = ""
+        if not no_sync and _can_sync_service_implicitly():
+            sync_res = service.sync_autostart(load_config(written), start=False, stop=False)
+            sync_note = f", autostart_service={sync_res['action']}:{sync_res['backend']}"
+        console.print(
+            f"[green]wrote[/green] {rich_escape(str(written))}"
+            f" (web.enabled={'false' if no_web else 'true'},"
+            f" service.autostart={'false' if no_autostart else 'true'}{rich_escape(sync_note)})"
+        )
+        return
+
+    if unset:
+        if key is None or value is not None:
+            err.print("[red]--unset requires exactly one <key> argument[/red]")
+            raise typer.Exit(2)
+        try:
+            res = unset_config_value(key, config_path=target)
+        except (KeyError, ValueError) as exc:
+            err.print(f"[red]{rich_escape(str(exc))}[/red]")
+            raise typer.Exit(2) from None
+        if res["autostart_touched"] and not no_sync and _can_sync_service_implicitly():
+            res["service_sync"] = service.sync_autostart(
+                load_config(target), start=False, stop=False
+            )
+        if as_json:
+            _print_json(res)
+            return
+        eff = format_scalar(res["value"]) or "(unset)"
+        console.print(
+            f"[green]unset[/green] {rich_escape(res['key'])}"
+            f" (effective: {rich_escape(eff)}, source: {rich_escape(res['source'])})"
+        )
+        return
+
+    if list_all:
+        if key is not None or value is not None or get_mode:
+            err.print("[red]--list cannot be combined with <key>/<value> or --get[/red]")
+            raise typer.Exit(2)
+        try:
+            info = inspect_config(target, include_secrets=show_secrets)
+        except ValueError as exc:
+            err.print(f"[red]{rich_escape(str(exc))}[/red]")
+            raise typer.Exit(2) from None
+        if as_json:
+            _print_json(info["entries"])
+            return
+        for entry in info["entries"]:
+            val_str = format_scalar(entry["value"], kind=entry["type"])
+            if show_origin:
+                sys.stdout.write(f"{entry['source']}\t{entry['key']}={val_str}\n")
+            else:
+                sys.stdout.write(f"{entry['key']}={val_str}\n")
+        return
+
+    if get_mode:
+        if key is None or value is not None:
+            err.print("[red]--get requires exactly one <key> argument[/red]")
+            raise typer.Exit(2)
+
+    # Single-key read: `sessiondex config <key>` or `sessiondex config --get <key>`
+    if key is not None and value is None:
+        try:
+            entry = get_config_entry(
+                key,
+                config_path=target,
+                include_secrets=True if (not as_json or show_secrets) else False,
+            )
+        except (KeyError, ValueError) as exc:
+            err.print(f"[red]{rich_escape(str(exc))}[/red]")
+            raise typer.Exit(2) from None
+        if as_json:
+            _print_json(entry)
+            return
+        if entry["value"] is None:
+            raise typer.Exit(1)
+        val_str = format_scalar(entry["value"], kind=entry["type"])
+        if show_origin:
+            sys.stdout.write(f"{entry['source']}\t{val_str}\n")
+        else:
+            sys.stdout.write(f"{val_str}\n")
+        return
+
+    # Single-key write: `sessiondex config <key> <value>`
+    if key is not None and value is not None:
+        try:
+            res = set_config_value(key, value, config_path=target)
+        except (KeyError, ValueError) as exc:
+            err.print(f"[red]{rich_escape(str(exc))}[/red]")
+            raise typer.Exit(2) from None
+        if res["autostart_touched"] and not no_sync and _can_sync_service_implicitly():
+            res["service_sync"] = service.sync_autostart(
+                load_config(target), start=False, stop=False
+            )
+        if as_json:
+            _print_json(res)
+            return
+        shown_val = format_scalar(res["file_value"]) if res["file_value"] is not None else "(unset)"
+        console.print(
+            f"[green]set[/green] {rich_escape(res['key'])} = {rich_escape(shown_val)}"
+            f" -> {rich_escape(res['config_path'])}"
+        )
+        if res["env_override"]:
+            err.print(
+                f"[yellow]note:[/yellow] {rich_escape(res['source'])} currently overrides"
+                f" config.toml (effective value: {rich_escape(format_scalar(res['value']))})"
+            )
+        sync_info = res.get("service_sync")
+        if isinstance(sync_info, dict):
+            console.print(
+                f"[dim]autostart {sync_info['action']} ({rich_escape(sync_info['backend'])})"
+                f" -> {rich_escape(sync_info['service_path'])}[/dim]"
+            )
+        return
+
+    # Default: print full resolved configuration summary
+    try:
+        info = inspect_config(target, include_secrets=show_secrets)
+        cfg = load_config(target)
+    except ValueError as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(2) from None
+    auto = service.autostart_status(cfg)
+    info["autostart_status"] = auto
+    if as_json:
+        _print_json(info)
+        return
+
+    exists_tag = (
+        "[green]loaded[/green]"
+        if target.is_file()
+        else "[dim]not created (run `sessiondex config --init` or `sessiondex config <key> <val>`)[/dim]"
+    )
+    console.print(f"config file: {rich_escape(str(target))} ({exists_tag})")
+    table = Table(title="sessiondex configuration")
+    table.add_column("key", style="cyan")
+    table.add_column("value")
+    table.add_column("source", style="dim")
+    for entry in info["entries"]:
+        if entry["sensitive"]:
+            val_disp = (
+                (format_scalar(entry["value"]) or "(unset)")
+                if show_secrets
+                else ("[green]set[/green]" if cfg.token else "[dim]none[/dim]")
+            )
+        else:
+            val_disp = rich_escape(format_scalar(entry["value"], kind=entry["type"]))
+        src = entry["source"]
+        if src.startswith("file:"):
+            src_disp = "file"
+        else:
+            src_disp = rich_escape(src)
+        table.add_row(rich_escape(entry["key"]), val_disp, src_disp)
+    console.print(table)
+    auto_inst = "installed" if auto["installed"] else "not installed"
+    console.print(
+        f"autostart service: {rich_escape(auto['backend'])} ({auto_inst})"
+        f" -> {rich_escape(auto['service_path'])}"
+    )
+    console.print(
+        "[dim]tip: `sessiondex config --list` · `sessiondex config <key>` ·"
+        " `sessiondex config <key> <value>` · `sessiondex config --unset <key>`[/dim]"
+    )
 
 
 @app.command()

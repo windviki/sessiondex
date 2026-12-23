@@ -29,7 +29,32 @@ Common parameter conventions:
 ## GET /api/health
 
 Index stats: per-agent session/message counts, index path & size, `tools_indexed`
-status, last scan time, whether a scan is running. Never auth-gated.
+status, last scan time, whether a scan is running, `web_enabled`, `auth_required`,
+and `autostart_enabled`. Never auth-gated.
+
+## GET /api/config
+
+Resolved configuration (`config_path`, `config_exists`, nested sections `server` /
+`web` / `service` / `stats` / `index` / `providers`, flat `entries[]` with
+`default`, `file_value`, `source`, `env`, `description`, `restart_required`), plus
+`service_status` (platform login autostart registration state) and `runtime`.
+Secrets such as `server.token` are masked (`token_set` indicates presence).
+
+## PUT /api/config
+
+Atomically update and/or unset keys in `config.toml` (enforces same-origin / loopback
+CSRF checks and validates all keys/types before writing; returns `422` on invalid input).
+Accepts either single-key form (`{"key": "service.autostart", "value": false}` or
+`{"key": "server.port", "unset": true}`) or batch form
+(`{"updates": {"server.port": 9000, "service.autostart": false}, "unset": ["..."]}`).
+When `service.autostart` is modified, automatically syncs OS login autostart registration
+without stopping the running server.
+
+## POST /api/service/sync
+
+Reconciles OS login autostart registration with `config.toml` (optional body
+`{"autostart": true|false}` updates `service.autostart` first). Protected by same-origin
+CSRF checks.
 
 ## POST /api/scan?full=false&prune=false
 
@@ -188,11 +213,12 @@ for SQLite agents. `404` if the record can no longer be found.
 
 While `sessiondex serve` is running, `POST /mcp` speaks MCP
 streamable-HTTP (any MCP client can point at it). Tools mirror the REST
-surface: `search_sessions`, `list_sessions`, `get_session_messages`,
+surface: `ensure_service`, `search_sessions`, `list_sessions`, `get_session_messages`,
 `export_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`.
 Tool arguments use the same names as the REST query parameters; `export_session`
 additionally accepts `output_path` to write directly to disk and return a compact
-manifest.
+manifest, and `ensure_service` lets agents check or start the local background
+service on demand when OS autostart is disabled.
 
 ## Examples
 

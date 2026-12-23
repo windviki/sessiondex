@@ -76,22 +76,38 @@ sessiondex web        # 本地 Web 检索页 + REST API + MCP：http://127.0.0.1
 sessiondex serve -d   # 或后台常驻运行（用 `sessiondex stop` 停止）
 ```
 
-### 本地 Web 检索页与配置文件（`config.toml`）
+### 本地 Web 检索页、类 git 配置读写与跨平台自启动服务
 
 `sessiondex web` / `sessiondex serve` 内置一个零外部依赖、可离线运行的单文件 Web 页面
 （默认监听 `http://127.0.0.1:8765/`，兼容 code-server `/proxy/<port>/` 相对路径），用于快速
 人工检索与浏览全部 8 个 agent 的会话：支持按项目目录分组、多维度组合检索、命中消息精准跳转
-高亮、右侧轮次大纲导航、Edit 工具红绿 Diff 渲染、原文 Raw JSON 查看、90 天活跃热力图与高频词云，
-以及一键导出多种格式。
+高亮、右侧轮次大纲导航、Edit 工具红绿 Diff 渲染、原文 Raw JSON 查看、90 天活跃热力图与高频词云、
+**右上角设置入口（快捷键 `,`）**以及一键导出多种格式。
 
-是否托管 Web 页面可通过配置文件自由开关（macOS/Linux 默认 `~/.config/sessiondex/config.toml`，
-Windows 默认 `%APPDATA%\sessiondex\config.toml`，可用 `SESSIONDEX_CONFIG` 覆盖）：
+配置文件默认为 `~/.config/sessiondex/config.toml`（macOS/Linux）或 `%APPDATA%\sessiondex\config.toml`
+（Windows），支持 `SESSIONDEX_CONFIG` / `-f` 覆盖，提供完整打印与**类 `git config` 的单项读写接口**（也可直接在 Web 页面设置中修改）：
 
 ```bash
-sessiondex config --init            # 生成默认 config.toml（web.enabled = true）
-sessiondex config --init --no-web   # 生成关闭 Web 页面托管的配置（web.enabled = false）
-sessiondex serve --no-web           # 或单次禁用（也支持 SESSIONDEX_WEB=0）
-sessiondex status                   # 查看索引统计与本地服务地址
+sessiondex config                           # 打印完整配置表与生效来源
+sessiondex config --list --show-origin      # 扁平 key=value 列表（附 default/file/env 来源）
+sessiondex config web.enabled               # 读取单项配置（等价于 --get <key>）
+sessiondex config server.port 9000          # 写入单项配置到 config.toml
+sessiondex config service.autostart false   # 关闭各平台自启动并自动卸载自启动项
+sessiondex config --unset server.port       # 删除该项恢复默认
+sessiondex config --init [--no-web] [--no-autostart]
+```
+
+**跨平台开机自启动与未自启动时的 Agent 按需启动：**
+- 各平台登录自启动服务**默认开启**（`service.autostart = true`）：Linux 使用 `systemd --user`（无 systemd 时回退 XDG autostart），macOS 使用 `launchd` LaunchAgent，Windows 使用注册表 `HKCU\...\Run`（优先 `pythonw.exe` 无黑框，回退 Startup 目录）。执行 `sessiondex config --init`、`sessiondex service install/enable` 或 `sessiondex serve -d` / `web -d` 时自动注册。
+- 可随时通过 `sessiondex config service.autostart false`、`sessiondex service disable`、`SESSIONDEX_AUTOSTART=0` 或 Web 页面设置关闭自启动。
+- 当未开启自启动或服务尚未启动时，Agent（通过 skill 指引或 MCP 指令）和脚本可先调用 **`sessiondex service ensure`**（或 MCP 工具 **`ensure_service`**）幂等拉起本地后台服务，且不会重新开启系统自启动：
+
+```bash
+sessiondex service status                   # 查看运行状态与系统自启动注册状态
+sessiondex service ensure                   # 幂等确保服务已启动（未自启动时由 Agent 先行调用）
+sessiondex service install / uninstall      # 注册或移除当前平台自启动服务
+sessiondex service enable / disable         # 修改 service.autostart 并同步系统自启动
+sessiondex service start / stop / restart
 ```
 
 配置优先级：CLI 参数 > `SESSIONDEX_*` 环境变量 > `config.toml` > 默认值。
@@ -171,18 +187,21 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
   托管内置单页应用（可在 `config.toml` 设置 `[web] enabled = false`、环境变量
   `SESSIONDEX_WEB=0` 或 `--no-web` 关闭）。覆盖全部 8 个 agent，支持项目分组、多条件检索、
   命中跳转高亮、轮次大纲、Edit Diff、会话/子 agent 级 Token/缓存命中/Fresh/大额缓存失效/原生费用统计、
-  活跃热力图与高频词云、一键导出。
+  活跃热力图与高频词云、可视化设置弹窗（`,`）、一键导出。
 - **CLI** —— `scan`（支持 `--prune` 与单 agent `--full --agent X`）/ `search` /
   `sessions`（支持 `--order tokens|misses|cost`）/ `stats`（会话级与子 agent 级 Token/缓存/失效/费用明细）/
   `models` / `show` / `export`（Markdown/Text/Outline/HTML/JSON 均含元信息统计）/ `status` / `agents` / `tools` /
-  `serve`（支持 `--detach`、`--web/--no-web`）/ `web` / `stop` / `config` / `mcp`
+  `serve`（支持 `--detach`、`--web/--no-web`）/ `web` / `stop` /
+  `service`（`status`/`ensure`/`start`/`stop`/`restart`/`install`/`uninstall`/`enable`/`disable`/`sync`）/
+  `config`（`--list`、`--show-origin`、`<key>`、`<key> <value>`、`--unset`、`--init`、`--raw`、`--path`、`--json`）/ `mcp`
   （列表/检索命令均支持 `--json`；`show`/`export`/`stats` 支持会话 ID 前缀自动解析与 `auto` 跨 agent 解析）。
 - **REST API** —— FastAPI，默认 `127.0.0.1:8765`（绑定地址与 token 可配），
   `/docs` 有交互式文档。端点含 `/api/workspaces`、`/api/insights`、
+  `/api/config`（`GET`/`PUT`）、`/api/service/sync`、
   `/api/sessions/{agent}/{id}/stats`、`/api/sessions/{agent}/{id}/outline`、
   `/api/sessions/{agent}/{id}/export` 等，详见 [docs/api.md](docs/api.md)。
 - **MCP server** —— stdio（`sessiondex mcp`，零常驻）或 streamable-HTTP
-  （`serve` 时挂载在 `/mcp`）。8 个工具：`search_sessions`、`list_sessions`、
+  （`serve` 时挂载在 `/mcp`）。9 个工具：`ensure_service`、`search_sessions`、`list_sessions`、
   `get_session_messages`、`export_session`、`list_agents`、`list_tools`、
   `list_models`、`refresh_index`。八个 agent 的注册片段见
   [integrations/mcp.md](integrations/mcp.md)。

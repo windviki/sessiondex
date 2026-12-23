@@ -81,6 +81,11 @@ MCP configurations can instead use the absolute
   `sessiondex sessions … --json` → `sessiondex export <agent> <prefix> -f outline`
   → `sessiondex export <agent> <prefix> -P dialogue|compact|full [-o FILE]`
   (replacing ad-hoc dump scripts and giant `include_raw=true` payloads).
+- Service pre-flight awareness: when OS login autostart is disabled
+  (`service.autostart = false`) or the local service is not running yet, the
+  skill instructs the agent to run `sessiondex service ensure --json` (or call
+  MCP `ensure_service`) first before using HTTP/Web UI or relying on background
+  indexing.
 - MCP-registered agents (see [mcp.md](mcp.md)) get the same capabilities as
-  structured tools (`export_session` with `output_path` writes directly to
-  disk); the skill works with or without MCP registration.
+  structured tools (`ensure_service`, `export_session` with `output_path` writes
+  directly to disk); the skill works with or without MCP registration.

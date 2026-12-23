@@ -45,6 +45,7 @@ def test_mcp_tools_listed(scanned):
     mcp = build_mcp(scanned)
     names = {t.name for t in asyncio.run(mcp.list_tools())}
     assert names == {
+        "ensure_service",
         "search_sessions", "list_sessions", "get_session_messages",
         "export_session", "list_agents", "list_tools", "list_models",
         "refresh_index",
@@ -375,3 +376,64 @@ def test_mcp_get_session_messages_date_filter(scanned, built):
         "agent": "claude", "session_id": sid, "date_from": "not-a-date",
     }))
     assert "error" in bad
+
+
+def test_mcp_ensure_service_and_empty_index_hint(tmp_path, monkeypatch):
+    import dataclasses
+    import socket
+
+    from sessiondex import service as svc_mod
+
+    home = tmp_path / "home"
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text("[service]\nautostart = false\n", encoding="utf-8")
+    monkeypatch.setenv("SESSIONDEX_FAKE_HOME", str(home))
+    monkeypatch.setenv("SESSIONDEX_CONFIG", str(cfg_file))
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+
+    empty_cfg = Config(
+        index_path=tmp_path / "empty" / "index.sqlite",
+        cache_dir=tmp_path / "cache",
+        host="127.0.0.1",
+        port=free_port,
+        token=None,
+        scan_interval=0,
+        providers={},
+        web_enabled=True,
+        config_path=cfg_file,
+        autostart=False,
+    )
+    mcp = build_mcp(empty_cfg)
+
+    # Empty index + stopped service includes actionable service_hint for the agent
+    empty_res = json.loads(_call(mcp, "search_sessions", {"q": "anything"}))
+    assert empty_res["total"] == 0
+    assert empty_res["service_running"] is False
+    assert "ensure_service" in empty_res["service_hint"]
+
+    # Read-only status probe does not start the server
+    probe = json.loads(_call(mcp, "ensure_service", {"start": False}))
+    assert probe["running"] is False
+    assert probe["started"] is False
+    assert probe["autostart_enabled"] is False
+    assert probe["autostart_installed"] is False
+
+    # On-demand ensure_service(start=True) starts daemon without installing OS autostart
+    try:
+        started = json.loads(_call(mcp, "ensure_service", {"start": True}))
+        assert started["running"] is True
+        assert started["started"] is True
+        assert started["autostart_enabled"] is False
+        assert started["autostart_installed"] is False
+
+        # Second call is an idempotent no-op
+        again = json.loads(_call(mcp, "ensure_service", {"start": True}))
+        assert again["running"] is True
+        assert again["started"] is False
+    finally:
+        ok, _ = svc_mod.stop_service(empty_cfg)
+        assert ok
+        assert not (empty_cfg.cache_dir / "server.json").exists()

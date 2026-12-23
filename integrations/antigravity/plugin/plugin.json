@@ -1,6 +1,6 @@
 {
   "name": "sessiondex",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Search, inspect, and export past AI coding-agent session histories (Claude Code, ZCode, Kimi Code, dsh, Qoder, OpenCode, Antigravity, Copilot) via local sessiondex MCP tools and the search-sessions skill.",
   "author": {
     "name": "windviki"
