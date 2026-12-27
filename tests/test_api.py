@@ -132,9 +132,42 @@ def test_scan_endpoint_async_returns_at_once(client):
         time.sleep(0.05)
     assert not h["scanning"] and h["last_scan"] > before
 
-    # unknown agents are simply a no-op scope, not an error
+    # unknown agents are simply a no-op scope, not an error, and do not fake last_scan
+    before_noop = client.get("/api/health").json()["last_scan"]
     r = client.post("/api/scan", params={"wait": "false", "agent": "nope"})
     assert r.status_code == 200 and r.json()["started"] is True
+    assert r.json()["last_scan"] == before_noop
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        h = client.get("/api/health").json()
+        if not h["scanning"]:
+            break
+        time.sleep(0.05)
+    assert not h["scanning"] and h["last_scan"] == before_noop
+
+
+def test_rest_search_export_v08_parity_params(client, built):
+    """REST endpoints accept opt-in compact/relaxed/exclude_injected/include_usage
+    without changing default Web UI responses."""
+    sid = built["claude"]["session_id"]
+
+    r = client.get("/api/search", params={"q": "ch011", "agent": "zcode", "compact": "true"})
+    assert r.status_code == 200
+    assert set(r.json()["items"][0]) == {"id", "agent", "session_id", "title", "role", "ts", "snippet"}
+
+    r = client.get("/api/search", params={"q": "ch011 NOPE999", "agent": "zcode", "relaxed": "true"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["relaxed"] == "any" and body["term_hits"]["ch011"] >= 1 and body["term_hits"]["nope999"] == 0
+
+    r = client.get("/api/sessions", params={"q": "优惠券", "compact": "true"})
+    assert r.status_code == 200 and "usage" not in r.json()["items"][0]
+
+    r = client.get(f"/api/sessions/claude/{sid}/export", params={"format": "outline", "include_usage": "false"})
+    assert r.status_code == 200 and "**Usage**" not in r.text
+
+    r = client.get(f"/api/sessions/claude/{sid}/outline", params={"include_usage": "false"})
+    assert r.status_code == 200 and r.json()["usage"] is None and r.json()["stats"] is None
 
 
 def test_token_auth(built, cfg):

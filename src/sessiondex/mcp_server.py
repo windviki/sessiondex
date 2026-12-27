@@ -27,7 +27,9 @@ from .index import Index
 from .scanner import resolve_or_refresh, scan
 
 Role = Literal["user", "assistant"]
-Order = Literal["bm25", "ts", "tokens", "misses", "cost"]
+SearchOrder = Literal["bm25", "ts"]
+SessionOrder = Literal["bm25", "ts", "tokens", "misses", "cost"]
+Order = SessionOrder
 # Container formats plus the parts presets accepted as shorthand.
 Format = Literal[
     "auto", "markdown", "md", "text", "txt", "json", "jsonl", "html", "outline",
@@ -99,13 +101,19 @@ def _dumps(obj: Any) -> str:
     if len(inline) <= 1800:
         return inline
     if isinstance(obj, dict):
-        for key, val in obj.items():
-            if isinstance(val, list) and val:
-                head = {k: v for k, v in obj.items() if k != key}
-                prefix = json.dumps(head, ensure_ascii=False, default=str)[:-1]
-                sep = "" if prefix.endswith("{") else ", "
-                rows = ",\n".join(json.dumps(v, ensure_ascii=False, default=str) for v in val)
-                return prefix + sep + json.dumps(key) + ": [\n" + rows + "\n]}"
+        list_keys = [k for k, v in obj.items() if isinstance(v, list) and v]
+        if list_keys:
+            key = (
+                "items"
+                if "items" in list_keys
+                else max(list_keys, key=lambda k: len(json.dumps(obj[k], ensure_ascii=False, default=str)))
+            )
+            val = obj[key]
+            head = {k: v for k, v in obj.items() if k != key}
+            prefix = json.dumps(head, ensure_ascii=False, default=str)[:-1]
+            sep = "" if prefix.endswith("{") else ", "
+            rows = ",\n".join(json.dumps(v, ensure_ascii=False, default=str) for v in val)
+            return prefix + sep + json.dumps(key) + ": [\n" + rows + "\n]}"
     if isinstance(obj, list) and obj:
         return "[\n" + ",\n".join(json.dumps(v, ensure_ascii=False, default=str) for v in obj) + "\n]"
     return json.dumps(obj, ensure_ascii=False, indent=1, default=str)
@@ -196,7 +204,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
         cwd: Optional[str] = None,
         session_id: Optional[str] = None,
         subagent: Optional[bool] = None,
-        order: Optional[Order] = None,
+        order: Optional[SearchOrder] = None,
         prefer: Optional[Role] = None,
         limit: int = 20,
         offset: int = 0,
@@ -247,10 +255,12 @@ def build_mcp(cfg: Config | None = None) -> Any:
                     exclude_injected=not include_injected,
                 )
                 result["index"] = search_mod.index_envelope(
-                    idx, ts_from=ts_from, total=result["total"]
+                    idx,
+                    ts_from=ts_from,
+                    total=result.get("strict_total", result["total"]),
                 )
                 _maybe_add_service_hint(idx, result)
-        except ValueError as exc:
+        except (ValueError, sqlite3.Error) as exc:
             return json.dumps({"error": str(exc)})
         return _dumps(result)
 
@@ -266,7 +276,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
         model: Optional[str] = None,
         fields: Optional[str] = None,
         subagent: Optional[bool] = None,
-        order: Optional[Order] = None,
+        order: Optional[SessionOrder] = None,
         prefer: Optional[Role] = None,
         limit: int = 20,
         offset: int = 0,
@@ -305,10 +315,12 @@ def build_mcp(cfg: Config | None = None) -> Any:
                     exclude_injected=not include_injected,
                 )
                 result["index"] = search_mod.index_envelope(
-                    idx, ts_from=ts_from, total=result["total"]
+                    idx,
+                    ts_from=ts_from,
+                    total=result.get("strict_total", result["total"]),
                 )
                 _maybe_add_service_hint(idx, result)
-        except ValueError as exc:
+        except (ValueError, sqlite3.Error) as exc:
             return json.dumps({"error": str(exc)})
         return _dumps(result)
 
@@ -404,13 +416,29 @@ def build_mcp(cfg: Config | None = None) -> Any:
         if cap:
             content, cut = exporter.truncate_inline(content, res["format"], cap)
             if cut:
-                how = (
-                    f"Continue with start={cut['next_start']} (same filters)"
-                    if cut["next_start"] is not None
-                    else "Narrow the slice (start/end, tail, around_message_id) or max_*_chars"
-                )
+                if cut.get("boundary"):
+                    kind = "at a turn boundary" if res["format"] == "outline" else "at a message boundary"
+                    if cut["next_start"] is not None:
+                        drop = " (drop offset/tail)" if (offset or tail is not None) else " (same filters)"
+                        how = f"Continue with start={cut['next_start']}{drop}"
+                    else:
+                        how = "Narrow the slice (start/end, tail, around_message_id) or max_*_chars"
+                elif cut.get("oversized_index") is not None:
+                    oi = cut["oversized_index"]
+                    kind = f"mid-message (#{oi} alone exceeds cap)"
+                    skip_bit = f", or continue past it with start={cut['next_start']}" if cut["next_start"] is not None else ""
+                    how = (
+                        f"Pass max_tool_output_chars/max_text_chars or output_path='/tmp/session.md' "
+                        f"to read #{oi} cleanly{skip_bit}"
+                    )
+                else:
+                    kind = "(hard cut)"
+                    how = (
+                        "Narrow the slice (start/end, tail, around_message_id), "
+                        "switch to format='markdown'/'text'/'jsonl', or set max_*_chars"
+                    )
                 content += (
-                    f"\n\n[sessiondex: inline output truncated at a message boundary - "
+                    f"\n\n[sessiondex: inline output truncated {kind} - "
                     f"{cut['shown_chars']} of {cut['total_chars']} chars shown (cap {cut['cap']}). "
                     f"{how}, or pass output_path='/tmp/session.md' to write the full export to disk.]\n"
                 )
@@ -419,14 +447,20 @@ def build_mcp(cfg: Config | None = None) -> Any:
     @tool
     def list_agents() -> str:
         """List agents present in the index with session/message counts."""
-        with _open_idx() as idx:
-            return _dumps(search_mod.list_agents(idx))
+        try:
+            with _open_idx() as idx:
+                return _dumps(search_mod.list_agents(idx))
+        except sqlite3.Error as exc:
+            return json.dumps({"error": str(exc)})
 
     @tool
     def list_tools(agent: Optional[str] = None) -> str:
         """List tool names (Bash/Read/Edit/...) appearing in the index."""
-        with _open_idx() as idx:
-            return _dumps(search_mod.list_tools(idx, agent))
+        try:
+            with _open_idx() as idx:
+                return _dumps(search_mod.list_tools(idx, agent))
+        except sqlite3.Error as exc:
+            return json.dumps({"error": str(exc)})
 
     @tool
     def list_models(
@@ -442,7 +476,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
                 rows = search_mod.list_models(
                     idx, agents=_csv(agent), cwd=cwd, ts_from=ts_from, ts_to=ts_to,
                 )
-        except ValueError as exc:
+        except (ValueError, sqlite3.Error) as exc:
             return json.dumps({"error": str(exc)})
         return _dumps(rows)
 
@@ -458,22 +492,41 @@ def build_mcp(cfg: Config | None = None) -> Any:
         params = {"wait": "false", "prune": "true" if prune else "false"}
         if only:
             params["agent"] = ",".join(only)
+        scan_error: str | None = None
         try:
             with httpx.Client(timeout=5.0, trust_env=False) as client:
                 health = client.get(f"{base}/api/health")
                 if health.status_code != 200:
                     return None
                 before = int(health.json().get("last_scan") or 0)
-                trig = client.post(f"{base}/api/scan", params=params, headers=headers)
-                if trig.status_code >= 400:
-                    return None
-                started = trig.json()
+                try:
+                    trig = client.post(f"{base}/api/scan", params=params, headers=headers)
+                    if trig.status_code == 409:
+                        started: dict[str, Any] = {"started": False, "already_running": True}
+                    elif trig.status_code >= 400:
+                        return None
+                    else:
+                        started = trig.json()
+                except httpx.ReadTimeout:
+                    # Older service without wait=false is scanning synchronously;
+                    # poll /api/health instead of launching a colliding in-process scan.
+                    started = {"started": True, "already_running": False}
+                sync_flag = "started" in started
                 deadline = time.time() + max(0, int(wait_seconds))
+                h: dict[str, Any] = health.json()
                 while True:
-                    h = client.get(f"{base}/api/health").json()
-                    if not h.get("scanning") and int(h.get("last_scan") or 0) > before:
-                        done, running = True, False
-                        break
+                    h_resp = client.get(f"{base}/api/health")
+                    if h_resp.status_code != 200:
+                        return None
+                    h = h_resp.json()
+                    if not h.get("scanning"):
+                        if h.get("last_scan_error"):
+                            done, running = False, False
+                            scan_error = str(h["last_scan_error"])
+                            break
+                        if int(h.get("last_scan") or 0) > before or sync_flag:
+                            done, running = True, False
+                            break
                     if time.time() >= deadline:
                         done, running = False, True
                         break
@@ -495,6 +548,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
                 "last_scan": exporter._iso(last_ms) if last_ms else None,
                 "age_s": max(0, (int(time.time() * 1000) - last_ms) // 1000) if last_ms else None,
             },
+            **({"error": scan_error} if scan_error else {}),
             **({"hint": "scan still running; results may be partial - call refresh_index again to wait for it"}
                if running else {}),
         }
@@ -520,10 +574,13 @@ def build_mcp(cfg: Config | None = None) -> Any:
             via_service = _refresh_via_service(only, prune, wait_seconds)
             if via_service is not None:
                 return _dumps(via_service)
-        with _open_idx() as idx:
-            stats = scan(idx, cfg=cfg, full=full, only=only, prune=prune)
-            out: dict[str, Any] = {**stats.to_dict(), "mode": "in-process", "done": True}
-            out["index"] = search_mod.index_envelope(idx)
+        try:
+            with _open_idx() as idx:
+                stats = scan(idx, cfg=cfg, full=full, only=only, prune=prune)
+                out: dict[str, Any] = {**stats.to_dict(), "mode": "in-process", "done": True}
+                out["index"] = search_mod.index_envelope(idx)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            return json.dumps({"error": str(exc)})
         return _dumps(out)
 
     @tool

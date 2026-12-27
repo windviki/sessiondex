@@ -166,13 +166,16 @@ def _print_result_notes(result: dict) -> None:
         console.print(f"[yellow]{rich_escape(hint)}[/yellow]")
 
 
-def _exit_not_found(idx: Index, agent: str, session_id: str) -> None:
-    """`session not found` with the diagnostics an agent can act on."""
+def _resolve_or_exit(idx: Index, agent: str, session_id: str, cfg: Config) -> dict:
+    """Resolve a session id with one automatic incremental rescan on a miss,
+    or print actionable diagnostics and exit."""
     try:
-        _row, scanned = resolve_or_refresh(idx, agent, session_id, cfg=load_config())
+        row, scanned = resolve_or_refresh(idx, agent, session_id, cfg=cfg)
     except ValueError as exc:
         err.print(f"[red]{exc}[/red]")
         raise typer.Exit(2) from None
+    if row is not None:
+        return row
     payload = search_mod.not_found_payload(idx, agent, session_id, scanned)
     err.print(f"[red]{rich_escape(payload['error'])}[/red]")
     err.print(f"[yellow]{rich_escape(payload['hint'])}[/yellow]")
@@ -238,11 +241,13 @@ def search(
                 order=order,
                 prefer=[p for p in (prefer or "").split(",") if p] or None,
                 limit=limit, offset=offset,
-                compact=compact,
+                compact=compact and as_json,
                 fallback=relaxed,
                 exclude_injected=not include_injected,
             )
-            result["index"] = search_mod.index_envelope(idx, ts_from=ts_from, total=result["total"])
+            result["index"] = search_mod.index_envelope(
+                idx, ts_from=ts_from, total=result.get("strict_total", result["total"])
+            )
         except ValueError as exc:
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(2) from None
@@ -325,11 +330,13 @@ def sessions_cmd(
                 order=order,
                 prefer=[p for p in (prefer or "").split(",") if p] or None,
                 limit=limit, offset=offset,
-                compact=compact,
+                compact=compact and as_json,
                 fallback=relaxed,
                 exclude_injected=not include_injected,
             )
-            result["index"] = search_mod.index_envelope(idx, ts_from=ts_from, total=result["total"])
+            result["index"] = search_mod.index_envelope(
+                idx, ts_from=ts_from, total=result.get("strict_total", result["total"])
+            )
         except ValueError as exc:
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(2) from None
@@ -354,14 +361,14 @@ def sessions_cmd(
         table.add_row(
             rich_escape(s["agent"]),
             rich_escape(s["session_id"][-32:]),
-            (s["last_ts"] or "")[:19],
+            (s.get("last_ts") or "")[:19],
             str(s["matched_messages"]),
             _fmt_tok(u.get("total_tokens")),
             _fmt_pct(u.get("cache_hit_rate")),
             f"[yellow]{misses}[/yellow]" if misses else "-",
             _fmt_cost(u.get("cost_usd")),
             rich_escape(", ".join(s.get("models") or []) or "-"),
-            rich_escape(_MARK.sub("", s["title"] or "")),
+            rich_escape(_MARK.sub("", s.get("title") or "")),
         )
     console.print(table)
 
@@ -403,22 +410,20 @@ def show(
     strip_reminders: bool = typer.Option(
         False, "--strip-reminders", help="strip injected system reminders / skill catalogs"
     ),
+    no_usage: bool = typer.Option(
+        False, "--no-usage", help="with --format/--output: omit token/cache telemetry"
+    ),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Print a session's messages read from the original storage."""
     ts_from, ts_to = _parse_dates(date_from, date_to)
     eff_limit: int | None = None if (show_all or tail is not None) else limit
+    cfg = load_config()
 
     # Formatted or file-targeted output delegates directly to the exporter
     if fmt is not None or output is not None:
         with _open_index() as idx:
-            try:
-                row, _scanned = resolve_or_refresh(idx, agent, session_id, cfg=load_config())
-            except ValueError as exc:
-                err.print(f"[red]{exc}[/red]")
-                raise typer.Exit(2) from None
-            if row is None:
-                _exit_not_found(idx, agent, session_id)
+            row = _resolve_or_exit(idx, agent, session_id, cfg)
             try:
                 res = exporter.export_session(
                     idx, str(row["agent"]), str(row["session_id"]),
@@ -433,6 +438,8 @@ def show(
                     max_text_chars=max_text, max_thinking_chars=max_thinking,
                     max_tool_output_chars=max_tool_output,
                     strip_reminders=strip_reminders,
+                    include_usage=not no_usage,
+                    cfg=cfg,
                 )
             except ValueError as exc:
                 err.print(f"[red]{exc}[/red]")
@@ -454,13 +461,7 @@ def show(
         return
 
     with _open_index() as idx:
-        try:
-            row, _scanned = resolve_or_refresh(idx, agent, session_id, cfg=load_config())
-        except ValueError as exc:
-            err.print(f"[red]{exc}[/red]")
-            raise typer.Exit(2) from None
-        if row is None:
-            _exit_not_found(idx, agent, session_id)
+        row = _resolve_or_exit(idx, agent, session_id, cfg)
         try:
             result = reader.session_messages(
                 idx, str(row["agent"]), str(row["session_id"]),
@@ -474,6 +475,7 @@ def show(
                 max_text_chars=max_text, max_thinking_chars=max_thinking,
                 max_tool_output_chars=max_tool_output,
                 strip_reminders=strip_reminders,
+                cfg=cfg,
             )
         except ValueError as exc:
             err.print(f"[red]{exc}[/red]")
@@ -572,15 +574,10 @@ def export_cmd(
     ts_from, ts_to = _parse_dates(date_from, date_to)
     eff_fmt = "json" if (as_json and output is None and fmt == "auto") else fmt
     eff_ctx = context if context is not None else (3 if around is not None else 0)
+    cfg = load_config()
 
     with _open_index() as idx:
-        try:
-            row, _scanned = resolve_or_refresh(idx, agent, session_id, cfg=load_config())
-        except ValueError as exc:
-            err.print(f"[red]{exc}[/red]")
-            raise typer.Exit(2) from None
-        if row is None:
-            _exit_not_found(idx, agent, session_id)
+        row = _resolve_or_exit(idx, agent, session_id, cfg)
         try:
             res = exporter.export_session(
                 idx, str(row["agent"]), str(row["session_id"]),
@@ -596,6 +593,7 @@ def export_cmd(
                 strip_reminders=strip_reminders,
                 skip_empty=False if keep_empty else None,
                 include_usage=not no_usage,
+                cfg=cfg,
             )
         except ValueError as exc:
             err.print(f"[red]{exc}[/red]")
@@ -742,14 +740,7 @@ def stats_cmd(
     cfg = load_config()
     eff_thr = cfg.cache_miss_threshold if threshold is None else threshold
     with _open_index() as idx:
-        try:
-            row = idx.resolve_session(agent, session_id)
-        except ValueError as exc:
-            err.print(f"[red]{exc}[/red]")
-            raise typer.Exit(2) from None
-        if row is None:
-            err.print(f"[red]session not found: {agent}/{session_id}[/red]")
-            raise typer.Exit(1)
+        row = _resolve_or_exit(idx, agent, session_id, cfg)
         bd = idx.session_usage_breakdown(int(row["id"]), cache_miss_threshold=eff_thr)
     payload = {
         "agent": row["agent"],

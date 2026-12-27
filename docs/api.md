@@ -29,8 +29,9 @@ Common parameter conventions:
 ## GET /api/health
 
 Index stats: per-agent session/message counts, index path & size, `tools_indexed`
-status, last scan time, whether a scan is running, `web_enabled`, `auth_required`,
-and `autostart_enabled`. Never auth-gated.
+status, last scan time (epoch ms), whether a scan is running (`scanning`, plus
+`last_scan_error` when the latest background scan failed), `web_enabled`,
+`auth_required`, and `autostart_enabled`. Never auth-gated.
 
 ## GET /api/config
 
@@ -64,9 +65,9 @@ the scope) synchronously.
 Returns per-agent `{sessions, sources_scanned, sources_skipped, messages,
 errors}` and the total duration. `409` if a scan is already running.
 With `wait=false` the scan runs on a background thread and the call returns
-`{started, already_running, last_scan}` at once (MCP `refresh_index` uses this
-so it never exceeds a client tool timeout); poll `GET /api/health` for
-`scanning` / `last_scan`.
+`{started, already_running, last_scan}` (`last_scan` in epoch ms) at once (MCP
+`refresh_index` uses this so it never exceeds a client tool timeout); poll
+`GET /api/health` for `scanning` / `last_scan` / `last_scan_error`.
 
 ## GET /api/agents
 
@@ -107,11 +108,12 @@ Message-level search.
 | `model` | csv | model ids or globs, case-insensitive, e.g. `GLM-5*,deepseek-flash` |
 | `fields` | csv | scope `q` to FTS columns: `text`, `reasoning` (`thinking`), `tools`, `outputs` |
 | `cwd` | glob | session working directory |
-| `session` | string | exact session id |
+| `session` | string | exact session id or unambiguous prefix/suffix |
 | `subagent` | bool | `true` = subagent only, `false` = main only, omit = both |
 | `order` | enum | `bm25` (default with `q`) \| `ts` (newest first) |
 | `prefer` | csv | `user` / `assistant` — **no filtering**; ranks the preferred role's hits first ("search everything, but these first") |
 | `limit` / `offset` | int | limit ≤ 500 |
+| `compact` / `relaxed` / `exclude_injected` | bool | optional opt-in agent-facing behaviors (all `false` by default for Web UI compatibility) |
 
 Response:
 
@@ -143,7 +145,7 @@ Response:
 Session-level search (one row per conversation with ≥1 matching message).
 Supports all `/api/search` filters (`q`, `agent`, `role`, `date_from`/`date_to`,
 `tool`, `model`, `fields`, `cwd`, `cwd_exact`, `session`, `subagent`, `order`,
-`prefer`, `limit`, `offset`), where `order` accepts `bm25`, `ts`, `tokens`,
+`prefer`, `limit`, `offset`, plus opt-in `compact`, `relaxed`, `exclude_injected`), where `order` accepts `bm25`, `ts`, `tokens`,
 `misses` (large cache misses), or `cost`. Response items include
 `matched_messages`, `msg_count`, `first_ts`, `last_ts`, `title`, `cwd`,
 `parent_session_id`, `models`, `usage` (input/fresh/cache_read/cache_write/output
@@ -162,7 +164,7 @@ and linked child sessions), `parent_session`, and `cache_miss_events[]`
 (`invalidation` vs `cold_start`, configurable via `threshold`, `SESSIONDEX_CACHE_MISS_THRESHOLD`,
 or `[stats] large_cache_miss_tokens` in `config.toml`, default `20000`).
 
-## GET /api/sessions/{agent}/{session_id}/outline?strip_reminders=true&preview_chars=160
+## GET /api/sessions/{agent}/{session_id}/outline?strip_reminders=true&preview_chars=160&include_usage=true
 
 Structured turn-by-turn outline JSON (`turns[]` with `start_index`/`end_index`,
 `user_preview`, per-turn tool counts, plus `role_counts` and `tool_counts`).
@@ -199,8 +201,9 @@ Extract and render all or part of a session in a standardized format.
 
 | param | notes |
 |---|---|
-| `format` | `markdown` (`md`, default) \| `text` (`txt`) \| `json` \| `jsonl` \| `html` \| `outline` |
+| `format` | `markdown` (`md`, default) \| `text` (`txt`) \| `json` \| `jsonl` \| `html` \| `outline` (or preset shorthand `dialogue` / `compact` / `standard` / `full` / `tools_only`) |
 | `parts` | preset (`dialogue`, `compact` default, `standard`, `full`, `tools_only`, `all`) or composable csv parts with `+`/`-` modifiers |
+| `include_usage` | `true` (default) includes token/cache telemetry; `false` omits usage tables, markers, and `stats` |
 | `download` | `true` adds `Content-Disposition: attachment` header |
 | selectors & caps | same as `/messages` (`role`, `subagent`, `tool`, `grep`, `date_from`, `date_to`, `around`, `context`, `start`, `end`, `tail`, `offset`, `limit`, `max_text_chars`, `max_thinking_chars`, `max_tool_output_chars`, `strip_reminders`, `keep_empty`) |
 

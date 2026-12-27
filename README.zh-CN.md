@@ -100,11 +100,11 @@ sessiondex config --init [--no-web] [--no-autostart]
 **跨平台开机自启动与未自启动时的 Agent 按需启动：**
 - 各平台登录自启动服务**默认开启**（`service.autostart = true`）：Linux 使用 `systemd --user`（无 systemd 时回退 XDG autostart），macOS 使用 `launchd` LaunchAgent，Windows 使用注册表 `HKCU\...\Run`（优先 `pythonw.exe` 无黑框，回退 Startup 目录）。执行 `sessiondex config --init`、`sessiondex service install/enable` 或 `sessiondex serve -d` / `web -d` 时自动注册。
 - 可随时通过 `sessiondex config service.autostart false`、`sessiondex service disable`、`SESSIONDEX_AUTOSTART=0` 或 Web 页面设置关闭自启动。
-- 当未开启自启动或服务尚未启动时，Agent（通过 skill 指引或 MCP 指令）和脚本可先调用 **`sessiondex service ensure`**（或 MCP 工具 **`ensure_service`**）幂等拉起本地后台服务，且不会重新开启系统自启动：
+- 当未开启自启动或服务尚未启动时，Agent 和脚本可在需要 Web 页面、HTTP API 或后台自动扫描时调用 **`sessiondex service ensure`**（或 MCP 工具 **`ensure_service`**）幂等拉起本地后台服务，且不会重新开启系统自启动（检索与读会话工具直读索引，无需预先调用）：
 
 ```bash
 sessiondex service status                   # 查看运行状态与系统自启动注册状态
-sessiondex service ensure                   # 幂等确保服务已启动（未自启动时由 Agent 先行调用）
+sessiondex service ensure                   # 幂等确保服务已启动（仅 Web/HTTP/后台扫描需要）
 sessiondex service install / uninstall      # 注册或移除当前平台自启动服务
 sessiondex service enable / disable         # 修改 service.autostart 并同步系统自启动
 sessiondex service start / stop / restart
@@ -139,9 +139,10 @@ python -m venv .venv
 | 工具调用类型 | `--tool Bash,Read` | `tool=Bash,Read` |
 | 模型（不区分大小写，支持通配符） | `--model "GLM-5*"` | `model=GLM-5*,deepseek-flash` |
 | 会话工作目录 | `--cwd "/src/project*"` | `cwd=/src/project*` |
-| 精确会话 | `--session <id>` | `session=<id>` |
+| 指定会话（完整 ID 或前缀） | `--session <id或前缀>` | `session=<id>`（REST）/ `session_id=<id>`（MCP） |
 | 仅子会话 / 仅主会话 | `--subagent / --main-only` | `subagent=true/false` |
-| 排序 | `--order bm25\|ts\|tokens\|misses\|cost` | `order=ts\|tokens\|misses\|cost` |
+| 排序 | `--order bm25\|ts\|tokens\|misses\|cost` | `order=bm25\|ts`（消息）/ `+\|tokens\|misses\|cost`（会话） |
+| 紧凑行 / 自动放宽 / 注入消息 | `--compact`、`--relaxed`、`--include-injected` | MCP 默认开启（`verbose`/`strict`/`include_injected`）；REST 按需开启 |
 
 日期支持 `today`、`yesterday`、`-30m`、`-2h`、`-7d`、`-2w`、`YYYY-MM-DD` 和 ISO
 时间，按本地时区解释。命中结果带 `<mark>` 高亮 snippet、session id 和回读原文用
@@ -153,7 +154,7 @@ python -m venv .venv
 各 agent 自己写脚本 dump 文本文件或传 `include_raw=true` 撑爆上下文：
 
 ```bash
-# 1. 大会话先看大纲目录（1~3 KB，含每轮的 [#start..#end] 索引范围与工具统计）
+# 1. 大会话先看大纲目录（含每轮的 [#start..#end] 索引范围与工具统计）
 sessiondex export zcode <id或前缀> -f outline
 
 # 2. 按轮次范围定向导出完整内容（含未截断的工具参数与输出）
@@ -176,11 +177,11 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
   `text,tool_outputs`、`standard,-thinking`）。
 - **切片与筛选**：`--role`、`--subagent`/`--main-only`、`--tool`、`--grep` + `-c`、
   `--from`/`--to`、`--around` + `-c`、`--start`/`--end`、`--tail`、`--offset`/`--limit`，
-  以及 `--max-text` / `--max-thinking` / `--max-tool-output` 长度上限与
-  `--strip-reminders`。
+  以及 `--max-text` / `--max-thinking` / `--max-tool-output` 长度上限、
+  `--strip-reminders` 与 `--no-usage`。
 - **MCP 落盘**：`read_session(..., output_path="/tmp/out.md")` 直接写文件并仅
   返回轻量 JSON 清单（字节数/行数/消息数），避免超大回传撑爆上下文；内联渲染超过
-  `max_inline_chars` 时在消息边界截断并给出可续读的 `start=`。
+  `max_inline_chars` 时在消息/轮次边界截断并给出可续读的 `start=`。
 
 ## 调用方式
 

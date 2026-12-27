@@ -104,8 +104,13 @@ def test_mcp_hidden_aliases_still_callable(scanned, built):
     legacy = _call(mcp, "get_session_messages",
                    {"agent": "claude", "session_id": sid, "limit": 1, "include_raw": True})
     assert "claude" in legacy
-    for name in ("read_session", "export_session", "get_session_messages", "search_sessions"):
-        assert _structured(mcp, name, {"session_id": sid} if "session" in name else {"q": "ch011"}) is None
+    for name, args in (
+        ("read_session", {"session_id": sid}),
+        ("export_session", {"session_id": sid}),
+        ("get_session_messages", {"session_id": sid}),
+        ("search_sessions", {"q": "ch011"}),
+    ):
+        assert _structured(mcp, name, args) is None
 
 
 def test_mcp_search_and_read(scanned, built):
@@ -349,8 +354,10 @@ def test_mcp_enum_arguments_are_validated(scanned, built):
     sid = built["claude"]["session_id"]
     with pytest.raises(Exception, match="Input should be"):
         _call(mcp, "read_session", {"session_id": sid, "format": "bogus"})
+    with pytest.raises(Exception, match="'bm25' or 'ts'"):
+        _call(mcp, "search_sessions", {"q": "x", "order": "tokens"})
     with pytest.raises(Exception, match="'bm25', 'ts'"):
-        _call(mcp, "search_sessions", {"q": "x", "order": "weird"})
+        _call(mcp, "list_sessions", {"q": "x", "order": "weird"})
     # a parts preset is accepted as the format: markdown rendered with it
     md = _call(mcp, "read_session", {"session_id": sid, "format": "dialogue"})
     assert "帮我优化 ch011" in md and "<summary>Thinking" not in md
@@ -551,6 +558,286 @@ def test_cli_compact_relaxed_and_no_usage(scanned, built, monkeypatch):
     r = runner.invoke(cli_app, ["show", "claude", "99999999-aaaa-4bbb-8ccc-000000000009"])
     assert r.exit_code == 1
     assert "session not found" in r.output and "rescan" in r.output
+
+
+def test_mcp_truncate_inline_oversized_fenced_and_preset_output_path(scanned, built, tmp_path):
+    """Single oversized message never loops on start=<same>; fenced headers
+    inside a body are ignored; format='dialogue' respects output_path ext."""
+    from sessiondex import exporter
+
+    # 1. Single oversized message #0 followed by #1: must show head of #0 and point to #1
+    body0 = "A" * 2600
+    md_doc = (
+        "---\nagent: claude\nsession_id: s1\n---\n\n# s1\n\n"
+        f"## [#0] User · 2026-10-22 00:00:00\n\n{body0}\n\n"
+        "## [#1] Assistant · 2026-10-22 00:00:01\n\nsecond message\n"
+    )
+    head, cut = exporter.truncate_inline(md_doc, "markdown", 1800)
+    assert cut is not None
+    assert cut["boundary"] is False
+    assert cut["oversized_index"] == 0
+    assert cut["next_start"] == 1
+    assert "## [#0] User" in head and len(head) <= 1800 - 700
+
+    # 2. Fake header inside a Markdown code fence must NOT be treated as a boundary
+    fenced_doc = (
+        "---\nagent: claude\n---\n\n# s1\n\n"
+        "## [#0] User · 2026-10-22 00:00:00\n\nfirst\n\n"
+        "## [#1] Assistant · 2026-10-22 00:00:01\n\n"
+        "```markdown\n## [#99] Assistant · 2026-10-22 00:00:02\nquoted\n```\n"
+        + ("B" * 2000) + "\n\n"
+        "## [#2] User · 2026-10-22 00:00:03\n\nthird\n"
+    )
+    head2, cut2 = exporter.truncate_inline(fenced_doc, "markdown", 1800)
+    assert cut2 is not None and cut2["boundary"] is True and cut2["next_start"] == 1
+    assert "## [#99]" not in head2
+
+    # 3. Outline truncates cleanly at a turn boundary
+    outline_doc = (
+        "# Outline: big\n\n## Turns\n\n"
+        + "\n".join(
+            f"### Turn {i + 1} [#{i * 2}..#{i * 2 + 1}] 2026-10-22 00:00:00\n"
+            f"- **User**: {'x' * 300}\n"
+            for i in range(10)
+        )
+    )
+    o_head, o_cut = exporter.truncate_inline(outline_doc, "outline", 1800)
+    assert o_cut is not None and o_cut["boundary"] is True
+    assert o_cut["next_start"] and o_cut["next_start"] > 0 and "### Turn 1" in o_head
+
+    # 4. Oversized single message via MCP reports mid-message (not message boundary)
+    mcp = build_mcp(scanned)
+    big_sid = "33333333-aaaa-4bbb-8ccc-000000000001"
+    big_file = Path(built["claude"]["main"]).with_name(f"{big_sid}.jsonl")
+    big_file.write_text(
+        "\n".join(
+            json.dumps({
+                "type": "user",
+                "timestamp": f"2026-10-22T12:00:0{i}Z",
+                "cwd": "/home/user/proj",
+                "sessionId": big_sid,
+                "message": {"role": "user", "content": content},
+            })
+            for i, content in enumerate(["OVERSIZED_MSG " + ("Z" * 2500), "FOLLOWUP_AFTER_OVERSIZED"])
+        ) + "\n",
+        encoding="utf-8",
+    )
+    out = _call(mcp, "read_session", {"agent": "claude", "session_id": big_sid, "max_inline_chars": 1500})
+    assert "mid-message (#0 alone exceeds cap)" in out
+    assert "start=1" in out and "OVERSIZED_MSG" in out
+
+    # 5. Preset shorthand as format + output_path infers format from extension
+    txt_out = tmp_path / "chat.txt"
+    manifest = json.loads(_call(mcp, "read_session", {
+        "session_id": built["claude"]["session_id"],
+        "format": "dialogue",
+        "output_path": str(txt_out),
+    }))
+    assert manifest["format"] == "text"
+    assert manifest["parts"] == ["text"]
+    assert txt_out.read_text(encoding="utf-8").startswith("# Session:")
+
+
+def test_mcp_injected_xml_kimi_dsh_and_mixed_prompt_preserved(scanned, built):
+    """Pure XML reminder/task blocks, Kimi/DSH harness prefixes, and single-line
+    hook notices are excluded (with zero-hit `injected_hits` transparency),
+    while mixed `<system-reminder>...</system-reminder>\\nPrompt` stays searchable."""
+    mcp = build_mcp(scanned)
+    _append_claude(built, "<system-reminder>\nPURE_XML_REMINDER_TOKEN\n</system-reminder>")
+    _append_claude(built, "<system-reminder>\nTRUNCATED_XML_TOKEN " + ("x" * 2400) + "\n</system-reminder>")
+    _append_claude(built, "<task-notification>\nTASK_NOTIF_TOKEN\n</task-notification>")
+    _append_claude(built, "Skill tool loaded instructions for this request. SKILL_LOAD_TOKEN")
+    _append_claude(built, "Current runtime context. This snapshot supersedes DSH_CTX_TOKEN")
+    _append_claude(built, "Time sampled while preparing turn 1, step 1: DSH_TIME_TOKEN")
+    _append_claude(built, "PreToolUse hook additional context: SINGLELINE_HOOK_TOKEN")
+    _append_claude(built, "<system-reminder>short note</system-reminder>\nMIXED_REAL_PROMPT_TOKEN")
+    _call(mcp, "refresh_index", {"agent": "claude"})
+
+    for tok in (
+        "PURE_XML_REMINDER_TOKEN",
+        "TRUNCATED_XML_TOKEN",
+        "TASK_NOTIF_TOKEN",
+        "SKILL_LOAD_TOKEN",
+        "DSH_CTX_TOKEN",
+        "DSH_TIME_TOKEN",
+        "SINGLELINE_HOOK_TOKEN",
+    ):
+        hidden = json.loads(_call(mcp, "search_sessions", {"q": tok, "agent": "claude"}))
+        assert hidden["total"] == 0, tok
+        assert hidden["injected_hits"] == 1, (tok, hidden)
+        assert "include_injected" in hidden["note"]
+        shown = json.loads(_call(mcp, "search_sessions", {"q": tok, "agent": "claude", "include_injected": True}))
+        assert shown["total"] == 1, tok
+
+    # Mixed message with real prompt text after </system-reminder> must stay searchable
+    mixed = json.loads(_call(mcp, "search_sessions", {"q": "MIXED_REAL_PROMPT_TOKEN", "agent": "claude"}))
+    assert mixed["total"] == 1
+
+
+def test_mcp_relaxed_term_hits_stale_hint_prefix_session_and_plain_snippet(scanned, built):
+    """Covers: term_hits on relaxed='any', stale hint preserved on relaxed hits,
+    plain_snippet escaping order, prefix session_id in search_sessions, tool
+    snippet for filter-only browse, and usage preserved for order='tokens'."""
+    import time
+    from sessiondex import search as search_mod
+    from sessiondex.index import Index
+
+    # plain_snippet must not turn escaped literal &lt;mark&gt; into **
+    assert search_mod.plain_snippet("use &lt;mark&gt; around <mark>hit</mark>") == "use <mark> around **hit**"
+
+    mcp = build_mcp(scanned)
+    # Age last_scan by 2 hours to test staleness hint even when relaxed='any' finds rows
+    idx = Index(scanned.index_path)
+    idx.set_meta("last_scan", str(int((time.time() - 7200) * 1000)))
+    idx.conn.commit()
+    idx.close()
+
+    res = json.loads(_call(mcp, "search_sessions", {"q": "ch011 NEVEREXISTTERM99", "agent": "zcode"}))
+    assert res["relaxed"] == "any" and res["strict_total"] == 0 and res["total"] >= 1
+    assert res["term_hits"]["ch011"] >= 1 and res["term_hits"]["neverexistterm99"] == 0
+    assert "refresh_index" in res["index"]["hint"]
+
+    # Prefix session_id works in search_sessions and tool-only rows get non-empty snippet
+    sid = built["claude"]["session_id"]
+    chron = json.loads(_call(mcp, "search_sessions", {"session_id": sid[:12], "order": "ts", "limit": 20}))
+    assert chron["total"] >= 2
+    assert all(it["snippet"] for it in chron["items"])
+
+    # list_sessions(order='tokens') keeps usage even in compact mode
+    by_tok = json.loads(_call(mcp, "list_sessions", {"order": "tokens", "limit": 3}))
+    assert by_tok["total"] >= 1 and "usage" in by_tok["items"][0]
+
+
+def test_mcp_not_found_unknown_agent_ellipsized_id_and_dumps_list_choice(scanned, built):
+    from sessiondex.mcp_server import _dumps
+
+    mcp = build_mcp(scanned)
+    sid = built["claude"]["session_id"]
+
+    # Unknown agent ('agy') must NOT say 'index was locked'; gives valid agent list + suggestion
+    err = json.loads(_call(mcp, "read_session", {"agent": "agy", "session_id": sid}))
+    assert "unknown agent" in err["hint"] and "antigravity" in err["hint"]
+    assert "locked" not in err["hint"]
+    assert any("exists under another agent" in s for s in err["suggestions"])
+
+    # Copy-pasted ellipsized id still produces suggestions
+    ell = json.loads(_call(mcp, "read_session", {"session_id": sid[:10] + "…"}))
+    assert any(sid in s for s in ell.get("suggestions", []))
+
+    # _dumps splits 'items' even when an earlier short list key exists
+    payload = {"warnings": ["one"], "items": [{"id": i, "text": "x" * 200} for i in range(15)]}
+    dumped = _dumps(payload)
+    assert json.loads(dumped) == payload
+    lines = dumped.splitlines()
+    assert len(lines) == 17 and lines[0].endswith('"items": [')
+
+
+def test_cli_compact_table_no_crash_and_single_rescan_on_not_found(scanned, built, monkeypatch):
+    """CLI --compact without --json renders cleanly; show/export/stats each
+    call resolve_or_refresh at most once on a miss; show supports --no-usage."""
+    import sessiondex.cli as cli_mod
+
+    for k, v in _env_for(scanned).items():
+        monkeypatch.setenv(k, v)
+    sid = built["claude"]["session_id"]
+
+    # --compact without --json must NOT crash Rich table rendering
+    r1 = runner.invoke(cli_app, ["search", "ch011", "--compact"])
+    assert r1.exit_code == 0, r1.output
+    r2 = runner.invoke(cli_app, ["sessions", "优惠券", "--compact"])
+    assert r2.exit_code == 0, r2.output
+
+    # show -f outline --no-usage omits Usage
+    r3 = runner.invoke(cli_app, ["show", "claude", sid, "-f", "outline", "--no-usage"])
+    assert r3.exit_code == 0 and "**Usage**" not in r3.stdout
+
+    # show / export / stats must each call resolve_or_refresh ONCE on a miss
+    calls: list[str] = []
+    real_ror = cli_mod.resolve_or_refresh
+
+    def spy_ror(idx, agent, session_id, *, cfg=None):
+        calls.append(session_id)
+        return real_ror(idx, agent, session_id, cfg=cfg)
+
+    monkeypatch.setattr(cli_mod, "resolve_or_refresh", spy_ror)
+    missing = "99999999-aaaa-4bbb-8ccc-000000000099"
+    for cmd in (["show", "claude", missing], ["export", "claude", missing], ["stats", "claude", missing]):
+        calls.clear()
+        r = runner.invoke(cli_app, cmd)
+        assert r.exit_code == 1, (cmd, r.output)
+        assert len(calls) == 1, (cmd, calls)
+        assert "session not found" in r.output and "rescan" in r.output
+
+
+def test_mcp_refresh_via_service_409_and_error(scanned, monkeypatch):
+    """MCP refresh_index handles HTTP 409 (already running) and surfaced
+    background scan errors cleanly without colliding in-process scans."""
+    import httpx
+    from sessiondex import daemon
+
+    mcp = build_mcp(scanned)
+    monkeypatch.setattr(
+        daemon, "read_server_state",
+        lambda _cfg: {"url": "http://127.0.0.1:9999", "host": "127.0.0.1", "port": 9999},
+    )
+
+    class FakeResp:
+        def __init__(self, status_code: int, data: dict):
+            self.status_code = status_code
+            self._data = data
+
+        def json(self) -> dict:
+            return self._data
+
+    # Case 1: 409 already running -> waits until health shows scanning=False + new last_scan
+    health_seq = [
+        {"scanning": True, "last_scan": 1000, "sessions": 1, "messages": 2},
+        {"scanning": True, "last_scan": 1000, "sessions": 1, "messages": 2},
+        {"scanning": False, "last_scan": 2000, "sessions": 2, "messages": 5},
+    ]
+
+    class FakeClient409:
+        def __init__(self, **kwargs):
+            self._i = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, **kw):
+            d = health_seq[min(self._i, len(health_seq) - 1)]
+            self._i += 1
+            return FakeResp(200, d)
+
+        def post(self, url, **kw):
+            return FakeResp(409, {"detail": "a scan is already running"})
+
+    monkeypatch.setattr(httpx, "Client", FakeClient409)
+    res = json.loads(_call(mcp, "refresh_index", {"wait_seconds": 3}))
+    assert res["mode"] == "service" and res["already_running"] is True and res["done"] is True
+    assert res["messages"] == 5
+
+    # Case 2: background scan errors -> returns immediately with done=False, still_running=False, error=...
+    err_seq = [
+        {"scanning": False, "last_scan": 2000, "sessions": 2, "messages": 5},
+        {"scanning": False, "last_scan": 2000, "last_scan_error": "disk full", "sessions": 2, "messages": 5},
+    ]
+
+    class FakeClientErr(FakeClient409):
+        def get(self, url, **kw):
+            d = err_seq[min(self._i, len(err_seq) - 1)]
+            self._i += 1
+            return FakeResp(200, d)
+
+        def post(self, url, **kw):
+            return FakeResp(200, {"started": True, "already_running": False, "last_scan": 2000})
+
+    monkeypatch.setattr(httpx, "Client", FakeClientErr)
+    res2 = json.loads(_call(mcp, "refresh_index", {"wait_seconds": 3}))
+    assert res2["mode"] == "service" and res2["done"] is False and res2["still_running"] is False
+    assert res2["error"] == "disk full"
 
 
 def test_skill_copies_stay_in_sync():

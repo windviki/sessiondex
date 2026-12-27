@@ -55,19 +55,23 @@ parameters as the CLI flags below.
 Every search result explains itself — read it before trying another query:
 
 - `relaxed: "loose" | "any"` + `note` — no message matched every term; the
-  result was loosened (CJK bigrams anywhere, then any-term). Narrow the
-  query or use the rows as leads. `strict=true` / plain CLI keeps exact AND.
-- `term_hits: {term: n}` — a true zero; the term with `0` is the one that
-  killed the query. Drop it, or check its spelling.
+  result was loosened (CJK bigrams anywhere, then any-term, with `term_hits`
+  on `"any"` so you see which term had `0`). Narrow the query or use the rows
+  as leads. `strict=true` / plain CLI keeps exact AND.
+- `term_hits: {term: n}` — per-term counts under the same filters; the term
+  with `0` is the one that killed the strict AND. Drop it, or check its spelling.
+- `injected_hits: n` — matches exist only in harness-injected user rows
+  (excluded by default); pass `include_injected=true` / `--include-injected`
+  if you specifically want those.
 - `index.age_s` / `index.hint` — how old the index is; a hint appears when
   the `date_from` window starts after the last scan or the index is stale on
-  a zero. Then call `refresh_index` (returns within seconds) and retry.
-- `session not found` — `read_session` already ran one incremental rescan;
-  the error lists `index.age_s`, the `rescanned` agents and `suggestions`
-  (e.g. the id exists under another agent — omit `agent`).
-- Inline reads longer than `max_inline_chars` are cut at a message boundary
-  and end with `Continue with start=<n>`; follow that instead of guessing a
-  smaller slice, or pass `output_path=` to write the full export to disk.
+  a zero strict match. Then call `refresh_index` (returns within seconds) and retry.
+- `session not found` — `read_session` (and CLI `show`/`export`/`stats`)
+  already ran one incremental rescan; the error lists `index.age_s`, the
+  `rescanned` agents and `suggestions` (e.g. wrong agent — omit `agent`).
+- Inline reads longer than `max_inline_chars` are cut at a message/turn
+  boundary and end with `Continue with start=<n>`; follow that instead of
+  guessing a smaller slice, or pass `output_path=` to write the full export.
 
 ## Natural language → parameters
 

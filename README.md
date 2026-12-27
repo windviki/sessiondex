@@ -109,7 +109,8 @@ sessiondex config --init [--no-web] [--no-autostart]
   `sessiondex service disable`, `SESSIONDEX_AUTOSTART=0`, or the Web UI Settings panel.
 - When autostart is disabled or the service is not running yet, agents and scripts can
   idempotently start it on demand via **`sessiondex service ensure`** (or MCP tool
-  **`ensure_service`**) without re-enabling OS login autostart:
+  **`ensure_service`**) without re-enabling OS login autostart (only needed for the Web UI,
+  HTTP API, or background auto-scanning — search and read tools work directly on the index):
 
 ```bash
 sessiondex service status                   # inspect running server + OS autostart registration
@@ -148,9 +149,10 @@ skill registration, and verification.
 | tool type | `--tool Bash,Read` | `tool=Bash,Read` |
 | model (case-insensitive / glob) | `--model "GLM-5*"` | `model=GLM-5*,deepseek-flash` |
 | working dir | `--cwd "/src/project*"` | `cwd=/src/project*` |
-| exact session | `--session <id>` | `session=<id>` |
+| session id (exact or prefix) | `--session <id-or-prefix>` | `session=<id>` (REST) / `session_id=<id>` (MCP) |
 | subagent only / main only | `--subagent / --main-only` | `subagent=true/false` |
-| order | `--order bm25\|ts\|tokens\|misses\|cost` | `order=ts\|tokens\|misses\|cost` |
+| order | `--order bm25\|ts\|tokens\|misses\|cost` | `order=bm25\|ts` (search) / `+\|tokens\|misses\|cost` (sessions) |
+| agent-friendly output & diagnostics | `--compact`, `--relaxed`, `--include-injected` | MCP defaults on (`verbose`, `strict`, `include_injected`); REST opt-in |
 
 Date values accept `today`, `yesterday`, `-30m`, `-2h`, `-7d`, `-2w`,
 `YYYY-MM-DD` and ISO datetimes, interpreted in your local timezone. Search
@@ -163,7 +165,7 @@ After finding a session, export all or part of it directly — no ad-hoc dump
 scripts or huge `include_raw=true` payloads needed:
 
 ```bash
-# 1. Inspect a large session's turn map first (1–3 KB)
+# 1. Inspect a large session's turn map first
 sessiondex export zcode <id-or-prefix> -f outline
 
 # 2. Export only a specific turn slice with full tool inputs & outputs
@@ -188,11 +190,11 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
 - **Selection**: `--role`, `--subagent`/`--main-only`, `--tool`, `--grep` +
   `-c`, `--from`/`--to`, `--around` + `-c`, `--start`/`--end`, `--tail`,
   `--offset`/`--limit`, plus `--max-text` / `--max-thinking` /
-  `--max-tool-output` and `--strip-reminders`.
+  `--max-tool-output`, `--strip-reminders`, and `--no-usage`.
 - **MCP**: call `read_session(..., output_path="/tmp/out.md")` to write
   directly to disk and receive a tiny JSON manifest instead of flooding the
   model context window. Inline renders over `max_inline_chars` are cut at a
-  message boundary and end with the `start=` index to continue from.
+  message/turn boundary and end with the `start=` index to continue from.
 
 ## Interfaces
 

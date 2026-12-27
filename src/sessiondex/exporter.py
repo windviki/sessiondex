@@ -203,6 +203,9 @@ _INJECTED_USER_PREFIXES = (
     "Today's date is ",
     "The user hasn't heard from you in a while.",
     "The TodoWrite tool hasn't been used recently.",
+    "Skill tool loaded instructions for this request.",
+    "Current runtime context. This snapshot supersedes ",
+    "Time sampled while preparing turn ",
 )
 _INJECTED_HOOK_RE = re.compile(
     r"^(?:"
@@ -314,55 +317,129 @@ def _clip(text: str, max_chars: int | None) -> tuple[str, bool]:
     return text[:max_chars] + f"\n… [truncated {len(text) - max_chars} chars]", True
 
 
-# Message-header patterns of the line-oriented renderers, used to cut an
-# inline render between messages rather than mid-message.
+# Message/turn-header patterns of the line-oriented renderers, used to cut an
+# inline render between messages (or turns) rather than mid-message.
 _MSG_HEADER = {
-    "markdown": re.compile(r"^## \[#(\d+)\]", re.M),
-    "text": re.compile(r"^\[#(\d+)\]", re.M),
+    "markdown": re.compile(r"^## \[#(\d+)\] (?:User|Assistant)(?: · |$)"),
+    "text": re.compile(r"^\[#(\d+)\] (?:USER|ASSISTANT)(?: \(|$)"),
+    "outline": re.compile(r"^### Turn \d+ \[#(\d+)(?:\.\.#\d+)?\]"),
 }
+_FENCE_LINE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _NOTE_ROOM = 700  # chars reserved for the truncation note appended by callers
+
+
+def _scan_headers(content: str, fmt: str) -> list[tuple[int, int]]:
+    """Find ``(char_offset, canonical_index)`` for real rendered headers.
+
+    Skips lines inside Markdown fenced code blocks and enforces strictly
+    increasing canonical indices so quoted ``## [#55] Assistant`` headers
+    embedded inside a message body cannot be mistaken for message boundaries.
+    """
+    rx = _MSG_HEADER.get(fmt)
+    if rx is None:
+        return []
+    out: list[tuple[int, int]] = []
+    pos = 0
+    fence_char = ""
+    fence_len = 0
+    last_idx = -1
+    track_fences = fmt == "markdown"
+    for line in content.splitlines(keepends=True):
+        stripped_nl = line.rstrip("\r\n")
+        if track_fences:
+            fm = _FENCE_LINE.match(stripped_nl)
+            if fm:
+                marker = fm.group(1)
+                if not fence_char:
+                    fence_char, fence_len = marker[0], len(marker)
+                elif marker[0] == fence_char and len(marker) >= fence_len and not stripped_nl[fm.end() :].strip():
+                    fence_char, fence_len = "", 0
+                pos += len(line)
+                continue
+        if not fence_char:
+            m = rx.match(stripped_nl)
+            if m:
+                idx = int(m.group(1))
+                if idx > last_idx:
+                    out.append((pos, idx))
+                    last_idx = idx
+        pos += len(line)
+    return out
 
 
 def truncate_inline(
     content: str, fmt: str, max_chars: int | None
 ) -> tuple[str, dict[str, Any] | None]:
-    """Cut *content* to roughly *max_chars* at a message boundary.
+    """Cut *content* to roughly *max_chars* at a message/turn boundary.
 
     Returns ``(content, info)`` with ``info`` None when nothing was cut.
-    Otherwise ``info`` carries the canonical index of the first message NOT
-    shown (``next_start``) so the caller can resume with ``start=next_start``
-    instead of guessing a smaller slice. Markdown/text cut before the header
-    of the first unshown message; jsonl before its line; other formats fall
-    back to a hard cut.
+    Otherwise ``info`` carries:
+    - ``next_start``: canonical index of the first unshown message/turn (or None)
+    - ``boundary``: True when cut cleanly between messages/lines, False on a hard cut
+    - ``oversized_index``: canonical index of a single message/line that alone
+      exceeded the budget (so callers never get stuck looping on ``start=<same>``)
     """
     if not max_chars or max_chars <= 0 or len(content) <= max_chars:
         return content, None
     budget = max(1, max_chars - _NOTE_ROOM)
     cut_at: int | None = None
     next_start: int | None = None
-    rx = _MSG_HEADER.get(fmt)
-    if rx is not None:
-        headers = [m for m in rx.finditer(content) if m.start() < budget]
-        if headers:
-            cut_at = headers[-1].start()
-            next_start = int(headers[-1].group(1))
+    boundary = False
+    oversized_index: int | None = None
+
+    if fmt in _MSG_HEADER:
+        headers = _scan_headers(content, fmt)
+        before = [h for h in headers if h[0] < budget]
+        after = [h for h in headers if h[0] >= budget]
+        if len(before) >= 2:
+            # Cut before the last header inside budget -> at least one full
+            # message/turn is preserved and next_start strictly advances.
+            cut_at, next_start = before[-1]
+            boundary = True
+        elif len(before) == 1:
+            # A single message/turn starts before budget and exceeds the whole
+            # budget on its own: show its head instead of 0 messages + loop.
+            cut_at = budget
+            oversized_index = before[0][1]
+            next_start = after[0][1] if after else None
+        elif after:
+            cut_at = budget
+            next_start = after[0][1]
     elif fmt == "jsonl":
         pos = 0
-        for line in content.splitlines(keepends=True):
+        lines = content.splitlines(keepends=True)
+        line_idx = 0
+        for line in lines:
             if pos + len(line) > budget:
                 break
             pos += len(line)
+            line_idx += 1
         if pos > 0:
             cut_at = pos
+            boundary = True
             try:
-                next_start = json.loads(content[pos:].split("\n", 1)[0])["index"]
+                next_start = json.loads(lines[line_idx])["index"]
             except Exception:  # noqa: BLE001 - best effort
                 next_start = None
+        else:
+            cut_at = budget
+            try:
+                oversized_index = json.loads(lines[0]).get("index")
+            except Exception:  # noqa: BLE001 - best effort
+                oversized_index = None
+            if len(lines) > 1:
+                try:
+                    next_start = json.loads(lines[1]).get("index")
+                except Exception:  # noqa: BLE001 - best effort
+                    next_start = None
+
     if cut_at is None:
-        cut_at = max_chars
+        cut_at = budget
     head = content[:cut_at].rstrip()
     return head, {
         "next_start": next_start,
+        "boundary": boundary,
+        "oversized_index": oversized_index,
         "cap": int(max_chars),
         "total_chars": len(content),
         "shown_chars": len(head),
@@ -1393,13 +1470,13 @@ def export_session(
     render (and the heavy ``data.session.stats`` payload).
     """
     # Shorthand: a parts preset name given as the format (format="dialogue")
-    # means markdown rendered with that preset. Agents reach for this
-    # naturally — it used to be an "invalid format" error.
+    # means that preset rendered as markdown (or inferred from output_path).
+    # Agents reach for this naturally — it used to be an "invalid format" error.
     key = (fmt or "").strip().lower()
     if key in _PRESET_FORMATS:
         if parts is None:
             parts = key
-        fmt = "markdown"
+        fmt = "auto"
     resolved_fmt = normalize_format(fmt, output_path=output_path)
 
     if resolved_fmt == "outline":

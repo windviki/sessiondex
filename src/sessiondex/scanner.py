@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from . import AGENTS
 from .config import Config
 from .index import Index
 from .model import MessageRecord
@@ -183,7 +184,8 @@ def scan(
         progress("[index] building tool lookup index")
         idx.backfill_message_tools()
     stats.duration_s = time.time() - stats.started_at
-    idx.mark_scan()
+    if not only or stats.agents:
+        idx.mark_scan()
     return stats
 
 
@@ -218,14 +220,32 @@ def resolve_or_refresh(
     row = idx.resolve_session(agent, session_id)
     if row is not None:
         return row, []
+    sid = (session_id or "").strip()
+    if not sid:
+        return None, []
     ag = (agent or "").strip().lower()
+    if ag not in ("", "auto", "*") and ag not in AGENTS:
+        return None, []
     only = [ag] if ag not in ("", "auto", "*") else None
+    prev_timeout: int | None = None
     try:
+        trow = idx.conn.execute("PRAGMA busy_timeout").fetchone()
+        if trow is not None:
+            prev_timeout = int(trow[0])
+        # Keep the opportunistic miss-rescan bounded if the background service
+        # already holds the write lock (avoid stalling a miss for 15 s).
+        idx.conn.execute("PRAGMA busy_timeout = 2000")
         stats = scan(idx, cfg=cfg, only=only)
     except sqlite3.OperationalError:
         # another writer (typically the background service's scan) holds the
         # lock; the plain not-found answer beats a crash here
         return None, []
+    finally:
+        if prev_timeout is not None:
+            try:
+                idx.conn.execute(f"PRAGMA busy_timeout = {prev_timeout}")
+            except sqlite3.Error:
+                pass
     return idx.resolve_session(agent, session_id), sorted(stats.agents)
 
 

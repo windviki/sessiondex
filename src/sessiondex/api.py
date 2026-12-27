@@ -138,7 +138,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
     idx = Index(cfg.index_path)
     idx_lock = threading.Lock()
     stop_event = threading.Event()
-    state = {"last_scan": None, "scanning": False}
+    state: dict = {"last_scan": None, "scanning": False, "last_scan_error": None}
     live = {
         "cache_miss_threshold": cfg.cache_miss_threshold,
         "autostart": cfg.autostart,
@@ -200,6 +200,26 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         finally:
             conn_idx.close()
 
+    def _run_scan_locked(
+        full: bool, prune: bool = False, only: Optional[list[str]] = None
+    ) -> dict:
+        """Run a scan assuming ``state['scanning']`` is already True."""
+        try:
+            with _dedicated_idx() as scan_idx:
+                stats = scan(scan_idx, cfg=cfg, full=full, prune=prune, only=only)
+                last_ms = int(scan_idx.get_meta("last_scan", "0") or 0) or None
+            with idx_lock:
+                state["last_scan"] = last_ms
+                state["last_scan_error"] = None
+            return stats.to_dict()
+        except Exception as exc:
+            with idx_lock:
+                state["last_scan_error"] = str(exc)
+            raise
+        finally:
+            with idx_lock:
+                state["scanning"] = False
+
     def _do_scan(
         full: bool, prune: bool = False, only: Optional[list[str]] = None
     ) -> dict:
@@ -207,13 +227,8 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
             if state["scanning"]:
                 raise HTTPException(409, "a scan is already running")
             state["scanning"] = True
-        try:
-            with _dedicated_idx() as scan_idx:
-                stats = scan(scan_idx, cfg=cfg, full=full, prune=prune, only=only)
-            state["last_scan"] = time.time()
-            return stats.to_dict()
-        finally:
-            state["scanning"] = False
+            state["last_scan_error"] = None
+        return _run_scan_locked(full, prune=prune, only=only)
 
     if start_background_scan and cfg.scan_interval > 0:
 
@@ -255,6 +270,8 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
             st = idx.stats()
         st["version"] = __version__
         st["scanning"] = state["scanning"]
+        if state["last_scan_error"]:
+            st["last_scan_error"] = state["last_scan_error"]
         st["web_enabled"] = cfg.web_enabled
         st["auth_required"] = bool(cfg.token)
         st["autostart_enabled"] = live["autostart"]
@@ -370,18 +387,27 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         if wait:
             return _do_scan(full, prune=prune, only=only)
         with idx_lock:
-            busy = state["scanning"]
-        if busy:
-            return {"started": False, "already_running": True, "last_scan": state.get("last_scan")}
+            last_ms = int(idx.get_meta("last_scan", "0") or 0) or None
+            if state["scanning"]:
+                return {"started": False, "already_running": True, "last_scan": last_ms}
+            # Mark scanning=True synchronously before spawning so any immediate
+            # /api/health poll or concurrent trigger sees the scan in flight.
+            state["scanning"] = True
+            state["last_scan_error"] = None
 
         def _bg() -> None:
             try:
-                _do_scan(full, prune=prune, only=only)
-            except HTTPException:
-                pass  # lost the start race to another trigger; that one scans
+                _run_scan_locked(full, prune=prune, only=only)
+            except Exception:  # noqa: BLE001 - recorded in state['last_scan_error']
+                pass
 
-        threading.Thread(target=_bg, daemon=True, name="sessiondex-scan-api").start()
-        return {"started": True, "already_running": False, "last_scan": state.get("last_scan")}
+        try:
+            threading.Thread(target=_bg, daemon=True, name="sessiondex-scan-api").start()
+        except Exception:
+            with idx_lock:
+                state["scanning"] = False
+            raise
+        return {"started": True, "already_running": False, "last_scan": last_ms}
 
     @app.get("/api/agents")
     def agents() -> list[dict]:
@@ -465,6 +491,9 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         ),
         limit: int = Query(50, ge=1, le=500),
         offset: int = Query(0, ge=0),
+        compact: bool = False,
+        relaxed: bool = False,
+        exclude_injected: bool = False,
     ) -> dict:
         ts_from = _parse_date_or_422(date_from)
         ts_to = _parse_date_or_422(date_to, end=True)
@@ -483,6 +512,9 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                     order=order,
                     prefer=_csv(prefer),
                     limit=limit, offset=offset,
+                    compact=compact,
+                    fallback=relaxed,
+                    exclude_injected=exclude_injected,
                 )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
@@ -507,6 +539,9 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         prefer: Optional[str] = Query(None, description="user or assistant"),
         limit: int = Query(50, ge=1, le=500),
         offset: int = Query(0, ge=0),
+        compact: bool = False,
+        relaxed: bool = False,
+        exclude_injected: bool = False,
     ) -> dict:
         ts_from = _parse_date_or_422(date_from)
         ts_to = _parse_date_or_422(date_to, end=True)
@@ -525,6 +560,9 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                     order=order,
                     prefer=_csv(prefer),
                     limit=limit, offset=offset,
+                    compact=compact,
+                    fallback=relaxed,
+                    exclude_injected=exclude_injected,
                 )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
@@ -585,6 +623,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         session_id: str,
         strip_reminders: bool = True,
         preview_chars: int = Query(160, ge=20, le=500),
+        include_usage: bool = True,
     ) -> dict:
         try:
             with _dedicated_idx() as req_idx:
@@ -594,6 +633,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                     session_id,
                     strip_reminders=strip_reminders,
                     preview_chars=preview_chars,
+                    include_usage=include_usage,
                     cfg=cfg,
                 )
         except ValueError as exc:
@@ -680,6 +720,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         max_tool_output_chars: Optional[int] = Query(None, ge=0),
         strip_reminders: bool = False,
         keep_empty: bool = False,
+        include_usage: bool = True,
         download: bool = False,
     ) -> Response:
         ts_from = _parse_date_or_422(date_from)
@@ -701,6 +742,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                     max_tool_output_chars=max_tool_output_chars,
                     strip_reminders=strip_reminders,
                     skip_empty=False if keep_empty else None,
+                    include_usage=include_usage,
                     cfg=cfg,
                 )
         except ValueError as exc:
