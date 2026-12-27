@@ -112,6 +112,31 @@ def test_scan_endpoint_incremental(client):
     assert body["messages_indexed"] == 0
 
 
+def test_scan_endpoint_async_returns_at_once(client):
+    """``wait=false`` (what MCP refresh_index uses) starts the scan on a
+    thread and returns immediately; health reports completion."""
+    import time
+
+    before = client.get("/api/health").json()["last_scan"]
+    t0 = time.time()
+    r = client.post("/api/scan", params={"wait": "false", "agent": "claude"})
+    assert r.status_code == 200
+    assert time.time() - t0 < 5
+    assert r.json()["started"] is True and r.json()["already_running"] is False
+
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        h = client.get("/api/health").json()
+        if not h["scanning"] and h["last_scan"] > before:
+            break
+        time.sleep(0.05)
+    assert not h["scanning"] and h["last_scan"] > before
+
+    # unknown agents are simply a no-op scope, not an error
+    r = client.post("/api/scan", params={"wait": "false", "agent": "nope"})
+    assert r.status_code == 200 and r.json()["started"] is True
+
+
 def test_token_auth(built, cfg):
     import dataclasses
 

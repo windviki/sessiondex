@@ -189,9 +189,10 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
   `-c`, `--from`/`--to`, `--around` + `-c`, `--start`/`--end`, `--tail`,
   `--offset`/`--limit`, plus `--max-text` / `--max-thinking` /
   `--max-tool-output` and `--strip-reminders`.
-- **MCP**: call `export_session(..., output_path="/tmp/out.md")` to write
+- **MCP**: call `read_session(..., output_path="/tmp/out.md")` to write
   directly to disk and receive a tiny JSON manifest instead of flooding the
-  model context window.
+  model context window. Inline renders over `max_inline_chars` are cut at a
+  message boundary and end with the `start=` index to continue from.
 
 ## Interfaces
 
@@ -216,10 +217,15 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
   `/api/config` (`GET`/`PUT`), `/api/service/sync`, `/api/scan`, `/api/health`,
   `/api/messages/read`. Details in [docs/api.md](docs/api.md).
 - **MCP server** — stdio (`sessiondex mcp`) or streamable-HTTP (`/mcp` while
-  serving). Tools: `ensure_service`, `search_sessions`, `list_sessions`,
-  `get_session_messages`, `export_session`, `list_agents`, `list_tools`,
-  `list_models`, `refresh_index`. Registration snippets for all eight agents live in
-  [integrations/mcp.md](integrations/mcp.md).
+  serving). Tools: `ensure_service`, `search_sessions`, `list_sessions`, `read_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`. Search returns compact rows (one per line)
+  with per-term `term_hits`, automatic relaxation and the index age on a
+  zero; `read_session` merges the former `get_session_messages`/`export_session`
+  (both still callable), resolves ids without `agent`, rescans once on an
+  unknown id, strips harness-injected text and omits telemetry unless asked;
+  `refresh_index` delegates to the running service and returns within seconds.
+  Registration snippets for all eight agents live in
+  [integrations/mcp.md](integrations/mcp.md); the data behind this surface is in
+  [docs/audits/2026-12-27-agent-usage-audit.md](docs/audits/2026-12-27-agent-usage-audit.md).
 - **Agent skill & plugins** — a natural-language → parameter mapping guide
   ([integrations/skills/search-sessions/SKILL.md](integrations/skills/search-sessions/SKILL.md))
   installable into every agent's skill directory (zcode, claude, kimi,

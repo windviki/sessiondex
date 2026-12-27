@@ -8,10 +8,11 @@ providers themselves.
 """
 from __future__ import annotations
 
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .config import Config
 from .index import Index
@@ -194,6 +195,38 @@ def scan_config(cfg: Config, full: bool = False, only: list[str] | None = None,
         return scan(idx, cfg=cfg, full=full, only=only, prune=prune, progress=progress)
     finally:
         idx.close()
+
+
+def resolve_or_refresh(
+    idx: Index,
+    agent: str | None,
+    session_id: str,
+    *,
+    cfg: Config | None = None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Resolve a session id, running one incremental scan on a miss.
+
+    A miss is usually a stale index rather than a wrong id: the caller holds
+    the id of a live or just-finished session the periodic scan has not
+    picked up yet (2026-12 audit: every ``session not found`` in the usage
+    history resolved after a manual ``scan``). The refresh is scoped to the
+    hinted agent when one is given, else covers every configured agent
+    (~0.6 s / ~3 s on the audit machine). Returns ``(row, scanned_agents)``;
+    ``row`` stays None when the id is unknown even after refreshing.
+    Ambiguous ids still raise ``ValueError`` from ``resolve_session``.
+    """
+    row = idx.resolve_session(agent, session_id)
+    if row is not None:
+        return row, []
+    ag = (agent or "").strip().lower()
+    only = [ag] if ag not in ("", "auto", "*") else None
+    try:
+        stats = scan(idx, cfg=cfg, only=only)
+    except sqlite3.OperationalError:
+        # another writer (typically the background service's scan) holds the
+        # lock; the plain not-found answer beats a crash here
+        return None, []
+    return idx.resolve_session(agent, session_id), sorted(stats.agents)
 
 
 def prune_missing_sources(idx: Index, cfg: Config | None = None) -> int:

@@ -178,8 +178,9 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
   `--from`/`--to`、`--around` + `-c`、`--start`/`--end`、`--tail`、`--offset`/`--limit`，
   以及 `--max-text` / `--max-thinking` / `--max-tool-output` 长度上限与
   `--strip-reminders`。
-- **MCP 落盘**：`export_session(..., output_path="/tmp/out.md")` 直接写文件并仅
-  返回轻量 JSON 清单（字节数/行数/消息数），避免超大回传撑爆上下文。
+- **MCP 落盘**：`read_session(..., output_path="/tmp/out.md")` 直接写文件并仅
+  返回轻量 JSON 清单（字节数/行数/消息数），避免超大回传撑爆上下文；内联渲染超过
+  `max_inline_chars` 时在消息边界截断并给出可续读的 `start=`。
 
 ## 调用方式
 
@@ -201,10 +202,14 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
   `/api/sessions/{agent}/{id}/stats`、`/api/sessions/{agent}/{id}/outline`、
   `/api/sessions/{agent}/{id}/export` 等，详见 [docs/api.md](docs/api.md)。
 - **MCP server** —— stdio（`sessiondex mcp`，零常驻）或 streamable-HTTP
-  （`serve` 时挂载在 `/mcp`）。9 个工具：`ensure_service`、`search_sessions`、`list_sessions`、
-  `get_session_messages`、`export_session`、`list_agents`、`list_tools`、
-  `list_models`、`refresh_index`。八个 agent 的注册片段见
-  [integrations/mcp.md](integrations/mcp.md)。
+  （`serve` 时挂载在 `/mcp`）。8 个工具：`ensure_service`、`search_sessions`、`list_sessions`、
+  `read_session`、`list_agents`、`list_tools`、`list_models`、`refresh_index`。
+  检索默认返回逐行紧凑行，0 结果时给出分词命中数、自动放宽匹配与索引新鲜度；
+  `read_session` 合并了原 `get_session_messages`/`export_session`（旧名仍可调用），
+  省略 `agent` 按 id 解析、未知 id 自动补扫一次、默认剥离 harness 注入文本且不输出
+  用量遥测；`refresh_index` 委托后台服务执行、秒级返回。八个 agent 的注册片段见
+  [integrations/mcp.md](integrations/mcp.md)；改版依据见
+  [docs/audits/2026-12-27-agent-usage-audit.md](docs/audits/2026-12-27-agent-usage-audit.md)。
 - **Agent skill 与插件** —— 自然语言→参数映射与导出工作流指南
   （[integrations/skills/search-sessions/SKILL.md](integrations/skills/search-sessions/SKILL.md)），
   可装进全部八个 agent 的 skill 目录（安装矩阵见 [integrations/skills.md](integrations/skills.md)），

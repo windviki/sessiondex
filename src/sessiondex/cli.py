@@ -29,7 +29,7 @@ from .config import (
     write_default_config,
 )
 from .index import Index
-from .scanner import scan_config
+from .scanner import resolve_or_refresh, scan_config
 
 app = typer.Typer(
     name="sessiondex",
@@ -153,6 +153,34 @@ def scan(
     )
 
 
+def _print_result_notes(result: dict) -> None:
+    """Echo the diagnostics the JSON output carries (relaxed match, per-term
+    hits, stale-index hint) under the human table."""
+    if result.get("note"):
+        console.print(f"[dim]note: {rich_escape(result['note'])}[/dim]")
+    if result.get("term_hits"):
+        hits = ", ".join(f"{k}={v}" for k, v in result["term_hits"].items())
+        console.print(f"[dim]term hits: {rich_escape(hits)}[/dim]")
+    hint = (result.get("index") or {}).get("hint")
+    if hint:
+        console.print(f"[yellow]{rich_escape(hint)}[/yellow]")
+
+
+def _exit_not_found(idx: Index, agent: str, session_id: str) -> None:
+    """`session not found` with the diagnostics an agent can act on."""
+    try:
+        _row, scanned = resolve_or_refresh(idx, agent, session_id, cfg=load_config())
+    except ValueError as exc:
+        err.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2) from None
+    payload = search_mod.not_found_payload(idx, agent, session_id, scanned)
+    err.print(f"[red]{rich_escape(payload['error'])}[/red]")
+    err.print(f"[yellow]{rich_escape(payload['hint'])}[/yellow]")
+    if payload.get("suggestions"):
+        err.print("suggestions: " + rich_escape("; ".join(payload["suggestions"])))
+    raise typer.Exit(1)
+
+
 @app.command()
 def search(
     q: Optional[str] = typer.Argument(None, help="keyword(s), CJK supported"),
@@ -182,6 +210,16 @@ def search(
     ),
     limit: int = typer.Option(50, "--limit", "-l"),
     offset: int = typer.Option(0, "--offset"),
+    compact: bool = typer.Option(
+        False, "--compact", help="with --json: slim rows (ids, role, ts, snippet) like the MCP tools"
+    ),
+    relaxed: bool = typer.Option(
+        False, "--relaxed", help="retry a zero-hit AND query loose (tagged `relaxed`) and report per-term hits"
+    ),
+    include_injected: bool = typer.Option(
+        False, "--include-injected",
+        help="also match harness-injected user rows (environment, skill catalogs, hook output)",
+    ),
     as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
 ) -> None:
     """Full-text search across indexed agent messages."""
@@ -200,13 +238,18 @@ def search(
                 order=order,
                 prefer=[p for p in (prefer or "").split(",") if p] or None,
                 limit=limit, offset=offset,
+                compact=compact,
+                fallback=relaxed,
+                exclude_injected=not include_injected,
             )
+            result["index"] = search_mod.index_envelope(idx, ts_from=ts_from, total=result["total"])
         except ValueError as exc:
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(2) from None
     if as_json:
         _print_json(result)
         return
+    _print_result_notes(result)
     table = Table(title=f"{result['total']} match(es) for {rich_escape(repr(q))}")
     table.add_column("id", style="dim", justify="right")
     table.add_column("ts", style="dim")
@@ -254,6 +297,16 @@ def sessions_cmd(
     ),
     limit: int = typer.Option(30, "--limit", "-l"),
     offset: int = typer.Option(0, "--offset"),
+    compact: bool = typer.Option(
+        False, "--compact", help="with --json: slim rows without token/cache telemetry"
+    ),
+    relaxed: bool = typer.Option(
+        False, "--relaxed", help="retry a zero-hit AND query loose (tagged `relaxed`) and report per-term hits"
+    ),
+    include_injected: bool = typer.Option(
+        False, "--include-injected",
+        help="also match harness-injected user rows (environment, skill catalogs, hook output)",
+    ),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """List sessions matching filters (q = any-message full-text)."""
@@ -272,13 +325,18 @@ def sessions_cmd(
                 order=order,
                 prefer=[p for p in (prefer or "").split(",") if p] or None,
                 limit=limit, offset=offset,
+                compact=compact,
+                fallback=relaxed,
+                exclude_injected=not include_injected,
             )
+            result["index"] = search_mod.index_envelope(idx, ts_from=ts_from, total=result["total"])
         except ValueError as exc:
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(2) from None
     if as_json:
         _print_json(result)
         return
+    _print_result_notes(result)
     table = Table(title=f"{result['total']} session(s)")
     table.add_column("agent")
     table.add_column("session", style="cyan", max_width=32)
@@ -355,8 +413,15 @@ def show(
     if fmt is not None or output is not None:
         with _open_index() as idx:
             try:
+                row, _scanned = resolve_or_refresh(idx, agent, session_id, cfg=load_config())
+            except ValueError as exc:
+                err.print(f"[red]{exc}[/red]")
+                raise typer.Exit(2) from None
+            if row is None:
+                _exit_not_found(idx, agent, session_id)
+            try:
                 res = exporter.export_session(
-                    idx, agent, session_id,
+                    idx, str(row["agent"]), str(row["session_id"]),
                     fmt=fmt or "auto",
                     parts=parts,
                     output_path=output,
@@ -390,8 +455,15 @@ def show(
 
     with _open_index() as idx:
         try:
+            row, _scanned = resolve_or_refresh(idx, agent, session_id, cfg=load_config())
+        except ValueError as exc:
+            err.print(f"[red]{exc}[/red]")
+            raise typer.Exit(2) from None
+        if row is None:
+            _exit_not_found(idx, agent, session_id)
+        try:
             result = reader.session_messages(
-                idx, agent, session_id,
+                idx, str(row["agent"]), str(row["session_id"]),
                 role=role, subagent=subagent, tools=_split_csv(tool),
                 ts_from=ts_from, ts_to=ts_to, grep=grep,
                 around_message_id=around,
@@ -489,6 +561,9 @@ def export_cmd(
     keep_empty: bool = typer.Option(
         False, "--keep-empty", help="keep messages whose selected parts are empty"
     ),
+    no_usage: bool = typer.Option(
+        False, "--no-usage", help="omit token/cache telemetry (usage tables, per-turn markers, stats payload)"
+    ),
     as_json: bool = typer.Option(
         False, "--json", help="print manifest as JSON (with -o) or export as JSON (stdout)"
     ),
@@ -500,8 +575,15 @@ def export_cmd(
 
     with _open_index() as idx:
         try:
+            row, _scanned = resolve_or_refresh(idx, agent, session_id, cfg=load_config())
+        except ValueError as exc:
+            err.print(f"[red]{exc}[/red]")
+            raise typer.Exit(2) from None
+        if row is None:
+            _exit_not_found(idx, agent, session_id)
+        try:
             res = exporter.export_session(
-                idx, agent, session_id,
+                idx, str(row["agent"]), str(row["session_id"]),
                 fmt=eff_fmt,
                 parts=parts,
                 output_path=output,
@@ -513,6 +595,7 @@ def export_cmd(
                 max_tool_output_chars=max_tool_output,
                 strip_reminders=strip_reminders,
                 skip_empty=False if keep_empty else None,
+                include_usage=not no_usage,
             )
         except ValueError as exc:
             err.print(f"[red]{exc}[/red]")

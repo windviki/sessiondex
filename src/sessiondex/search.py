@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as _dt
 import html
 import re
+import time
 import unicodedata
 from typing import Any
 
@@ -44,6 +45,153 @@ def _cwd_sql(cwd: str, col: str) -> tuple[str, str]:
 
 def has_cjk(s: str) -> bool:
     return bool(_CJK_CHAR.search(s))
+
+
+# -- harness-injected "user" rows ----------------------------------------------
+#
+# ZCode/Claude Code store session bootstrap (environment, skill catalogs,
+# AGENTS.md, hook output) as role="user" messages. They match almost any
+# tool/skill-name query and bury the real prompts (73% of zcode user rows in
+# the 2026-12 audit), so agent-facing search excludes them on request.
+
+_INJECTED_KEY = 20
+_injected_cache: dict[str, tuple[str, list]] = {}
+
+
+def _injected_predicate(alias: str = "m") -> tuple[str, list]:
+    """SQL mirror of ``exporter.strip_system_reminders``'s injected-message
+    test (prefix list + ``<event> hook additional context:`` first line)."""
+    if alias in _injected_cache:
+        return _injected_cache[alias]
+    from .exporter import _INJECTED_USER_PREFIXES
+
+    long_pfx = [p[:_INJECTED_KEY] for p in _INJECTED_USER_PREFIXES if len(p) >= _INJECTED_KEY]
+    short_pfx = [p for p in _INJECTED_USER_PREFIXES if len(p) < _INJECTED_KEY]
+    first_line = f"substr({alias}.text,1,instr({alias}.text,char(10)))"
+    inner = " OR ".join(
+        [f"substr({alias}.text,1,{_INJECTED_KEY}) IN ({','.join('?' * len(long_pfx))})"]
+        + [f"{alias}.text LIKE ?" for _ in short_pfx]
+        + [f"{first_line} LIKE '% hook additional context:%'"]
+    )
+    clause = f"NOT ({alias}.role='user' AND ({inner}))"
+    params = [*long_pfx, *(p + "%" for p in short_pfx)]
+    _injected_cache[alias] = (clause, params)
+    return clause, params
+
+
+# -- result shaping ------------------------------------------------------------
+
+
+def plain_snippet(snippet: str) -> str:
+    """Snippet for agent consumption: HTML marks/entities become ``**bold**``."""
+    if not snippet:
+        return ""
+    return html.unescape(snippet).replace("<mark>", "**").replace("</mark>", "**")
+
+
+def _compact_msg_row(full: dict) -> dict:
+    """Search hit as an agent needs it to judge relevance and read on: where
+    (ids), who/when, and the matched snippet — not the full text, every
+    tool's output preview, locator and usage of the heavy web-UI row."""
+    sess = full.get("session") or {}
+    out: dict[str, Any] = {"id": full["id"], "agent": full["agent"]}
+    if sess.get("session_id"):
+        out["session_id"] = sess["session_id"]
+    if sess.get("title"):
+        out["title"] = sess["title"]
+    out["role"] = full["role"]
+    if full.get("ts"):
+        out["ts"] = full["ts"]
+    if full.get("subagent") or sess.get("subagent"):
+        out["subagent"] = True
+    out["snippet"] = plain_snippet(full.get("snippet"))
+    return out
+
+
+_SESSION_COMPACT_KEYS = (
+    "agent", "session_id", "title", "cwd", "first_ts", "last_ts", "msg_count",
+    "matched_messages", "models", "best_message_id", "best_snippet",
+)
+
+
+def _compact_session_row(full: dict) -> dict:
+    out = {k: full[k] for k in _SESSION_COMPACT_KEYS if full.get(k) not in (None, "")}
+    if full.get("best_snippet"):
+        out["best_snippet"] = plain_snippet(full["best_snippet"])
+    if full.get("subagent"):
+        out["subagent"] = True
+    if full.get("parent_session_id"):
+        out["parent_session_id"] = full["parent_session_id"]
+    return out
+
+
+def index_envelope(
+    idx: Index, *, ts_from: int | None = None, total: int | None = None
+) -> dict[str, Any]:
+    """Index freshness for agent-facing results: how old the index is and,
+    when it can explain a surprising result, what to do about it."""
+    last_scan = int(idx.get_meta("last_scan", "0") or 0)
+    age_s = max(0, (int(time.time() * 1000) - last_scan) // 1000) if last_scan else None
+    env: dict[str, Any] = {"last_scan": _iso(last_scan) if last_scan else None, "age_s": age_s}
+    hints: list[str] = []
+    if last_scan and ts_from is not None and ts_from > last_scan:
+        hints.append(
+            f"date_from is after the index's last scan ({env['last_scan']}), so nothing "
+            "that new is indexed yet; call refresh_index and retry"
+        )
+    if total == 0 and age_s is not None and age_s > 900:
+        hints.append(
+            f"the index is {age_s // 60} min old; if the target session is recent or "
+            "still running, call refresh_index and retry"
+        )
+    if hints:
+        env["hint"] = "; ".join(hints)
+    return env
+
+
+def not_found_payload(
+    idx: Index, agent: str | None, session_id: str, scanned: list[str] | None = None
+) -> dict[str, Any]:
+    """A ``session not found`` the caller can act on: the index age, what
+    was rescanned, and ids that look like what they meant."""
+    sid = (session_id or "").strip()
+    ag = (agent or "").strip().lower()
+    out: dict[str, Any] = {"error": f"session not found: {ag or 'auto'}/{sid}"}
+    out["index"] = index_envelope(idx)
+    suggestions: list[str] = []
+    if ag not in ("", "auto", "*"):
+        try:
+            other = idx.resolve_session(None, sid)
+        except ValueError:
+            other = None
+        if other is not None:
+            suggestions.append(
+                f"{other['agent']}/{other['session_id']} (exists under another agent: omit agent)"
+            )
+    frag = re.sub(r"^(sess_|session[-_])", "", sid)
+    if len(frag) >= 6:
+        esc = frag.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        for row in idx.conn.execute(
+            "SELECT agent, session_id FROM sessions WHERE session_id LIKE ? ESCAPE '\\' "
+            "ORDER BY last_ts DESC LIMIT 3",
+            (f"%{esc}%",),
+        ):
+            if not any(row[1] in text for text in suggestions):
+                suggestions.append(f"{row[0]}/{row[1]}")
+    if suggestions:
+        out["suggestions"] = suggestions[:4]
+    if scanned:
+        out["rescanned"] = scanned
+        out["hint"] = (
+            "One incremental rescan of the index was run and still found nothing: the id is "
+            "incomplete or wrong, or the session belongs to an agent that is not configured."
+        )
+    else:
+        out["hint"] = (
+            "No rescan was possible (the index was locked by another scan). Call refresh_index "
+            "and retry if this is a recent or still-running session."
+        )
+    return out
 
 
 # -- date parsing -----------------------------------------------------------
@@ -111,6 +259,7 @@ class Filters:
         models: list[str] | None = None,
         use_tools_index: bool = False,
         cwd_exact: bool = False,
+        exclude_injected: bool = False,
     ):
         self.agents = [a.strip().lower() for a in agents or [] if a.strip()]
         self.roles = [r.strip().lower() for r in roles or [] if r.strip()]
@@ -123,6 +272,7 @@ class Filters:
         self.subagent = subagent
         self.models = [m.strip() for m in models or [] if m.strip()]
         self.use_tools_index = use_tools_index
+        self.exclude_injected = bool(exclude_injected)
 
     def sql(self, msg_alias: str = "m", sess_alias: str = "s") -> tuple[str, list]:
         where: list[str] = []
@@ -133,6 +283,10 @@ class Filters:
         if self.roles:
             where.append(f"{msg_alias}.role IN ({','.join('?' * len(self.roles))})")
             params.extend(self.roles)
+        if self.exclude_injected:
+            clause, inj_params = _injected_predicate(msg_alias)
+            where.append(clause)
+            params.extend(inj_params)
         if self.ts_from is not None:
             where.append(f"{msg_alias}.ts_ms >= ?")
             params.append(self.ts_from)
@@ -325,6 +479,48 @@ def _deep_snippet(agent: str | None, locator: dict, query: str) -> str:
 # -- public search API ----------------------------------------------------------
 
 
+def _term_hits(
+    idx: Index, q: str, norm_fields: list[str], join: str, where: str, params: list
+) -> dict[str, int]:
+    """Per-term hit counts under the same filters. Returned with a zero-result
+    AND query so the caller sees which term killed it instead of guessing."""
+    out: dict[str, int] = {}
+    for term in tokenize.fts_terms(q):
+        label = tokenize.fts_term_label(term)
+        if label in out:
+            continue
+        # counted loosely (bigrams anywhere) so a near-match still shows up
+        expr = tokenize.fts_scope(tokenize.fts_term_expr(term, adjacent=False), norm_fields)
+        n = idx.conn.execute(
+            f"SELECT COUNT(*) {join} WHERE messages_fts MATCH ? AND {where}",
+            [expr, *params],
+        ).fetchone()[0]
+        out[label] = int(n)
+    return out
+
+
+# Variants tried (in order) when a strict AND query returns nothing and
+# ``fallback`` is on: CJK bigrams without adjacency, then any-term OR.
+_RELAXED_VARIANTS = (("loose", tokenize.fts_query_loose), ("any", tokenize.fts_query_any))
+_RELAXED_NOTES = {
+    "loose": "no message contains every CJK term as an exact substring; showing messages "
+             "whose bigrams all appear (not necessarily adjacent)",
+    "any": "no message contains every term; showing the best matches for ANY term",
+}
+
+
+def _annotate_zero_hits(
+    result: dict[str, Any], q: str | None, match: str | None, total: int, relaxed: str | None
+) -> None:
+    """Explain a non-strict result up front (before the rows): what was
+    relaxed, or — for a true zero — nothing here (``term_hits`` is added by
+    the caller)."""
+    if relaxed:
+        result["relaxed"] = relaxed
+        result["strict_total"] = 0
+        result["note"] = _RELAXED_NOTES[relaxed]
+
+
 def search_messages(
     idx: Index,
     q: str | None = None,
@@ -343,6 +539,9 @@ def search_messages(
     prefer: list[str] | None = None,
     limit: int = 50,
     offset: int = 0,
+    compact: bool = False,
+    fallback: bool = False,
+    exclude_injected: bool = False,
 ) -> dict:
     """Message-level search.
 
@@ -351,52 +550,76 @@ def search_messages(
     preferred roles to the top of the result list ("search everything, but
     rank these first"). ``fields`` optionally scopes full-text matching to a
     subset of ``text``, ``reasoning``, ``tools``, ``outputs``.
+
+    ``compact`` returns slim rows (ids, role, ts, snippet) for agent
+    consumption. ``fallback`` relaxes a zero-hit AND query (see
+    ``_RELAXED_VARIANTS``) and tags the result with ``relaxed``; a true
+    zero gets ``term_hits``. ``exclude_injected`` drops harness-injected
+    role=user rows.
     """
     norm_fields = tokenize.normalize_fields(fields)
     f = Filters(
         agents, roles, ts_from, ts_to, tools, cwd, session_id, subagent,
         models, use_tools_index=idx.tools_indexed(),
+        exclude_injected=exclude_injected,
     )
     where, params = f.sql()
+    join_sessions = " JOIN sessions s ON s.id = m.session_rowid"
     match = tokenize.fts_query(q, fields=norm_fields) if q and q.strip() else None
-    join = (
-        "FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid"
-        if match
-        else "FROM messages m"
-    )
-    join += " JOIN sessions s ON s.id = m.session_rowid"
-    cond = ("messages_fts MATCH ? AND " + where) if match else where
-    mparams = ([match] if match else []) + params
-    # column weights: text > tool calls > reasoning > tool outputs
-    rank = (
-        "bm25(messages_fts, 1.0, 0.5, 0.8, 0.2)"
-        if match
-        else "m.ts_ms"
-    )
     prefer_clause = ""
     if prefer:
         wanted = [p.lower() for p in prefer if p.lower() in ("user", "assistant")]
         if wanted:
             cases = " ".join(f"WHEN m.role='{r}' THEN 0" for r in wanted)
             prefer_clause = f"CASE {cases} ELSE 1 END ASC, "
-    order_sql = prefer_clause + (
-        f"{rank} ASC" if (match and order != "ts") else "m.ts_ms DESC"
-    )
-    total = idx.conn.execute(
-        f"SELECT COUNT(*) {join} WHERE {cond}", mparams
-    ).fetchone()[0]
-    rows = idx.conn.execute(
-        f"""
-        SELECT m.*, s.session_id, s.title, s.cwd AS session_cwd,
-               s.subagent AS session_sub
-               {f', {rank} AS score' if match else ''}
-        {join} WHERE {cond}
-        ORDER BY {order_sql}
-        LIMIT ? OFFSET ?
-        """,
-        mparams + [int(limit), int(offset)],
-    ).fetchall()
-    return {"total": int(total), "items": [_msg_row(r, q) for r in rows]}
+
+    def _run(expr: str | None) -> tuple[int, list]:
+        join = (
+            "FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid"
+            if expr
+            else "FROM messages m"
+        ) + join_sessions
+        cond = ("messages_fts MATCH ? AND " + where) if expr else where
+        mparams = ([expr] if expr else []) + params
+        # column weights: text > tool calls > reasoning > tool outputs
+        rank = "bm25(messages_fts, 1.0, 0.5, 0.8, 0.2)" if expr else "m.ts_ms"
+        order_sql = prefer_clause + (f"{rank} ASC" if (expr and order != "ts") else "m.ts_ms DESC")
+        total = idx.conn.execute(
+            f"SELECT COUNT(*) {join} WHERE {cond}", mparams
+        ).fetchone()[0]
+        rows = idx.conn.execute(
+            f"""
+            SELECT m.*, s.session_id, s.title, s.cwd AS session_cwd,
+                   s.subagent AS session_sub
+                   {f', {rank} AS score' if expr else ''}
+            {join} WHERE {cond}
+            ORDER BY {order_sql}
+            LIMIT ? OFFSET ?
+            """,
+            mparams + [int(limit), int(offset)],
+        ).fetchall()
+        return int(total), rows
+
+    total, rows = _run(match)
+    relaxed = None
+    if match and fallback and total == 0:
+        for mode, build in _RELAXED_VARIANTS:
+            expr = build(q, fields=norm_fields)
+            if not expr or expr == match:
+                continue
+            total, rows = _run(expr)
+            if total:
+                relaxed = mode
+                break
+
+    result: dict[str, Any] = {"total": total}
+    _annotate_zero_hits(result, q, match, total, relaxed)
+    if match and total == 0:
+        fts_join = "FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid" + join_sessions
+        result["term_hits"] = _term_hits(idx, q, norm_fields, fts_join, where, params)
+    items = [_msg_row(r, q) for r in rows]
+    result["items"] = [_compact_msg_row(it) for it in items] if compact else items
+    return result
 
 
 def _snippet_for_message(idx: Index, msg_id: int, query: str | None) -> str:
@@ -433,6 +656,9 @@ def search_sessions(
     prefer: list[str] | None = None,
     limit: int = 50,
     offset: int = 0,
+    compact: bool = False,
+    fallback: bool = False,
+    exclude_injected: bool = False,
 ) -> dict:
     """Session-level search: sessions are returned when at least one message
     matches every filter (including full-text *q*).
@@ -441,12 +667,14 @@ def search_sessions(
     index). Full-text queries aggregate lightweight FTS hits (up to 5000
     messages) without hydrating snippets/disk reads for non-returned rows,
     honoring ``prefer`` and computing ``best_message_id`` + ``best_snippet``
-    only for the returned page.
+    only for the returned page. ``compact``/``fallback``/``exclude_injected``
+    behave as in :func:`search_messages`.
     """
     norm_fields = tokenize.normalize_fields(fields)
     f = Filters(
         agents, roles, ts_from, ts_to, tools, cwd, session_id, subagent,
         models, use_tools_index=idx.tools_indexed(), cwd_exact=cwd_exact,
+        exclude_injected=exclude_injected,
     )
     where, params = f.sql()
     match = tokenize.fts_query(q, fields=norm_fields) if q and q.strip() else None
@@ -525,6 +753,8 @@ def search_sessions(
             }
             for r in rows
         ]
+        if compact:
+            items = [_compact_session_row(it) for it in items]
         return {"total": total, "items": items}
 
     # Full-text session aggregation: lightweight scan (no snippet hydration yet)
@@ -537,18 +767,34 @@ def search_sessions(
     order_sql = prefer_clause + (
         f"{rank} ASC" if effective_order != "ts" else "m.ts_ms DESC"
     )
-    hit_rows = idx.conn.execute(
-        f"""
-        SELECT m.id, m.session_rowid, m.agent, m.role, m.ts_ms, {rank} AS score
-        FROM messages_fts
-        JOIN messages m ON m.id = messages_fts.rowid
-        JOIN sessions s ON s.id = m.session_rowid
-        WHERE messages_fts MATCH ? AND {where}
-        ORDER BY {order_sql}
-        LIMIT 5000
-        """,
-        [match] + params,
-    ).fetchall()
+    fts_join = (
+        "FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid"
+        " JOIN sessions s ON s.id = m.session_rowid"
+    )
+
+    def _hits(expr: str) -> list:
+        return idx.conn.execute(
+            f"""
+            SELECT m.id, m.session_rowid, m.agent, m.role, m.ts_ms, {rank} AS score
+            {fts_join}
+            WHERE messages_fts MATCH ? AND {where}
+            ORDER BY {order_sql}
+            LIMIT 5000
+            """,
+            [expr] + params,
+        ).fetchall()
+
+    hit_rows = _hits(match)
+    relaxed = None
+    if fallback and not hit_rows:
+        for mode, build in _RELAXED_VARIANTS:
+            expr = build(q, fields=norm_fields)
+            if not expr or expr == match:
+                continue
+            hit_rows = _hits(expr)
+            if hit_rows:
+                relaxed = mode
+                break
 
     groups: dict[int, dict] = {}
     for r in hit_rows:
@@ -666,7 +912,12 @@ def search_sessions(
                 ),
             }
         )
-    return {"total": total, "items": items}
+    result: dict[str, Any] = {"total": total}
+    _annotate_zero_hits(result, q, match, total, relaxed)
+    if total == 0:
+        result["term_hits"] = _term_hits(idx, q, norm_fields, fts_join, where, params)
+    result["items"] = [_compact_session_row(it) for it in items] if compact else items
+    return result
 
 
 def list_models(

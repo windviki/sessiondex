@@ -2,17 +2,56 @@
 
 Transport: stdio (``sessiondex mcp``) for on-demand spawning, and
 streamable-HTTP mounted at ``/mcp`` when running ``sessiondex serve``.
+
+The tool surface follows the 2026-12 agent-usage audit
+(``docs/audits/2026-12-27-agent-usage-audit.md``): compact search rows
+emitted one per line, no structured-output duplicate of every payload,
+zero-hit diagnostics (per-term counts, automatic relaxation, index age), a
+single ``read_session`` tool, and a ``refresh_index`` that cannot exceed a
+client's tool timeout.
 """
 from __future__ import annotations
 
+import inspect
 import json
+import sqlite3
+import time
 from contextlib import contextmanager
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Literal, Optional
 
-from . import __version__, daemon, exporter, reader, search as search_mod, service
+import httpx
+
+from . import __version__, daemon, exporter, search as search_mod, service
 from .config import Config, load_config
 from .index import Index
-from .scanner import scan
+from .scanner import resolve_or_refresh, scan
+
+Role = Literal["user", "assistant"]
+Order = Literal["bm25", "ts", "tokens", "misses", "cost"]
+# Container formats plus the parts presets accepted as shorthand.
+Format = Literal[
+    "auto", "markdown", "md", "text", "txt", "json", "jsonl", "html", "outline",
+    "dialogue", "compact", "standard", "full", "tools_only",
+]
+
+# Older tool names stay callable (but are not advertised in tools/list) so
+# agents working from older skill text keep working; both route to
+# read_session.
+_HIDDEN_ALIASES = {"export_session": "read_session", "get_session_messages": "read_session"}
+
+_INSTRUCTIONS = (
+    "Search, read, and export local AI coding-agent session histories "
+    "(claude/zcode/kimi/dsh/qoder/opencode/antigravity/copilot).\n"
+    "Typical flow: search_sessions (or list_sessions to locate a conversation) -> "
+    "read_session. When the user gives a session id, pass it straight to read_session "
+    "(omit agent; an id that is not indexed yet triggers one automatic rescan). "
+    "For a long session start with read_session(format='outline'), then read just the "
+    "turns you need with start=/end=, around_message_id=, or tail=.\n"
+    "Zero-hit searches report per-term term_hits and the index age; call refresh_index "
+    "when the hint says the index is stale (it returns within seconds). ensure_service "
+    "is only for the Web UI / HTTP API / background auto-scanning - the search and read "
+    "tools work without it."
+)
 
 
 def _server_cls() -> Any:
@@ -34,25 +73,80 @@ def _csv(value: Optional[str]) -> list[str] | None:
     return out or None
 
 
+def _tool(mcp: Any) -> Any:
+    """``mcp.tool()`` with structured output turned off.
+
+    These tools return agent-facing text; the SDK would otherwise also
+    publish ``structuredContent={"result": <the same string>}``, and clients
+    that render both (Kimi, older ZCode) pay for every payload twice.
+    """
+    dec = mcp.tool
+    if "structured_output" in inspect.signature(dec).parameters:
+        return lambda fn: dec(structured_output=False)(fn)
+    return dec
+
+
+def _dumps(obj: Any) -> str:
+    """Agent-facing JSON.
+
+    Small payloads stay on one line. A payload carrying a list of rows is
+    emitted with one row per line, so clients that truncate long lines
+    (Kimi cuts a line at ~2 KB and spills the rest to a file) keep whole
+    rows instead of the head of one giant line. The result is still a single
+    valid JSON document.
+    """
+    inline = json.dumps(obj, ensure_ascii=False, default=str)
+    if len(inline) <= 1800:
+        return inline
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            if isinstance(val, list) and val:
+                head = {k: v for k, v in obj.items() if k != key}
+                prefix = json.dumps(head, ensure_ascii=False, default=str)[:-1]
+                sep = "" if prefix.endswith("{") else ", "
+                rows = ",\n".join(json.dumps(v, ensure_ascii=False, default=str) for v in val)
+                return prefix + sep + json.dumps(key) + ": [\n" + rows + "\n]}"
+    if isinstance(obj, list) and obj:
+        return "[\n" + ",\n".join(json.dumps(v, ensure_ascii=False, default=str) for v in obj) + "\n]"
+    return json.dumps(obj, ensure_ascii=False, indent=1, default=str)
+
+
+def _register_hidden_aliases(mcp: Any, aliases: dict[str, str]) -> None:
+    """Make *aliases* callable without advertising them in tools/list.
+
+    Relies on the tool manager's public ``add_tool``/``list_tools``; if the
+    SDK internals differ the aliases simply do not exist (callers get the
+    usual unknown-tool error), which is no worse than not having them.
+    """
+    tm = getattr(mcp, "_tool_manager", None)
+    if tm is None or not hasattr(tm, "add_tool") or not hasattr(tm, "list_tools"):
+        return
+    add_params = inspect.signature(tm.add_tool).parameters
+    for alias, canonical in aliases.items():
+        tool = tm.get_tool(canonical) if hasattr(tm, "get_tool") else None
+        if tool is None:
+            continue
+        kwargs: dict[str, Any] = {"name": alias, "description": f"Deprecated alias of {canonical}."}
+        if "structured_output" in add_params:
+            kwargs["structured_output"] = False
+        try:
+            tm.add_tool(tool.fn, **kwargs)
+        except Exception:  # noqa: BLE001 - aliases are best effort
+            continue
+    orig_list = tm.list_tools
+    hidden = set(aliases)
+
+    def list_tools() -> list[Any]:
+        return [t for t in orig_list() if t.name not in hidden]
+
+    tm.list_tools = list_tools  # type: ignore[method-assign]
+
+
 def build_mcp(cfg: Config | None = None) -> Any:
     cfg = cfg or load_config()
 
-    mcp: Any = _server_cls()(
-        "sessiondex",
-        version=__version__,
-        instructions=(
-            "Search, inspect, and export local AI coding-agent session histories "
-            "(claude/zcode/kimi/dsh/qoder/opencode/antigravity/copilot). "
-            "sessiondex runs a local background service (REST API, Web UI, periodic auto-scan; "
-            "OS login autostart is enabled by default via `service.autostart=true` and can be "
-            "disabled in config). If autostart is disabled or the local service is not running, "
-            "call `ensure_service` (or run `sessiondex service ensure`) FIRST before relying on "
-            "HTTP endpoints, the Web UI, or background scanning. "
-            "Search first, then use export_session (with format='outline' for large sessions, "
-            "parts= to pick specific fields, or output_path= to write transcripts directly to disk) "
-            "or get_session_messages for targeted slices."
-        ),
-    )
+    mcp: Any = _server_cls()("sessiondex", version=__version__, instructions=_INSTRUCTIONS)
+    tool = _tool(mcp)
 
     @contextmanager
     def _open_idx() -> Iterator[Index]:
@@ -79,11 +173,21 @@ def build_mcp(cfg: Config | None = None) -> Any:
             search_mod.parse_date(date_to, end=True) if date_to else None,
         )
 
-    @mcp.tool()
+    def _service_endpoint() -> tuple[str, dict[str, str]] | None:
+        """Base URL + auth headers of the local background service, or None
+        when it is not running."""
+        state = daemon.read_server_state(cfg)
+        if not state:
+            return None
+        base = state.get("url") or daemon.server_url(state.get("host", cfg.host), int(state.get("port", cfg.port)))
+        headers = {"authorization": f"Bearer {cfg.token}"} if cfg.token else {}
+        return base.rstrip("/"), headers
+
+    @tool
     def search_sessions(
         q: Optional[str] = None,
         agent: Optional[str] = None,
-        role: Optional[str] = None,
+        role: Optional[Role] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         tool: Optional[str] = None,
@@ -92,31 +196,35 @@ def build_mcp(cfg: Config | None = None) -> Any:
         cwd: Optional[str] = None,
         session_id: Optional[str] = None,
         subagent: Optional[bool] = None,
-        order: Optional[str] = None,
-        prefer: Optional[str] = None,
+        order: Optional[Order] = None,
+        prefer: Optional[Role] = None,
         limit: int = 20,
         offset: int = 0,
+        verbose: bool = False,
+        strict: bool = False,
+        include_injected: bool = False,
     ) -> str:
-        """Search indexed messages across local AI-agent session histories.
+        """Find messages by keyword across local AI-agent session histories, then read_session to continue.
 
-        q: keywords (CJK supported), multiple terms ANDed; empty = filter only.
+        q: keywords (CJK supported). All terms must match, but a zero-hit query is retried
+        loose and tagged `relaxed` unless strict=true; a true zero reports per-term
+        `term_hits` so you can see which term killed it instead of rewording blindly.
         agent: comma-separated names: claude, zcode, kimi, dsh, qoder, opencode,
-            antigravity (the agy CLI), copilot (VS Code Copilot Chat / Copilot CLI).
-        role: "user" or "assistant" (filters OUT the other role).
+            antigravity (the agy CLI), copilot (VS Code Copilot Chat / Copilot CLI). Omit = all.
+        role: "user" or "assistant" (filters OUT the other role). prefer: rank that role
+            first without filtering.
         date_from/date_to: "today", "yesterday", "-2h", "-7d", "YYYY-MM-DD" or ISO datetime.
-        tool: comma-separated tool names (e.g. Bash, Read, Edit).
-        model: comma-separated model ids or globs (case-insensitive, e.g. GLM-5*, deepseek-flash).
-        fields: comma-separated FTS fields to scope q: text, reasoning (or thinking),
-            tools, outputs. Omit to search all fields.
+        tool: comma-separated tool names (Bash, Read, Edit). model: ids or globs (GLM-5*).
+        fields: scope q to text, reasoning (thinking), tools, outputs.
         cwd: session working directory glob/prefix.
-        session_id: exact session id from a previous result.
-        subagent: true = subagent messages only, false = main only, omit = both.
+        session_id: restrict to one session; with order="ts" this is a compact chronological read.
+        subagent: true = subagent messages only, false = main only.
         order: "bm25" (relevance, default with q) or "ts" (newest first).
-        prefer: "user" or "assistant" — does NOT filter; ranks the preferred
-            role's matches at the top ("search everything, but these first").
-
-        Returns matched messages with snippets plus session metadata; then use
-        export_session or get_session_messages to read or save the session.
+        Each hit carries id (for around_message_id), agent, session_id, title, role, ts and a
+        snippet; verbose=true adds the full text, tool calls, locator and usage.
+        Harness-injected user rows (environment, skill catalogs, hook output) are excluded
+        unless include_injected=true. Results carry `index.age_s` and a `hint` whenever a
+        stale index could explain them.
         """
         try:
             ts_from, ts_to = _dates(date_from, date_to)
@@ -134,17 +242,23 @@ def build_mcp(cfg: Config | None = None) -> Any:
                     prefer=_csv(prefer),
                     limit=max(1, min(limit, 100)),
                     offset=max(0, offset),
+                    compact=not verbose,
+                    fallback=not strict,
+                    exclude_injected=not include_injected,
+                )
+                result["index"] = search_mod.index_envelope(
+                    idx, ts_from=ts_from, total=result["total"]
                 )
                 _maybe_add_service_hint(idx, result)
         except ValueError as exc:
             return json.dumps({"error": str(exc)})
-        return json.dumps(result, ensure_ascii=False)
+        return _dumps(result)
 
-    @mcp.tool()
+    @tool
     def list_sessions(
         q: Optional[str] = None,
         agent: Optional[str] = None,
-        role: Optional[str] = None,
+        role: Optional[Role] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         tool: Optional[str] = None,
@@ -152,18 +266,24 @@ def build_mcp(cfg: Config | None = None) -> Any:
         model: Optional[str] = None,
         fields: Optional[str] = None,
         subagent: Optional[bool] = None,
-        order: Optional[str] = None,
-        prefer: Optional[str] = None,
+        order: Optional[Order] = None,
+        prefer: Optional[Role] = None,
         limit: int = 20,
         offset: int = 0,
+        verbose: bool = False,
+        strict: bool = False,
+        include_injected: bool = False,
     ) -> str:
-        """List sessions (one row per conversation) matching filters; q matches
-        any message full-text. Supports agent, role, tool, model, fields, cwd,
-        date_from/date_to, subagent, order ("bm25"|"ts"|"tokens"|"misses"|"cost"),
-        prefer ("user"|"assistant"). Each session includes usage telemetry
-        (input/fresh/cache_read/cache_write/output tokens, cache_hit_rate,
-        large_cache_misses, native cost_usd); full-text hits also include
-        best_message_id and best_snippet."""
+        """List sessions (one row per conversation) matching filters; q matches any message full-text.
+
+        Filters combine freely (see search_sessions): agent, role, tool, model, fields, cwd,
+        date_from/date_to, subagent, prefer. order: "bm25" (default with q) | "ts" | "tokens" |
+        "misses" | "cost". q supports the same relaxed retry / term_hits diagnostics as
+        search_sessions; harness-injected rows are excluded unless include_injected=true.
+        Each row: agent, session_id, title, cwd, first_ts/last_ts, msg_count, models, and for a
+        full-text query matched_messages, best_message_id and best_snippet; verbose=true adds
+        token/cache/cost telemetry. Results carry `index.age_s` (+ `hint` when the index is stale).
+        """
         try:
             ts_from, ts_to = _dates(date_from, date_to)
             with _open_idx() as idx:
@@ -180,17 +300,26 @@ def build_mcp(cfg: Config | None = None) -> Any:
                     prefer=_csv(prefer),
                     limit=max(1, min(limit, 100)),
                     offset=max(0, offset),
+                    compact=not verbose,
+                    fallback=not strict,
+                    exclude_injected=not include_injected,
+                )
+                result["index"] = search_mod.index_envelope(
+                    idx, ts_from=ts_from, total=result["total"]
                 )
                 _maybe_add_service_hint(idx, result)
         except ValueError as exc:
             return json.dumps({"error": str(exc)})
-        return json.dumps(result, ensure_ascii=False)
+        return _dumps(result)
 
-    @mcp.tool()
-    def get_session_messages(
-        agent: str,
+    @tool
+    def read_session(
         session_id: str,
-        role: Optional[str] = None,
+        agent: Optional[str] = None,
+        format: Format = "auto",
+        parts: Optional[str] = None,
+        output_path: Optional[str] = None,
+        role: Optional[Role] = None,
         subagent: Optional[bool] = None,
         tool: Optional[str] = None,
         grep: Optional[str] = None,
@@ -202,114 +331,51 @@ def build_mcp(cfg: Config | None = None) -> Any:
         end: Optional[int] = None,
         tail: Optional[int] = None,
         offset: int = 0,
-        limit: int = 50,
-        parts: Optional[str] = None,
+        limit: Optional[int] = None,
         max_text_chars: Optional[int] = None,
         max_thinking_chars: Optional[int] = None,
         max_tool_output_chars: Optional[int] = None,
-        strip_reminders: bool = False,
-        include_raw: bool = False,
+        strip_reminders: bool = True,
+        include_usage: bool = False,
+        max_inline_chars: int = 120000,
     ) -> str:
-        """Read a session's messages from the original storage (JSON).
+        """Read a session - whole, sliced, or written to disk (replaces get_session_messages and export_session).
 
-        agent: agent name or "auto" to resolve by session_id.
-        session_id: full id or unambiguous prefix.
-        parts: optional preset ("dialogue"|"compact"|"standard"|"full"|"tools_only")
-            or comma-separated parts ("text,thinking,tools,tool_inputs,tool_outputs,raw").
-            Use parts="full" or parts="text,tool_outputs" instead of include_raw=true
-            to read complete tool inputs/outputs cleanly without giant raw payloads.
-        date_from/date_to: optional time window within the session.
-        start/end: 0-based index slice [start:end]; tail: last N matching messages.
-        around_message_id + context: center a window around a search hit id.
-        grep: regex/substring filter inside the session.
-        strip_reminders: remove injected system reminders and skill catalogs.
+        session_id: full id or unambiguous prefix/suffix. agent: omit to resolve by id.
+        format="outline" first for a long session: a compact turn map with [#start..#end]
+        ranges and per-turn id:, then read only the turns you need with start=/end= (or
+        around_message_id= with context=N, tail=N, grep=, role=, tool=).
+
+        format: auto = markdown (by output_path extension when writing); text (leanest for
+        reading); json / jsonl; html; or a parts preset as shorthand - "dialogue", "compact",
+        "standard", "full", "tools_only" mean markdown rendered with that preset.
+        parts: what each message contains. "dialogue" = text only; "compact" (default) = text +
+        tool-call summaries; "standard" = + thinking + 500-char output previews; "full" /
+        "tools_only" = full tool inputs & outputs. Or a comma list with +/- modifiers
+        ("text,tool_outputs", "standard,-thinking"); add "raw" for the raw records.
+        Slices are 0-based session positions [start:end] as printed in headers `[#n]`.
+        output_path: write the render to this file and return a small JSON manifest instead.
+        Inline renders longer than max_inline_chars are cut at a message boundary and end
+        with the index to continue from (start=...). strip_reminders drops harness-injected
+        environment / skill-catalog / hook text (on by default); include_usage=true adds
+        token/cache telemetry. An id missing from the index triggers one automatic rescan.
         """
         try:
             ts_from, ts_to = _dates(date_from, date_to)
             eff_ctx = max(0, min(context, 50)) if (around_message_id is not None or grep) else 0
             with _open_idx() as idx:
-                result = reader.session_messages(
-                    idx, agent, session_id,
-                    role=role, subagent=subagent, tools=_csv(tool), grep=grep,
-                    ts_from=ts_from, ts_to=ts_to,
-                    around_message_id=around_message_id,
-                    context=eff_ctx,
-                    start=start, end=end,
-                    tail=max(1, min(tail, 500)) if tail is not None else None,
-                    offset=max(0, offset),
-                    limit=None if tail is not None else max(1, min(limit, 500)),
-                    parts=parts,
-                    max_text_chars=max_text_chars,
-                    max_thinking_chars=max_thinking_chars,
-                    max_tool_output_chars=max_tool_output_chars,
-                    strip_reminders=strip_reminders,
-                    include_raw=include_raw,
-                    cfg=cfg,
-                )
-        except (ValueError, KeyError) as exc:
-            return json.dumps({"error": str(exc)})
-        if result is None:
-            return json.dumps({"error": f"session not found: {agent}/{session_id}"})
-        return json.dumps(result, ensure_ascii=False)
-
-    @mcp.tool()
-    def export_session(
-        agent: str,
-        session_id: str,
-        format: str = "auto",
-        parts: Optional[str] = None,
-        output_path: Optional[str] = None,
-        role: Optional[str] = None,
-        subagent: Optional[bool] = None,
-        tool: Optional[str] = None,
-        grep: Optional[str] = None,
-        date_from: Optional[str] = None,
-        date_to: Optional[str] = None,
-        around_message_id: Optional[int] = None,
-        context: Optional[int] = None,
-        start: Optional[int] = None,
-        end: Optional[int] = None,
-        tail: Optional[int] = None,
-        offset: int = 0,
-        limit: Optional[int] = None,
-        max_text_chars: Optional[int] = None,
-        max_thinking_chars: Optional[int] = None,
-        max_tool_output_chars: Optional[int] = None,
-        strip_reminders: bool = False,
-        max_inline_chars: int = 120000,
-    ) -> str:
-        """Extract and format all or part of a session as markdown, text, json,
-        jsonl, html, or outline — returned inline or written directly to disk.
-
-        Use this instead of writing custom dump scripts or calling include_raw=true!
-        - For a huge session, call with format="outline" first to get a compact
-          table of contents with [#start..#end] turn ranges, then export only the
-          needed slice with start=/end= or write the full export to output_path=.
-        - parts presets:
-            "dialogue"   = text only (clean human-assistant chat, skips empty tool steps)
-            "compact"    = text + tool call summaries (default)
-            "standard"   = text + thinking + tools + 500-char output previews
-            "full"       = text + thinking + tools + full tool inputs & full tool outputs
-            "tools_only" = tools + full tool inputs & outputs
-          Or combine parts with commas and +/- modifiers: e.g. "text,tool_outputs",
-          "standard,-thinking", "compact,+tool_outputs".
-        - output_path: if provided, writes the rendered file to disk (auto-inferring
-          format from extension when format="auto") and returns a tiny JSON manifest
-          ({path, format, parts, bytes, lines, total, matched, returned}).
-        """
-        try:
-            ts_from, ts_to = _dates(date_from, date_to)
-            eff_ctx = context if context is not None else (3 if around_message_id is not None else 0)
-            with _open_idx() as idx:
+                row, scanned = resolve_or_refresh(idx, agent, session_id, cfg=cfg)
+                if row is None:
+                    return _dumps(search_mod.not_found_payload(idx, agent, session_id, scanned))
                 res = exporter.export_session(
-                    idx, agent, session_id,
+                    idx, str(row["agent"]), str(row["session_id"]),
                     fmt=format,
                     parts=parts,
                     output_path=output_path,
                     role=role, subagent=subagent, tools=_csv(tool), grep=grep,
                     ts_from=ts_from, ts_to=ts_to,
                     around_message_id=around_message_id,
-                    context=max(0, min(eff_ctx, 50)),
+                    context=eff_ctx,
                     start=start, end=end,
                     tail=max(1, tail) if tail is not None else None,
                     offset=max(0, offset),
@@ -318,12 +384,13 @@ def build_mcp(cfg: Config | None = None) -> Any:
                     max_thinking_chars=max_thinking_chars,
                     max_tool_output_chars=max_tool_output_chars,
                     strip_reminders=strip_reminders,
+                    include_usage=include_usage,
                     cfg=cfg,
                 )
-        except (ValueError, KeyError, OSError) as exc:
+        except (ValueError, KeyError, OSError, sqlite3.Error) as exc:
             return json.dumps({"error": str(exc)})
         if res is None:
-            return json.dumps({"error": f"session not found: {agent}/{session_id}"})
+            return json.dumps({"error": f"session not found: {agent or 'auto'}/{session_id}"})
 
         if output_path is not None:
             manifest = {
@@ -334,28 +401,34 @@ def build_mcp(cfg: Config | None = None) -> Any:
 
         content = res["content"]
         cap = max(1000, int(max_inline_chars)) if max_inline_chars else 0
-        if cap and len(content) > cap:
-            note = (
-                f"\n\n[sessiondex: truncated inline output at {cap} of {len(content)} chars. "
-                "Pass output_path='/tmp/session.md' to save the full export to disk, "
-                "or narrow via format='outline', parts='dialogue', start/end, tail, or max_tool_output_chars.]\n"
-            )
-            return content[:cap] + note
+        if cap:
+            content, cut = exporter.truncate_inline(content, res["format"], cap)
+            if cut:
+                how = (
+                    f"Continue with start={cut['next_start']} (same filters)"
+                    if cut["next_start"] is not None
+                    else "Narrow the slice (start/end, tail, around_message_id) or max_*_chars"
+                )
+                content += (
+                    f"\n\n[sessiondex: inline output truncated at a message boundary - "
+                    f"{cut['shown_chars']} of {cut['total_chars']} chars shown (cap {cut['cap']}). "
+                    f"{how}, or pass output_path='/tmp/session.md' to write the full export to disk.]\n"
+                )
         return content
 
-    @mcp.tool()
+    @tool
     def list_agents() -> str:
         """List agents present in the index with session/message counts."""
         with _open_idx() as idx:
-            return json.dumps(search_mod.list_agents(idx), ensure_ascii=False)
+            return _dumps(search_mod.list_agents(idx))
 
-    @mcp.tool()
+    @tool
     def list_tools(agent: Optional[str] = None) -> str:
         """List tool names (Bash/Read/Edit/...) appearing in the index."""
         with _open_idx() as idx:
-            return json.dumps(search_mod.list_tools(idx, agent), ensure_ascii=False)
+            return _dumps(search_mod.list_tools(idx, agent))
 
-    @mcp.tool()
+    @tool
     def list_models(
         agent: Optional[str] = None,
         cwd: Optional[str] = None,
@@ -371,27 +444,94 @@ def build_mcp(cfg: Config | None = None) -> Any:
                 )
         except ValueError as exc:
             return json.dumps({"error": str(exc)})
-        return json.dumps(rows, ensure_ascii=False)
+        return _dumps(rows)
 
-    @mcp.tool()
+    def _refresh_via_service(only: list[str] | None, prune: bool, wait_seconds: int) -> dict[str, Any] | None:
+        """Trigger the scan on the running background service and wait up to
+        *wait_seconds* for it, so this tool stays well inside client tool
+        timeouts (3 of 13 historical refresh_index calls exceeded 30 s when
+        the scan ran in-process). None when the service is not usable."""
+        ep = _service_endpoint()
+        if ep is None:
+            return None
+        base, headers = ep
+        params = {"wait": "false", "prune": "true" if prune else "false"}
+        if only:
+            params["agent"] = ",".join(only)
+        try:
+            with httpx.Client(timeout=5.0, trust_env=False) as client:
+                health = client.get(f"{base}/api/health")
+                if health.status_code != 200:
+                    return None
+                before = int(health.json().get("last_scan") or 0)
+                trig = client.post(f"{base}/api/scan", params=params, headers=headers)
+                if trig.status_code >= 400:
+                    return None
+                started = trig.json()
+                deadline = time.time() + max(0, int(wait_seconds))
+                while True:
+                    h = client.get(f"{base}/api/health").json()
+                    if not h.get("scanning") and int(h.get("last_scan") or 0) > before:
+                        done, running = True, False
+                        break
+                    if time.time() >= deadline:
+                        done, running = False, True
+                        break
+                    time.sleep(0.4)
+        except (httpx.HTTPError, ValueError):
+            return None
+        last_ms = int(h.get("last_scan") or 0)
+        return {
+            "mode": "service",
+            # an older service without the async endpoint scans synchronously
+            # and returns plain stats: no "started" key means it did run
+            "started": bool(started.get("started", True)),
+            "already_running": bool(started.get("already_running")),
+            "done": done,
+            "still_running": running,
+            "sessions": h.get("sessions"),
+            "messages": h.get("messages"),
+            "index": {
+                "last_scan": exporter._iso(last_ms) if last_ms else None,
+                "age_s": max(0, (int(time.time() * 1000) - last_ms) // 1000) if last_ms else None,
+            },
+            **({"hint": "scan still running; results may be partial - call refresh_index again to wait for it"}
+               if running else {}),
+        }
+
+    @tool
     def refresh_index(
-        full: bool = False,
         agent: Optional[str] = None,
+        full: bool = False,
         prune: bool = False,
+        wait_seconds: int = 10,
     ) -> str:
-        """Incrementally rescan agent storage (or rebuild with full=true; pass
-        agent='zcode,claude' to limit scope, prune=true to clean deleted files)."""
+        """Incrementally rescan agent storage so recent or still-running sessions become searchable.
+
+        agent='zcode,claude' limits the scope; prune=true also drops deleted sources;
+        full=true rebuilds (slow, in-process, rarely needed). Returns within wait_seconds:
+        with the background service running the scan happens there and `done`/`still_running`
+        tells you whether it finished (call again to wait for it); otherwise it runs
+        in-process. read_session already rescans automatically for an unknown id - call
+        this when a search's `index.hint` says the index is stale.
+        """
+        only = _csv(agent)
+        if not full:
+            via_service = _refresh_via_service(only, prune, wait_seconds)
+            if via_service is not None:
+                return _dumps(via_service)
         with _open_idx() as idx:
-            stats = scan(idx, cfg=cfg, full=full, only=_csv(agent), prune=prune)
-            return json.dumps(stats.to_dict(), ensure_ascii=False)
+            stats = scan(idx, cfg=cfg, full=full, only=only, prune=prune)
+            out: dict[str, Any] = {**stats.to_dict(), "mode": "in-process", "done": True}
+            out["index"] = search_mod.index_envelope(idx)
+        return _dumps(out)
 
-    @mcp.tool()
+    @tool
     def ensure_service(start: bool = True) -> str:
-        """Check or start the local sessiondex background service (HTTP API + Web UI + periodic scan).
+        """Check or start the local sessiondex background service (HTTP API + Web UI + periodic auto-scan).
 
-        Use this first whenever `service.autostart` is disabled in config or the local
-        service is not running yet (e.g. before opening the Web UI, calling HTTP endpoints,
-        or relying on background scanning).
+        Only needed for the Web UI, the HTTP API, or background auto-scanning - the
+        search and read tools work on the index directly and refresh it themselves.
         - start=true (default): idempotently starts the local service in the background if
           stopped, without re-enabling OS login autostart when `service.autostart=false`.
         - start=false: read-only check returning runtime & OS autostart status.
@@ -404,8 +544,9 @@ def build_mcp(cfg: Config | None = None) -> Any:
             )
         except RuntimeError as exc:
             return json.dumps({"running": False, "started": False, "error": str(exc)}, ensure_ascii=False)
-        return json.dumps(res, ensure_ascii=False)
+        return _dumps(res)
 
+    _register_hidden_aliases(mcp, _HIDDEN_ALIASES)
     return mcp
 
 

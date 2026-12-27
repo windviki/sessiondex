@@ -56,12 +56,17 @@ Reconciles OS login autostart registration with `config.toml` (optional body
 `{"autostart": true|false}` updates `service.autostart` first). Protected by same-origin
 CSRF checks.
 
-## POST /api/scan?full=false&prune=false
+## POST /api/scan?full=false&prune=false&agent=&wait=true
 
 Run an incremental scan (or full rebuild with `full=true`; `prune=true` removes
-watermarks and messages for deleted source files) synchronously.
+watermarks and messages for deleted source files; `agent=zcode,claude` limits
+the scope) synchronously.
 Returns per-agent `{sessions, sources_scanned, sources_skipped, messages,
 errors}` and the total duration. `409` if a scan is already running.
+With `wait=false` the scan runs on a background thread and the call returns
+`{started, already_running, last_scan}` at once (MCP `refresh_index` uses this
+so it never exceeds a client tool timeout); poll `GET /api/health` for
+`scanning` / `last_scan`.
 
 ## GET /api/agents
 
@@ -213,12 +218,17 @@ for SQLite agents. `404` if the record can no longer be found.
 
 While `sessiondex serve` is running, `POST /mcp` speaks MCP
 streamable-HTTP (any MCP client can point at it). Tools mirror the REST
-surface: `ensure_service`, `search_sessions`, `list_sessions`, `get_session_messages`,
-`export_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`.
-Tool arguments use the same names as the REST query parameters; `export_session`
-additionally accepts `output_path` to write directly to disk and return a compact
-manifest, and `ensure_service` lets agents check or start the local background
-service on demand when OS autostart is disabled.
+surface: `ensure_service`, `search_sessions`, `list_sessions`, `read_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`
+(`get_session_messages` / `export_session` remain callable as hidden aliases of
+`read_session`). Unlike the REST rows, the tools return compact agent-facing rows
+(one per line), relax a zero-hit AND query automatically (`strict=true` to opt
+out), exclude harness-injected user rows (`include_injected=true` to opt in) and
+attach `index.age_s` with a staleness `hint`. `read_session` accepts `output_path`
+to write directly to disk and return a compact manifest, cuts inline renders at a
+message boundary with a `start=` continuation, and omits token/cache telemetry
+unless `include_usage=true`; `refresh_index` delegates to `POST /api/scan?wait=false`
+while the service runs; and `ensure_service` lets agents check or start the local
+background service on demand when OS autostart is disabled.
 
 ## Examples
 

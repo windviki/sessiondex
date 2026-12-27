@@ -187,10 +187,13 @@ thinking, tool inputs, and tool outputs when reading on demand.
   (`/api/config`, `/api/service/sync`) + optional background scan thread (dedicated SQLite
   connection per scan/read in WAL mode) + MCP streamable-HTTP mounted at `/mcp`; optional
   bearer-token auth and same-origin/loopback CSRF checks.
-- `mcp_server.py` — one `MCPServer` (mcp 2.x; FastMCP for 1.x) exposing nine
-  tools (`ensure_service`, `search_sessions`, `list_sessions`, `get_session_messages`,
-  `export_session`, `list_agents`, `list_tools`, `list_models`,
-  `refresh_index`); stdio via `sessiondex mcp`.
+- `mcp_server.py` — one `MCPServer` (mcp 2.x; FastMCP for 1.x) exposing eight
+  tools (`ensure_service`, `search_sessions`, `list_sessions`, `read_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`); `get_session_messages`/`export_session` are hidden
+  aliases of `read_session`. Agent-facing output is compact (one row per line,
+  no structured-content duplicate) and self-explaining (per-term hits,
+  automatic relaxation, index age) — see
+  [audits/2026-12-27-agent-usage-audit.md](audits/2026-12-27-agent-usage-audit.md);
+  stdio via `sessiondex mcp`.
 
 ## Failure modes & guarantees
 

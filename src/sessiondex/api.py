@@ -200,14 +200,16 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         finally:
             conn_idx.close()
 
-    def _do_scan(full: bool, prune: bool = False) -> dict:
+    def _do_scan(
+        full: bool, prune: bool = False, only: Optional[list[str]] = None
+    ) -> dict:
         with idx_lock:
             if state["scanning"]:
                 raise HTTPException(409, "a scan is already running")
             state["scanning"] = True
         try:
             with _dedicated_idx() as scan_idx:
-                stats = scan(scan_idx, cfg=cfg, full=full, prune=prune)
+                stats = scan(scan_idx, cfg=cfg, full=full, prune=prune, only=only)
             state["last_scan"] = time.time()
             return stats.to_dict()
         finally:
@@ -351,10 +353,35 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         }
 
     @app.post("/api/scan")
-    def trigger_scan(request: Request, full: bool = False, prune: bool = False) -> dict:
+    def trigger_scan(
+        request: Request,
+        full: bool = False,
+        prune: bool = False,
+        agent: Optional[str] = None,
+        wait: bool = True,
+    ) -> dict:
+        """Run a scan. ``agent`` limits it to a comma-separated agent list.
+        ``wait=false`` starts it on a background thread and returns at once
+        (poll ``/api/health`` for ``scanning``/``last_scan``) — the form MCP
+        ``refresh_index`` uses so it never exceeds a client's tool timeout."""
         if not _valid_origin(request):
             raise HTTPException(403, "cross-origin request rejected")
-        return _do_scan(full, prune=prune)
+        only = [a.strip() for a in (agent or "").split(",") if a.strip()] or None
+        if wait:
+            return _do_scan(full, prune=prune, only=only)
+        with idx_lock:
+            busy = state["scanning"]
+        if busy:
+            return {"started": False, "already_running": True, "last_scan": state.get("last_scan")}
+
+        def _bg() -> None:
+            try:
+                _do_scan(full, prune=prune, only=only)
+            except HTTPException:
+                pass  # lost the start race to another trigger; that one scans
+
+        threading.Thread(target=_bg, daemon=True, name="sessiondex-scan-api").start()
+        return {"started": True, "already_running": False, "last_scan": state.get("last_scan")}
 
     @app.get("/api/agents")
     def agents() -> list[dict]:

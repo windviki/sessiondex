@@ -1,8 +1,8 @@
 # Registering sessiondex as a tool in your agents
 
-sessiondex ships an MCP server (`ensure_service`, `search_sessions`, `list_sessions`,
-`get_session_messages`, `export_session`, `list_agents`, `list_tools`,
-`list_models`, `refresh_index`) with two
+sessiondex ships an MCP server (`ensure_service`, `search_sessions`, `list_sessions`, `read_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`;
+`get_session_messages` and `export_session` remain callable as hidden aliases of
+`read_session`) with two
 transports:
 
 - **stdio** (zero-daemon, recommended): `<SESSIONDEX> mcp`
@@ -198,7 +198,9 @@ Login autostart is enabled by default (`service.autostart = true`) and can be tu
 via `sessiondex config service.autostart false` or `sessiondex service disable`. When
 autostart is off, agents can call the MCP `ensure_service` tool or run
 `sessiondex service ensure` before relying on HTTP endpoints, the Web UI, or periodic
-background indexing.
+background indexing. The search/read tools do not need the service: they read the
+index directly, report its age with every result, and rescan it themselves
+(`refresh_index`, or automatically for an unknown session id).
 
 Set `SESSIONDEX_TOKEN` (or `[server] token` in `config.toml`) to require
 `Authorization: Bearer <token>`.

@@ -132,6 +132,8 @@ FORMAT_ALIASES: dict[str, str] = {
     "toc": "outline",
     "summary": "outline",
 }
+# Parts presets also accepted as a `format` shorthand (see export_session)
+_PRESET_FORMATS = ("dialogue", "compact", "standard", "full", "tools_only")
 
 FORMAT_MIME: dict[str, str] = {
     "markdown": "text/markdown; charset=utf-8",
@@ -168,6 +170,8 @@ _REMINDER_PATTERNS = (
     re.compile(r"<system-reminder>.*?</system-reminder>", re.S | re.I),
     re.compile(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", re.S),
     re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.S),
+    # Kimi Code prepends UserPromptSubmit hook output to the real prompt
+    re.compile(r'<hook_result\b[^>]*>.*?</hook_result>\s*', re.S),
     re.compile(r"<task-notification>.*?</task-notification>", re.S | re.I),
     re.compile(r"<local-command-caveat>.*?</local-command-caveat>", re.S | re.I),
     re.compile(r"<command-name>.*?</command-name>", re.S | re.I),
@@ -310,6 +314,61 @@ def _clip(text: str, max_chars: int | None) -> tuple[str, bool]:
     return text[:max_chars] + f"\n… [truncated {len(text) - max_chars} chars]", True
 
 
+# Message-header patterns of the line-oriented renderers, used to cut an
+# inline render between messages rather than mid-message.
+_MSG_HEADER = {
+    "markdown": re.compile(r"^## \[#(\d+)\]", re.M),
+    "text": re.compile(r"^\[#(\d+)\]", re.M),
+}
+_NOTE_ROOM = 700  # chars reserved for the truncation note appended by callers
+
+
+def truncate_inline(
+    content: str, fmt: str, max_chars: int | None
+) -> tuple[str, dict[str, Any] | None]:
+    """Cut *content* to roughly *max_chars* at a message boundary.
+
+    Returns ``(content, info)`` with ``info`` None when nothing was cut.
+    Otherwise ``info`` carries the canonical index of the first message NOT
+    shown (``next_start``) so the caller can resume with ``start=next_start``
+    instead of guessing a smaller slice. Markdown/text cut before the header
+    of the first unshown message; jsonl before its line; other formats fall
+    back to a hard cut.
+    """
+    if not max_chars or max_chars <= 0 or len(content) <= max_chars:
+        return content, None
+    budget = max(1, max_chars - _NOTE_ROOM)
+    cut_at: int | None = None
+    next_start: int | None = None
+    rx = _MSG_HEADER.get(fmt)
+    if rx is not None:
+        headers = [m for m in rx.finditer(content) if m.start() < budget]
+        if headers:
+            cut_at = headers[-1].start()
+            next_start = int(headers[-1].group(1))
+    elif fmt == "jsonl":
+        pos = 0
+        for line in content.splitlines(keepends=True):
+            if pos + len(line) > budget:
+                break
+            pos += len(line)
+        if pos > 0:
+            cut_at = pos
+            try:
+                next_start = json.loads(content[pos:].split("\n", 1)[0])["index"]
+            except Exception:  # noqa: BLE001 - best effort
+                next_start = None
+    if cut_at is None:
+        cut_at = max_chars
+    head = content[:cut_at].rstrip()
+    return head, {
+        "next_start": next_start,
+        "cap": int(max_chars),
+        "total_chars": len(content),
+        "shown_chars": len(head),
+    }
+
+
 def _iso(ms: int | None) -> str | None:
     if not ms:
         return None
@@ -373,6 +432,7 @@ def _project_message(
     max_text_chars: int | None = None,
     max_thinking_chars: int | None = None,
     max_tool_output_chars: int | None = None,
+    include_usage: bool = True,
 ) -> tuple[dict[str, Any], bool]:
     """Build a projected message dict containing only requested *parts*.
 
@@ -393,7 +453,7 @@ def _project_message(
     }
     if rec.subagent_id:
         item["subagent_id"] = rec.subagent_id
-    if rec.usage is not None and rec.usage.has_data():
+    if include_usage and rec.usage is not None and rec.usage.has_data():
         u_dict = rec.usage.to_dict()
         if model_mod.is_large_cache_miss(
             rec.usage.input_tokens,
@@ -480,9 +540,14 @@ def extract_session(
     max_tool_output_chars: int | None = None,
     strip_reminders: bool = False,
     skip_empty: bool | None = None,
+    include_usage: bool = True,
     cfg: Config | None = None,
 ) -> dict[str, Any] | None:
-    """Extract and project messages from a session's original storage."""
+    """Extract and project messages from a session's original storage.
+
+    ``include_usage=False`` drops per-message and session telemetry (usage
+    dicts, subagent breakdown, cache-miss events) — for readers that want
+    the transcript, not the bill."""
     row = idx.resolve_session(agent, session_id)
     if row is None:
         return None
@@ -596,6 +661,7 @@ def extract_session(
             max_text_chars=max_text_chars,
             max_thinking_chars=max_thinking_chars,
             max_tool_output_chars=max_tool_output_chars,
+            include_usage=include_usage,
         )
         if eff_skip_empty and not has_content:
             continue
@@ -617,7 +683,11 @@ def extract_session(
 
     models = [m for m in str(row.get("models") or "").split(",") if m]
     thr = cfg.cache_miss_threshold if cfg is not None else None
-    stats = idx.session_usage_breakdown(int(row["id"]), cache_miss_threshold=thr)
+    stats = (
+        idx.session_usage_breakdown(int(row["id"]), cache_miss_threshold=thr)
+        if include_usage
+        else None
+    )
     return {
         "agent": resolved_agent,
         "session_id": resolved_sid,
@@ -630,7 +700,7 @@ def extract_session(
             "last_ts": _iso(row.get("last_ts") or 0),
             "msg_count": row.get("msg_count") or total_all,
             "models": models,
-            "usage": stats.get("usage"),
+            "usage": (stats or {}).get("usage"),
             "stats": stats,
         },
         "parts": list(resolved_parts),
@@ -652,6 +722,7 @@ def build_outline(
     *,
     strip_reminders: bool = True,
     preview_chars: int = 160,
+    include_usage: bool = True,
     cfg: Config | None = None,
 ) -> dict[str, Any] | None:
     """Build a compact structural table of contents for a session.
@@ -770,7 +841,8 @@ def build_outline(
             cur_turn["end_index"] = pos
             if rec.role == "assistant":
                 cur_turn["assistant_steps"] += 1
-                _add_turn_usage(cur_turn["_usage"], rec)
+                if include_usage:
+                    _add_turn_usage(cur_turn["_usage"], rec)
                 for t in rec.tools:
                     if t.name:
                         cur_turn["tools"][t.name] += 1
@@ -790,7 +862,7 @@ def build_outline(
             cost_usd=u_acc["cost_usd"] if u_acc["has_cost"] else None,
             large_cache_misses=u_acc["large_cache_misses"],
             large_cache_miss_tokens=u_acc["large_cache_miss_tokens"],
-        )
+        ) if include_usage else None
 
     stats = idx.session_usage_breakdown(int(row["id"]), cache_miss_threshold=thr)
     return {
@@ -809,8 +881,14 @@ def build_outline(
         "role_counts": dict(role_counts),
         "subagent_messages": subagent_msgs,
         "tool_counts": dict(tool_counts.most_common(30)),
-        "usage": stats.get("usage"),
-        "stats": stats,
+        # Structural child-session roster stays available even without usage
+        # telemetry (an agent may want to read a subagent by id).
+        "subagents": [
+            {"id": sa.get("id"), "kind": sa.get("kind"), "msg_count": sa.get("msg_count", 0)}
+            for sa in (stats.get("subagents") or [])
+        ],
+        "usage": stats.get("usage") if include_usage else None,
+        "stats": stats if include_usage else None,
         "turns": turns,
     }
 
@@ -1234,7 +1312,7 @@ def render_outline(outline: dict[str, Any]) -> str:
     if u_line:
         lines.append(f"- **Usage**: {u_line}")
     stats = outline.get("stats") or {}
-    subagents = stats.get("subagents") or []
+    subagents = stats.get("subagents") or outline.get("subagents") or []
     if subagents:
         lines.append(f"- **Subagents**: {len(subagents)}")
         for sa in subagents[:10]:
@@ -1302,6 +1380,7 @@ def export_session(
     max_tool_output_chars: int | None = None,
     strip_reminders: bool = False,
     skip_empty: bool | None = None,
+    include_usage: bool = True,
     cfg: Config | None = None,
 ) -> dict[str, Any] | None:
     """Extract, format, and optionally write a session transcript to disk.
@@ -1310,8 +1389,17 @@ def export_session(
     containing ``content`` (rendered string), ``format``, ``mime_type``,
     ``agent``, ``session_id``, ``title``, ``parts``, ``total``, ``matched``,
     ``returned``, ``bytes``, ``lines``, and (when *output_path* is given)
-    ``path``.
+    ``path``. ``include_usage=False`` omits token/cache telemetry from the
+    render (and the heavy ``data.session.stats`` payload).
     """
+    # Shorthand: a parts preset name given as the format (format="dialogue")
+    # means markdown rendered with that preset. Agents reach for this
+    # naturally — it used to be an "invalid format" error.
+    key = (fmt or "").strip().lower()
+    if key in _PRESET_FORMATS:
+        if parts is None:
+            parts = key
+        fmt = "markdown"
     resolved_fmt = normalize_format(fmt, output_path=output_path)
 
     if resolved_fmt == "outline":
@@ -1320,6 +1408,7 @@ def export_session(
             agent,
             session_id,
             strip_reminders=True,
+            include_usage=include_usage,
             cfg=cfg,
         )
         if outline is None:
@@ -1363,6 +1452,7 @@ def export_session(
             max_tool_output_chars=max_tool_output_chars,
             strip_reminders=strip_reminders,
             skip_empty=skip_empty,
+            include_usage=include_usage,
             cfg=cfg,
         )
         if data is None:
