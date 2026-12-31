@@ -151,6 +151,7 @@ skill registration, and verification.
 | working dir | `--cwd "/src/project*"` | `cwd=/src/project*` |
 | session id (exact or prefix) | `--session <id-or-prefix>` | `session=<id>` (REST) / `session_id=<id>` (MCP) |
 | subagent only / main only | `--subagent / --main-only` | `subagent=true/false` |
+| storage tier | `--storage all\|live\|archived` | `storage=all\|live\|archived` |
 | order | `--order bm25\|ts\|tokens\|misses\|cost` | `order=bm25\|ts` (search) / `+\|tokens\|misses\|cost` (sessions) |
 | agent-friendly output & diagnostics | `--compact`, `--relaxed`, `--include-injected` | MCP defaults on (`verbose`, `strict`, `include_injected`); REST opt-in |
 
@@ -196,28 +197,79 @@ sessiondex export claude <id> --tail 10 -P standard,-thinking -o /tmp/review.htm
   model context window. Inline renders over `max_inline_chars` are cut at a
   message/turn boundary and end with the `start=` index to continue from.
 
+## Lossless Session Archiving & Cloud-to-PC Cold Backup
+
+Most agents treat native "archiving" as a UI hide flag (0 bytes reclaimed).
+`sessiondex archive` packs completed session trees from all 8 agents into
+immutable, self-contained **`.sdx` (`sdx/1`)** dual-layer bundles (uncompressed
+`ZIP_STORED` outer container + 1 MiB framed Zstd L6 canonical stream for `<1 ms`
+random reads + SHA-256-verified raw transcripts, sidecars, and media). Archived
+sessions keep their original `agent` identity under an orthogonal
+`storage = live | archive` dimension, remain seamlessly searchable/exportable
+across CLI, REST, MCP, and Web UI (including offline external drives), and
+reclaim ~83–89 % of raw disk usage.
+
+```bash
+# 1. Preview eligible old session trees, skipped active locks, and non-session cache advisories
+sessiondex archive plan --older-than 30d
+
+# 2. Archive safely (defaults to --no-purge) and verify SHA-256 + frames independently
+sessiondex archive run --older-than 30d
+sessiondex archive verify --all
+# Optional: purge verified sources (with interactive confirmation or --yes; compacts SQLite DBs)
+sessiondex archive purge-source --batch <run_id>
+
+# 3. Cloud -> Local PC receipt-gated cold migration
+sessiondex archive pack-transfer --dest-label local-pc --out transfers/batch.manifest.json
+sessiondex archive export-batch --manifest transfers/batch.manifest.json --out-dir /tmp/sdx-batch --split-gb 2
+# Transfer via rsync / rclone / filesctl, then verify & index on the local PC:
+sessiondex archive receive --manifest batch.manifest.json --source ~/Downloads/sdx-batch/ --receipt-out batch.receipt.json
+# Back on the cloud host: unlink receipt-verified .sdx files, leave ledger relocation stubs & compact index.sqlite
+sessiondex archive purge-cloud --receipt batch.receipt.json --compact-index
+
+# 4. Multi-mount cold drives, search, cache cleanup & on-demand native restore
+sessiondex archive mounts add cold_hdd /Volumes/ColdDrive/sessiondex-archive --removable
+sessiondex archive mounts list
+sessiondex search "ch011" --storage archived
+sessiondex archive restore zcode <session_id>
+sessiondex archive clean-caches --apply          # explicit cleanup of non-session caches reported in `plan`
+```
+
+Safe defaults (`[archive]` in `config.toml`): `include_antigravity_db = false`,
+`include_opencode_events = false`, `include_kimi_server_events = false` (each
+opt-in via config or CLI flag). Non-session caches are never silently deleted
+during archiving. See the full specification and benchmark study in
+[docs/proposals/2026-12-31-lossless-archive-design.md](docs/proposals/2026-12-31-lossless-archive-design.md).
+
 ## Interfaces
 
 - **Web UI** — embedded zero-dependency SPA hosted at `http://127.0.0.1:8765/`
   by `sessiondex web` or `sessiondex serve` (opt-out via `[web] enabled = false`
   in `config.toml`, `SESSIONDEX_WEB=0`, or `--no-web`). Supports all 8 agents,
-  workspace grouping, combinable filters, jump-to-match highlighting, turn outline,
-  edit diffs, raw record inspection, insights heatmap/keyword cloud, Settings modal (`,`),
-  and direct export.
-- **CLI** — `scan` / `search` / `sessions` / `stats` / `models` / `show` / `export` /
-  `status` / `agents` / `tools` / `serve` (`--detach`, `--web/--no-web`) /
-  `web` / `stop` / `service` (`status`/`ensure`/`start`/`stop`/`restart`/`install`/`uninstall`/`enable`/`disable`/`sync`) /
+  workspace grouping, `All`/`Live`/`Archived` storage filtering, `ARCHIVED` &
+  `OFFLINE` badges, archived raw artifacts/media preview drawer, graceful offline
+  (503) & relocated (410) notices, combinable filters, jump-to-match highlighting,
+  turn outline, edit diffs, raw record inspection, insights heatmap/keyword cloud,
+  Settings modal (`,`) with live Archive Mounts table, and direct export.
+- **CLI** — `scan` (`--archive-only`) / `search` / `sessions` / `stats` /
+  `models` / `show` / `export` / `status` / `agents` / `tools` (with `--storage`) /
+  `archive` (`status`/`plan`/`run`/`verify`/`purge-source`/`pack-transfer`/
+  `export-batch`/`receive`/`purge-cloud`/`dedup`/`restore`/`mounts`/`clean-caches`) /
+  `serve` (`--detach`, `--web/--no-web`) / `web` / `stop` /
+  `service` (`status`/`ensure`/`start`/`stop`/`restart`/`install`/`uninstall`/`enable`/`disable`/`sync`) /
   `config` (`--list`, `--show-origin`, `<key>`, `<key> <value>`, `--unset`, `--init`, `--raw`, `--path`, `--json`) / `mcp`
   (all list/search commands take `--json`; `show`/`export`/`stats` accept unambiguous
   session-id prefixes and `auto` agent resolution; `sessions`/`models`/`stats`/`export`
   include token, fresh-input, cache-hit, large-cache-miss, subagent-breakdown, and native-cost telemetry).
 - **REST API** — FastAPI on `127.0.0.1:8765` (bind/token configurable), live
   OpenAPI docs at `/docs`. Endpoints: `/api/search`, `/api/sessions`,
-  `/api/sessions/{agent}/{id}/stats`, `/api/sessions/{agent}/{id}/messages`,
-  `/api/sessions/{agent}/{id}/outline`, `/api/sessions/{agent}/{id}/export`,
+  `/api/archives`, `/api/sessions/{agent}/{id}/stats`,
+  `/api/sessions/{agent}/{id}/messages`, `/api/sessions/{agent}/{id}/outline`,
+  `/api/sessions/{agent}/{id}/export`, `/api/sessions/{agent}/{id}/artifacts`,
   `/api/workspaces`, `/api/insights`, `/api/agents`, `/api/tools`, `/api/models`,
   `/api/config` (`GET`/`PUT`), `/api/service/sync`, `/api/scan`, `/api/health`,
-  `/api/messages/read`. Details in [docs/api.md](docs/api.md).
+  `/api/messages/read` (with `?storage=all|live|archived` and HTTP `503` offline /
+  `410` relocated responses). Details in [docs/api.md](docs/api.md).
 - **MCP server** — stdio (`sessiondex mcp`) or streamable-HTTP (`/mcp` while
   serving). Tools: `ensure_service`, `search_sessions`, `list_sessions`, `read_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`. Search returns compact rows (one per line)
   with per-term `term_hits`, automatic relaxation and the index age on a

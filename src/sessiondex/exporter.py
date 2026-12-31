@@ -30,7 +30,12 @@ from . import model as model_mod
 from .config import Config
 from .index import Index, message_key, usage_summary_dict
 from .model import MessageRecord, SessionMeta
-from .provider import provider_for
+from .provider import provider_for_session
+from .reader import (
+    _archive_session_meta,
+    _meta_from_row,
+    check_relocated_session,
+)
 
 
 def _fmt_tok(n: int) -> str:
@@ -456,20 +461,6 @@ def _iso(ms: int | None) -> str | None:
     )
 
 
-def _meta_from_row(row: dict[str, Any]) -> SessionMeta:
-    import orjson
-
-    return SessionMeta(
-        agent=row["agent"],
-        session_id=row["session_id"],
-        title=row.get("title") or "",
-        cwd=row.get("cwd") or "",
-        file_path=row.get("file_path") or "",
-        subagent=bool(row.get("subagent")),
-        sources=orjson.loads(row.get("sources") or "[]"),
-    )
-
-
 def _compile_grep(pattern: str) -> re.Pattern[str]:
     try:
         return re.compile(pattern, re.IGNORECASE)
@@ -646,7 +637,7 @@ def extract_session(
         target_key = str(mrow["msg_key"])
 
     msg_ids = idx.message_ids_for_session(int(row["id"]))
-    provider = provider_for(resolved_agent, cfg=cfg)
+    provider = provider_for_session(row, cfg=cfg)
     meta = _meta_from_row(row)
 
     all_records: list[tuple[int, int | None, MessageRecord, dict[str, Any] | None]] = []
@@ -777,6 +768,7 @@ def extract_session(
             "last_ts": _iso(row.get("last_ts") or 0),
             "msg_count": row.get("msg_count") or total_all,
             "models": models,
+            **_archive_session_meta(idx, row, online_hint=True),
             "usage": (stats or {}).get("usage"),
             "stats": stats,
         },
@@ -814,7 +806,7 @@ def build_outline(
     resolved_agent = str(row["agent"])
     resolved_sid = str(row["session_id"])
     msg_ids = idx.message_ids_for_session(int(row["id"]))
-    provider = provider_for(resolved_agent, cfg=cfg)
+    provider = provider_for_session(row, cfg=cfg)
     meta = _meta_from_row(row)
     thr = cfg.cache_miss_threshold if cfg is not None else model_mod.LARGE_CACHE_MISS_TOKENS
 
@@ -953,6 +945,7 @@ def build_outline(
             "first_ts": _iso(row.get("first_ts") or 0),
             "last_ts": _iso(row.get("last_ts") or 0),
             "models": models_seen or [m for m in str(row.get("models") or "").split(",") if m],
+            **_archive_session_meta(idx, row, online_hint=True),
         },
         "total_messages": total,
         "role_counts": dict(role_counts),

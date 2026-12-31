@@ -37,6 +37,14 @@ Claude-Code-compatible JSONL. Same block model; `sessionId` on every
 record; first lines carry `workspace-directories` / `runtime-config`. Human
 input is usually a plain string content.
 
+- Discovers both root transcripts (`*/*.jsonl`) and flat/nested subagent
+  transcripts (`*/*/subagents/**/*.jsonl`, tagged `subagent=True` with
+  `parent_session_id`).
+- Supports cross-worktree sessions where a session's main transcript and
+  subagents are split across different git worktree project slug directories
+  under `~/.qoder-cn/projects/`, merging all source files under the shared
+  `session_id`.
+
 ## Kimi Code — `~/.kimi-code/sessions/wd_<name>_<hash>/session_<uuid>/`
 
 - `state.json`: `{id, title, cwd|workDir, createdAt, updatedAt, agents{main, agent-N}}` —
@@ -54,6 +62,10 @@ input is usually a plain string content.
     `step`: `step.begin`, `content.part` (`part.text` / `part.think`), tool
     events, then `step.end` (model may appear on `profile.bind`, `llm.request`,
     `usage.record`, or `step.end`). Tool-only steps are indexed too.
+  - `usage.record` token counters use `inputOther` (non-cached prompt tokens),
+    `inputCacheRead`, and `inputCacheCreation` (disjoint from `inputOther`);
+    `parse_usage_dict()` recognizes all three keys so input and cache telemetry
+    are computed accurately.
 - Legacy tool calls attach to the most recent assistant message. Step-based
   calls attach to their own step; incremental scans retain a rewind marker
   until `step.end` so results appended later are not lost.
@@ -61,29 +73,35 @@ input is usually a plain string content.
 ## dsh (DeepSeek) — `~/.dsh/sessions/<sanitized-cwd>/<session-dir>/`
 
 - Session dir `session-<uuid>` (main) or bare `<uuid>` (subagent, header
-  `origin: "subagent"`); payload `session.v4.jsonl.zstd` — **zstd-compressed
-  JSONL, possibly multiple concatenated frames**.
-- First record: `{"type":"session","version":4,"id","createdAt","cwd","origin"}`.
+  `origin: "subagent"` or non-empty `parentSession`); payload is
+  `session.v4.jsonl.zstd`, `session.v3.jsonl.zstd`, or legacy v0
+  `session.jsonl.zstd` — **zstd-compressed JSONL, possibly multiple
+  concatenated frames**.
+- First record: `{"type":"session","version":3|4,"id","createdAt","cwd","origin","parentSession"}`
+  (`parentSession` links subagent trees alongside legacy `parentId` /
+  `parentSessionId`).
 - Envelope `{"type","seq","time"(epoch ms),"data"}` with types:
+  - `session/title` → updates the session title (`data.title` or `title`)
   - `user/message` → `data.content[]` text blocks
   - `assistant/message` → `data.message.content[]` (`reasoning`, `text`,
     `tool-call` blocks whose `arguments` is a **JSON-encoded string**)
-  - `tool/call`, `tool/result` → `data.message.content[]` with
-    `toolCallId` correlation
-- Legacy `session.jsonl.zstd` (version 0) is parsed with the same envelope
-  rules where possible.
+  - `tool/call`, `tool/result` → `data.message.content[]` with `toolCallId`
+    correlation, including v0 nested `{"type":"tool-result","toolCallId",
+    "content":[...]}` blocks.
 
 ## ZCode — `~/.zcode/cli/db/db.sqlite` (WAL)
 
 - Tables `session` / `message` / `part` with JSON `data` columns.
 - `session`: `id` (`sess_<uuid>`, subagents `sess_subagent_agent_<uuid>`),
   `directory` (= cwd), `title`, `task_type` ∈ `interactive|subagent_child|fork`,
-  `time_created`/`time_updated` epoch ms.
+  `time_created`/`time_updated` epoch ms, and `time_deleted` (soft-deleted
+  rows are filtered out via `time_deleted IS NULL`).
 - `message.data`: `role`, `time.created` (ms), optional `path.cwd` /
   `contextSnapshot.envInfo.cwd`.
 - `part.data` types: `text`, `reasoning`, `tool`
   (`{callID, tool, state{status, input, output}}`), `step-start`,
-  `step-finish`, `timeline`.
+  `step-finish`, `timeline`. Parts are ordered by `sequence, time_created, id`
+  whenever the `sequence` column is present (falling back to `rowid`).
 
 ## OpenCode — `~/.local/share/opencode/opencode.db` (WAL)
 
@@ -142,12 +160,15 @@ not set (deduplicated by conversation id).
 - The workspace folder comes from
   the sibling `workspaceStorage/<hash>/workspace.json` (`folder` / `workspace`
   `file://` URI, percent-decoded and NFC-normalized; `vscode-remote://` URIs
-  also decode to their remote path). On Windows the user root is
+  also decode to their remote path), with fallback to `meta.json` for
+  `code-server` workspaces. On Windows the user root is
   `%APPDATA%\Code\User` (with corresponding Insiders/Exploration/VSCodium
   editions), on macOS `~/Library/Application Support/Code/User`, and on Linux
-  `~/.config/Code/User`. Portable VS Code is discovered via
-  `%VSCODE_PORTABLE%\user-data\User`. Drive-letter and UNC file URIs are
-  converted to native-usable paths.
+  `~/.config/Code/User`, plus Linux **`code-server`**
+  (`$XDG_DATA_HOME/code-server/User`, default `~/.local/share/code-server/User`),
+  `~/.vscode-server/data/User`, and `~/.vscode-server-insiders/data/User`.
+  Portable VS Code is discovered via `%VSCODE_PORTABLE%\user-data\User`.
+  Drive-letter and UNC file URIs are converted to native-usable paths.
 - In JSONL files, each line is an op: `{"kind":0,"v":{…}}` is the initial state (`sessionId`,
   `creationDate`, optional `customTitle`, `requests[]`); `{"kind":1,"k":[…],"v":…}`
   sets a path (e.g. `customTitle`); `{"kind":2,"k":[…],"v":[…],"i":n}`
@@ -165,8 +186,15 @@ not set (deduplicated by conversation id).
   an `{input, output, isError}` object).
   A retried response can re-append items, so tool calls are merged by
   `toolCallId` and thinking blocks deduped by `id`.
-- Unexpected large `kind:1` lines (request `result` metadata, token counters,
-  `outputBuffer`) are skipped without parsing.
+- Request `result` lines (including large `kind:1` payloads up to 8 MiB) are
+  inspected for `result.metadata.toolCallResults` — flattening nested VS Code
+  `PromptElement` AST nodes back onto matching `toolCallId` calls so
+  non-terminal tool outputs (`copilot_readFile`, `listDirectory`, `createFile`,
+  etc.) are captured — as well as `promptTokens`, `outputTokens`,
+  `completionTokens`, `cacheReadTokens`, `cacheWriteTokens`, `cost`, and
+  `result.details` (resolving the actual model name when `modelId` is
+  `copilot/auto`). Other unrelated large `kind:1` lines (e.g. `outputBuffer`,
+  `inputState`) are skipped without full JSON parsing.
 
 ## Copilot agent host / CLI — `~/.copilot/session-state/<uuid>/`
 
@@ -192,7 +220,66 @@ ZCode / OpenCode databases are opened with a quoted `file:…?mode=ro` URI, whic
 handles Windows drive letters, UNC paths, spaces and URI-special characters. A read-only open can fail
 when the WAL needs recovery and no writer is alive; sessiondex then copies
 db + `-wal` into its cache dir and recovers the snapshot there. The agent's
-own database is never written to. Antigravity's summaries database is
-only consulted for titles, workspaces and parent links: it is opened
+own database is never written to. When an external `VACUUM` compacts the DB and
+renumbers `rowid`s below the persisted `msg_wm` / `part_wm` watermarks,
+`SqliteProvider` detects `MAX(rowid) < watermark` and automatically resets both
+watermarks to `0` so incremental scanning self-heals. Antigravity's summaries
+database is only consulted for titles, workspaces and parent links: it is opened
 `mode=ro` with the same snapshot-copy fallback when a stale WAL needs recovery,
 and an unreadable file leaves the transcripts indexable without that metadata.
+
+## sessiondex `.sdx` (`sdx/1`) Lossless Archive Format
+
+Archived session trees are stored as immutable, self-contained `.sdx` bundles
+under `<archive_root>` (default `$XDG_DATA_HOME/sessiondex/archive` on POSIX,
+`%LOCALAPPDATA%\sessiondex\archive` on Windows, plus optional mount roots in
+`[archive.mounts]`):
+
+```text
+<archive_root>/
+├── .sessiondex-archive.json              # sdx-mount/1 sentinel (mount_id, label, removable)
+├── ledger.jsonl                          # append-only NDJSON audit log + relocation stubs
+├── transfers/<batch_id>.{manifest,receipt}.json
+└── <agent>/<YYYY>/<MM>/<YYYYMMDD>__<safe_root_id>__<hash8>.sdx
+```
+
+- **Atomic unit**: one connected root session tree (root session + child
+  subagents; ZCode `fork` sessions stay independent roots; orphan subagents are
+  archived with `"orphan_subagent": true`).
+- **Outer container**: standard `ZIP_STORED` (uncompressed outer container,
+  `allowZip64=True`, UTF-8 flag `0x800`), enabling O(1) central-directory access
+  and direct frame seeking while remaining unpackable with standard `unzip` +
+  `zstd -d`.
+- **Internal dual-layer layout**:
+  - `manifest.json` (`"schema": "sdx/1"`): bundle metadata (`archive_id`,
+    `archived_at`, `source_host`, `agent`, `root_session_id`,
+    `canonical_tree_sha256`), `sessions[]` table (with `idx`, metadata, usage,
+    `canonical_member`, `frames_member`), `raw_summary`, and SHA-256 + byte
+    size for every member.
+  - `canonical/s/<idx>.jsonl.zst` + `canonical/s/<idx>.frames.json`: untruncated
+    canonical message records compressed as 1 MiB target Zstd L6 frames (with
+    Zstd content checksums); `frames.json` stores
+    `[[start_seq, count, byte_offset, comp_size], ...]` for `<1 ms` O(1) random
+    frame seeking.
+  - `raw/manifest.json` (`"schema": "sdx-raw/1"`): per-entry relative path,
+    `category` (`media` | `sidecar` | `transcript` | `native_db`), `size`,
+    `sha256`, `stored_member`, and agent restore recipe.
+  - `raw/transcripts.tar.zst` & `raw/sidecars.tar.zst`: single-frame Zstd L6 PAX
+    tarballs holding original transcripts / SQLite row exports + DDL and text
+    sidecars (overflow tool outputs, artifacts, file-history, checkpoints,
+    `chatEditingSessions/`).
+  - `raw/native_db/<safe>.db.zst` (optional, e.g. Antigravity `.db` captured via
+    SQLite `backup()` when `include_antigravity_db = true`).
+  - `raw/media/<sha256[:16]>__<safe_name>`: already-compressed images/media
+    stored uncompressed (`ZIP_STORED`) for zero-copy streaming.
+- **Cross-platform safety**: all archive paths are POSIX UTF-8 NFC; absolute
+  paths, Windows drive prefixes, `..` traversals, and OS symlinks/hardlinks are
+  rejected (symlinks are recorded only as metadata in `raw/manifest.json`);
+  Windows reserved names (`CON`, `NUL`, `COM1`–`LPT9`, etc.) are prefixed with
+  `s_`.
+- **Mount-relative locator**: indexed archive messages store
+  `{"kind":"sdx","mount_id":"...","relpath":"...","session_idx":0,"session_id":"...","seq":N,"frame":F,"line_in_frame":L}`
+  and source URI `sdx://<mount_id>/<relpath>`, so changing drive letters or
+  mount paths never invalidates the index. Full rationale and per-agent raw
+  collection details live in
+  [docs/proposals/2026-12-31-lossless-archive-design.md](proposals/2026-12-31-lossless-archive-design.md).

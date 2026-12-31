@@ -35,6 +35,14 @@ python -m venv .venv
 The index defaults to `%LOCALAPPDATA%\sessiondex\index.sqlite` (or
 `%USERPROFILE%\AppData\Local\sessiondex\index.sqlite` when `LOCALAPPDATA` is
 unset). `SESSIONDEX_CACHE_DIR` and `SESSIONDEX_INDEX` override these locations.
+Lossless `.sdx` archives default to `%LOCALAPPDATA%\sessiondex\archive`
+(override via `SESSIONDEX_ARCHIVE_DIR` or `[archive] dir` in `config.toml`).
+External drives can be registered under `[archive.mounts]` (e.g.
+`cold_hdd = "E:/Backups/sessiondex-archive"`) — if Windows changes the drive
+letter later (`E:` → `F:`), run `sessiondex archive mounts add cold_hdd F:/Backups/sessiondex-archive`
+and existing index entries keep working immediately without rebuilding
+`index.sqlite`. Unplugging a removable archive drive is offline-safe:
+`sessiondex scan --prune` never deletes indexed rows for an offline mount.
 
 ## Local Web UI, git-style `config`, and Windows login autostart
 
@@ -69,8 +77,8 @@ to disable hosting the Web UI while keeping the REST API and MCP endpoint active
 | Claude Code | `%USERPROFILE%\.claude\projects` | `SESSIONDEX_CLAUDE_DIR` points to `.claude` |
 | ZCode | `%USERPROFILE%\.zcode\cli\db\db.sqlite` | `SESSIONDEX_ZCODE_DB` |
 | Kimi Code | `%USERPROFILE%\.kimi-code\sessions` | `SESSIONDEX_KIMI_DIR` points to `.kimi-code` |
-| dsh (DeepSeek) | `%USERPROFILE%\.dsh\sessions` | `SESSIONDEX_DSH_DIR` points to `.dsh` |
-| Qoder | `%USERPROFILE%\.qoder-cn\projects` | `SESSIONDEX_QODER_DIR` points to `.qoder-cn` |
+| dsh (DeepSeek) | `%USERPROFILE%\.dsh\sessions` (`v4`, `v3`, and `v0` + `parentSession` subagents) | `SESSIONDEX_DSH_DIR` points to `.dsh` |
+| Qoder | `%USERPROFILE%\.qoder-cn\projects` (main + cross-worktree subagents) | `SESSIONDEX_QODER_DIR` points to `.qoder-cn` |
 | OpenCode | `%USERPROFILE%\.local\share\opencode\opencode.db` | `SESSIONDEX_OPENCODE_DB`; OpenCode's own `OPENCODE_DB` is also honored |
 | Antigravity (`agy`) | `%USERPROFILE%\.gemini\antigravity-cli` and `%USERPROFILE%\.gemini\antigravity` | `SESSIONDEX_ANTIGRAVITY_DIR` |
 | Copilot CLI | `%USERPROFILE%\.copilot\session-state` | `SESSIONDEX_COPILOT_DIR`; Copilot's own `COPILOT_HOME` is also honored |

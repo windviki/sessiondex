@@ -6,11 +6,30 @@ import html
 import re
 import time
 import unicodedata
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import AGENTS, model as model_mod, tokenize
 from .config import _home
 from .index import Index, usage_summary_dict
+
+if TYPE_CHECKING:
+    from .config import Config
+
+
+def _normalize_storage(storage: str | None) -> str | None:
+    """Normalize optional storage filter (``all`` | ``live`` | ``archived`` | ``archive``)."""
+    if storage is None:
+        return None
+    val = str(storage).strip().lower()
+    if not val or val == "all":
+        return None
+    if val == "live":
+        return "live"
+    if val in ("archive", "archived"):
+        return "archive"
+    raise ValueError(
+        f"invalid storage filter: {storage!r}; expected one of: all, live, archived"
+    )
 
 _CJK_CHAR = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]")
 _WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:/|//)")
@@ -134,6 +153,10 @@ def _compact_msg_row(full: dict) -> dict:
         out["ts"] = full["ts"]
     if full.get("subagent") or sess.get("subagent"):
         out["subagent"] = True
+    if sess.get("storage") == "archive":
+        out["storage"] = "archive"
+        if sess.get("archive_online") is False:
+            out["archive_online"] = False
     out["snippet"] = plain_snippet(full.get("snippet"))
     return out
 
@@ -152,6 +175,10 @@ def _compact_session_row(full: dict, *, include_usage: bool = False) -> dict:
         out["subagent"] = True
     if full.get("parent_session_id"):
         out["parent_session_id"] = full["parent_session_id"]
+    if full.get("storage") == "archive":
+        out["storage"] = "archive"
+        if full.get("archive_online") is False:
+            out["archive_online"] = False
     if include_usage and full.get("usage"):
         out["usage"] = full["usage"]
     return out
@@ -186,14 +213,28 @@ def index_envelope(
 
 
 def not_found_payload(
-    idx: Index, agent: str | None, session_id: str, scanned: list[str] | None = None
+    idx: Index,
+    agent: str | None,
+    session_id: str,
+    scanned: list[str] | None = None,
+    *,
+    cfg: Config | None = None,
 ) -> dict[str, Any]:
     """A ``session not found`` the caller can act on: the index age, what
-    was rescanned, and ids that look like what they meant."""
+    was rescanned, relocated archive ledger stubs, and ids that look like
+    what they meant."""
     sid = (session_id or "").strip()
     ag = (agent or "").strip().lower()
     out: dict[str, Any] = {"error": f"session not found: {ag or 'auto'}/{sid}"}
     out["index"] = index_envelope(idx)
+    if cfg is not None and sid:
+        from . import reader
+
+        relocated = reader.check_relocated_session(cfg, ag or None, sid)
+        if relocated is not None:
+            out["relocated"] = relocated
+            out["hint"] = relocated["message"]
+            return out
     unknown_agent = ag not in ("", "auto", "*") and ag not in AGENTS
     suggestions: list[str] = []
     if sid and ag not in ("", "auto", "*"):
@@ -306,6 +347,7 @@ class Filters:
         use_tools_index: bool = False,
         cwd_exact: bool = False,
         exclude_injected: bool = False,
+        storage: str | None = None,
     ):
         self.agents = [a.strip().lower() for a in agents or [] if a.strip()]
         self.roles = [r.strip().lower() for r in roles or [] if r.strip()]
@@ -319,6 +361,7 @@ class Filters:
         self.models = [m.strip() for m in models or [] if m.strip()]
         self.use_tools_index = use_tools_index
         self.exclude_injected = bool(exclude_injected)
+        self.storage = _normalize_storage(storage)
 
     def sql(self, msg_alias: str = "m", sess_alias: str = "s") -> tuple[str, list]:
         where: list[str] = []
@@ -372,6 +415,9 @@ class Filters:
         if self.subagent is not None:
             where.append(f"{msg_alias}.subagent = ?")
             params.append(int(self.subagent))
+        if self.storage:
+            where.append(f"{sess_alias}.storage = ?")
+            params.append(self.storage)
         if self.models:
             clauses: list[str] = []
             for m_pat in self.models:
@@ -432,15 +478,26 @@ def _iso(ms: int | None) -> str | None:
     )
 
 
-def _msg_row(row: Any, query: str | None) -> dict:
+def _msg_row(row: Any, query: str | None, *, cfg: Config | None = None) -> dict:
     import orjson
 
     d = dict(row)
+    sess_storage = str(d.pop("session_storage", "live") or "live")
+    sess_archived_at = int(d.pop("session_archived_at", 0) or 0)
+    sess_source_host = str(d.pop("session_source_host", "") or "")
+    sess_archive_mount = str(d.pop("session_archive_mount", "") or "")
+    raw_online = d.pop("session_archive_online", 1)
+    sess_archive_online = True if sess_storage != "archive" else bool(raw_online)
     session = {
         "session_id": d.pop("session_id", None),
         "title": d.pop("title", None),
         "cwd": d.pop("session_cwd", None),
         "subagent": bool(d.pop("session_sub", 0)),
+        "storage": sess_storage,
+        "archived_at": sess_archived_at,
+        "source_host": sess_source_host,
+        "archive_mount": sess_archive_mount,
+        "archive_online": sess_archive_online,
     }
     text = d.get("text") or ""
     reasoning = d.get("reasoning") or ""
@@ -463,7 +520,7 @@ def _msg_row(row: Any, query: str | None) -> dict:
             snippet = "[tools] " + t_snip
     if query and "<mark>" not in snippet:
         # the hit is beyond the stored excerpts — regenerate from source
-        deep = _deep_snippet(d.get("agent"), locator, query)
+        deep = _deep_snippet(d.get("agent"), locator, query, cfg=cfg)
         if deep:
             snippet = deep
     if not snippet:
@@ -519,14 +576,16 @@ def _msg_row(row: Any, query: str | None) -> dict:
     return out
 
 
-def _deep_snippet(agent: str | None, locator: dict, query: str) -> str:
+def _deep_snippet(
+    agent: str | None, locator: dict, query: str, *, cfg: Config | None = None
+) -> str:
     """Snippet from the original storage for hits outside stored excerpts."""
     if not agent or not locator:
         return ""
     from . import reader
 
     try:
-        context = reader.context_text(agent, locator)
+        context = reader.context_text(agent, locator, cfg=cfg)
     except Exception:  # noqa: BLE001 - snippet is best-effort
         return ""
     snip = make_snippet(context, query)
@@ -613,7 +672,7 @@ def _count_injected_hits(
     unfiltered = Filters(
         f.agents, f.roles, f.ts_from, f.ts_to, f.tools, f.cwd, f.session_id,
         f.subagent, f.models, use_tools_index=f.use_tools_index,
-        cwd_exact=f.cwd_exact, exclude_injected=False,
+        cwd_exact=f.cwd_exact, exclude_injected=False, storage=f.storage,
     )
     where_all, params_all = unfiltered.sql()
     join = (
@@ -669,6 +728,8 @@ def search_messages(
     compact: bool = False,
     fallback: bool = False,
     exclude_injected: bool = False,
+    storage: str | None = None,
+    cfg: Config | None = None,
 ) -> dict:
     """Message-level search.
 
@@ -682,17 +743,18 @@ def search_messages(
     consumption. ``fallback`` relaxes a zero-hit AND query (``loose`` then
     ``any``) and tags the result with ``relaxed``; a true zero or any-relaxed
     result gets ``term_hits``. ``exclude_injected`` drops harness-injected
-    role=user rows.
+    role=user rows. ``storage`` filters by ``all`` | ``live`` | ``archived``.
     """
     norm_fields = tokenize.normalize_fields(fields)
     resolved_sid = _resolve_session_filter(idx, agents, session_id)
     f = Filters(
         agents, roles, ts_from, ts_to, tools, cwd, resolved_sid, subagent,
         models, use_tools_index=idx.tools_indexed(),
-        exclude_injected=exclude_injected,
+        exclude_injected=exclude_injected, storage=storage,
     )
     where, params = f.sql()
     join_sessions = " JOIN sessions s ON s.id = m.session_rowid"
+    join_mounts = " LEFT JOIN archive_mounts am ON am.mount_id = s.archive_mount"
     terms = tokenize.fts_terms(q) if q and q.strip() else []
     match = tokenize.fts_query(q, fields=norm_fields) if terms else None
     prefer_clause = ""
@@ -719,9 +781,14 @@ def search_messages(
         rows = idx.conn.execute(
             f"""
             SELECT m.*, s.session_id, s.title, s.cwd AS session_cwd,
-                   s.subagent AS session_sub
+                   s.subagent AS session_sub,
+                   s.storage AS session_storage,
+                   s.archived_at AS session_archived_at,
+                   s.source_host AS session_source_host,
+                   s.archive_mount AS session_archive_mount,
+                   CASE WHEN s.storage = 'archive' THEN COALESCE(am.online, 0) ELSE 1 END AS session_archive_online
                    {f', {rank} AS score' if expr else ''}
-            {join} WHERE {cond}
+            {join}{join_mounts} WHERE {cond}
             ORDER BY {order_sql}
             LIMIT ? OFFSET ?
             """,
@@ -759,24 +826,33 @@ def search_messages(
                 f"{inj_hits} match(es) exist in harness-injected user rows (excluded by default); "
                 "pass include_injected=true (CLI: --include-injected) to include them"
             )
-    items = [_msg_row(r, q) for r in rows]
+    items = [_msg_row(r, q, cfg=cfg) for r in rows]
     result["items"] = [_compact_msg_row(it) for it in items] if compact else items
     return result
 
 
-def _snippet_for_message(idx: Index, msg_id: int, query: str | None) -> str:
+def _snippet_for_message(
+    idx: Index, msg_id: int, query: str | None, *, cfg: Config | None = None
+) -> str:
     row = idx.conn.execute(
         """
         SELECT m.*, s.session_id, s.title, s.cwd AS session_cwd,
-               s.subagent AS session_sub
-        FROM messages m JOIN sessions s ON s.id = m.session_rowid
+               s.subagent AS session_sub,
+               s.storage AS session_storage,
+               s.archived_at AS session_archived_at,
+               s.source_host AS session_source_host,
+               s.archive_mount AS session_archive_mount,
+               CASE WHEN s.storage = 'archive' THEN COALESCE(am.online, 0) ELSE 1 END AS session_archive_online
+        FROM messages m
+        JOIN sessions s ON s.id = m.session_rowid
+        LEFT JOIN archive_mounts am ON am.mount_id = s.archive_mount
         WHERE m.id = ?
         """,
         (msg_id,),
     ).fetchone()
     if row is None:
         return ""
-    return _msg_row(row, query).get("snippet") or ""
+    return _msg_row(row, query, cfg=cfg).get("snippet") or ""
 
 
 def search_sessions(
@@ -801,6 +877,8 @@ def search_sessions(
     compact: bool = False,
     fallback: bool = False,
     exclude_injected: bool = False,
+    storage: str | None = None,
+    cfg: Config | None = None,
 ) -> dict:
     """Session-level search: sessions are returned when at least one message
     matches every filter (including full-text *q*).
@@ -809,15 +887,15 @@ def search_sessions(
     index). Full-text queries aggregate lightweight FTS hits (up to 5000
     messages) without hydrating snippets/disk reads for non-returned rows,
     honoring ``prefer`` and computing ``best_message_id`` + ``best_snippet``
-    only for the returned page. ``compact``/``fallback``/``exclude_injected``
-    behave as in :func:`search_messages`.
+    only for the returned page. ``compact``/``fallback``/``exclude_injected``/
+    ``storage`` behave as in :func:`search_messages`.
     """
     norm_fields = tokenize.normalize_fields(fields)
     resolved_sid = _resolve_session_filter(idx, agents, session_id)
     f = Filters(
         agents, roles, ts_from, ts_to, tools, cwd, resolved_sid, subagent,
         models, use_tools_index=idx.tools_indexed(), cwd_exact=cwd_exact,
-        exclude_injected=exclude_injected,
+        exclude_injected=exclude_injected, storage=storage,
     )
     where, params = f.sql()
     join_sessions = " JOIN sessions s ON s.id = m.session_rowid"
@@ -857,13 +935,17 @@ def search_sessions(
             SELECT s.id AS srow, s.agent, s.session_id, s.title, s.cwd,
                    s.subagent, s.parent_session_id, s.first_ts, s.last_ts,
                    s.msg_count, s.models,
+                   s.storage, s.archived_at, s.source_host, s.archive_mount,
+                   CASE WHEN s.storage = 'archive' THEN COALESCE(am.online, 0) ELSE 1 END AS archive_online,
                    s.input_tokens, s.fresh_input_tokens, s.cache_read_tokens,
                    s.cache_write_tokens, s.output_tokens, s.reasoning_tokens,
                    s.cost_usd, s.large_cache_misses, s.large_cache_miss_tokens,
                    COUNT(*) AS matched, MAX(m.ts_ms) AS latest_ts,
                    MAX(m.id) AS latest_msg_id,
                    {pref_expr} AS pref_rank
-            FROM messages m JOIN sessions s ON s.id = m.session_rowid
+            FROM messages m
+            JOIN sessions s ON s.id = m.session_rowid
+            LEFT JOIN archive_mounts am ON am.mount_id = s.archive_mount
             WHERE {where}
             GROUP BY s.id
             ORDER BY pref_rank ASC, {sess_order_sql}
@@ -879,6 +961,11 @@ def search_sessions(
                 "cwd": r["cwd"] or "",
                 "subagent": bool(r["subagent"]),
                 "parent_session_id": r["parent_session_id"] or "",
+                "storage": str(r["storage"] or "live"),
+                "archived_at": int(r["archived_at"] or 0),
+                "source_host": str(r["source_host"] or ""),
+                "archive_mount": str(r["archive_mount"] or ""),
+                "archive_online": True if str(r["storage"] or "live") != "archive" else bool(r["archive_online"]),
                 "first_ts": _iso(r["first_ts"] or 0),
                 "last_ts": _iso(r["last_ts"] or r["latest_ts"]),
                 "msg_count": r["msg_count"] or r["matched"],
@@ -1034,9 +1121,15 @@ def search_sessions(
         )
     total = len(ranked)
     page = ranked[int(offset) : int(offset) + int(limit)]
+    mount_online_map = {
+        m["mount_id"]: bool(m["online"]) for m in idx.list_archive_mounts()
+    }
     items = []
     for g in page:
         row = idx.get_session_row(g["srow"]) or {}
+        st = str(row.get("storage") or "live")
+        am_id = str(row.get("archive_mount") or "")
+        am_online = True if st != "archive" else bool(mount_online_map.get(am_id, False))
         items.append(
             {
                 "agent": row.get("agent") or g["agent"],
@@ -1045,6 +1138,11 @@ def search_sessions(
                 "cwd": row.get("cwd") or "",
                 "subagent": bool(row.get("subagent", False)),
                 "parent_session_id": row.get("parent_session_id") or "",
+                "storage": st,
+                "archived_at": int(row.get("archived_at") or 0),
+                "source_host": str(row.get("source_host") or ""),
+                "archive_mount": am_id,
+                "archive_online": am_online,
                 "first_ts": _iso(row.get("first_ts") or 0),
                 "last_ts": _iso(row.get("last_ts") or g["latest"]),
                 "msg_count": row.get("msg_count", g["matched"]),
@@ -1053,7 +1151,7 @@ def search_sessions(
                     m for m in str(row.get("models") or "").split(",") if m
                 ],
                 "best_message_id": g["best_msg_id"],
-                "best_snippet": _snippet_for_message(idx, g["best_msg_id"], q),
+                "best_snippet": _snippet_for_message(idx, g["best_msg_id"], q, cfg=cfg),
                 "usage": usage_summary_dict(
                     input_tokens=row.get("input_tokens") or 0,
                     fresh_input_tokens=row.get("fresh_input_tokens") or 0,
@@ -1099,6 +1197,7 @@ def list_models(
     cwd: str | None = None,
     ts_from: int | None = None,
     ts_to: int | None = None,
+    storage: str | None = None,
 ) -> list[dict]:
     """Distinct models in the index, with message/session/token/cost counts."""
     where = ["m.model <> ''"]
@@ -1117,6 +1216,10 @@ def list_models(
     if ts_to is not None:
         where.append("m.ts_ms <= ?")
         params.append(ts_to)
+    norm_storage = _normalize_storage(storage)
+    if norm_storage:
+        where.append("s.storage = ?")
+        params.append(norm_storage)
     thr = model_mod.LARGE_CACHE_MISS_TOKENS
     miss_cond = (
         "m.input_tokens > 0 AND m.fresh_input_tokens >= ? AND CAST(m.cache_read_tokens AS REAL) / m.input_tokens < 0.5"
@@ -1167,9 +1270,12 @@ def list_models(
     ]
 
 
-def list_agents(idx: Index) -> list[dict]:
+def list_agents(idx: Index, *, storage: str | None = None) -> list[dict]:
+    norm_storage = _normalize_storage(storage)
+    where = "WHERE storage = ?" if norm_storage else ""
+    params = [norm_storage] if norm_storage else []
     rows = idx.conn.execute(
-        """
+        f"""
         SELECT agent, COUNT(*) AS sessions, SUM(msg_count) AS messages,
                MAX(last_ts) AS last_ts,
                COALESCE(SUM(input_tokens), 0) AS input_tokens,
@@ -1181,8 +1287,9 @@ def list_agents(idx: Index) -> list[dict]:
                SUM(cost_usd) AS cost_usd,
                COALESCE(SUM(large_cache_misses), 0) AS large_cache_misses,
                COALESCE(SUM(large_cache_miss_tokens), 0) AS large_cache_miss_tokens
-        FROM sessions GROUP BY agent ORDER BY agent
-        """
+        FROM sessions {where} GROUP BY agent ORDER BY agent
+        """,
+        params,
     ).fetchall()
     return [
         {
@@ -1206,9 +1313,30 @@ def list_agents(idx: Index) -> list[dict]:
     ]
 
 
-def list_tools(idx: Index, agent: str | None = None) -> list[dict]:
+def list_tools(
+    idx: Index, agent: str | None = None, *, storage: str | None = None
+) -> list[dict]:
     ag = (agent or "").strip().lower() or None
+    norm_storage = _normalize_storage(storage)
     if idx.tools_indexed():
+        if norm_storage:
+            where_parts = ["s.storage = ?"]
+            params: list = [norm_storage]
+            if ag:
+                where_parts.append("mt.agent = ?")
+                params.append(ag)
+            rows = idx.conn.execute(
+                f"""
+                SELECT mt.tool_name AS name, COUNT(*) AS n
+                FROM message_tools mt
+                JOIN messages m ON m.id = mt.message_id
+                JOIN sessions s ON s.id = m.session_rowid
+                WHERE {' AND '.join(where_parts)}
+                GROUP BY mt.tool_name ORDER BY n DESC LIMIT 500
+                """,
+                params,
+            ).fetchall()
+            return [{"tool": r["name"], "count": r["n"]} for r in rows]
         where, params = ("agent = ?", [ag]) if ag else ("1=1", [])
         rows = idx.conn.execute(
             f"""
@@ -1220,12 +1348,22 @@ def list_tools(idx: Index, agent: str | None = None) -> list[dict]:
             params,
         ).fetchall()
         return [{"tool": r["name"], "count": r["n"]} for r in rows]
-    where, params = ("m.agent = ?", [ag]) if ag else ("1=1", [])
+    where_parts = []
+    params = []
+    if ag:
+        where_parts.append("m.agent = ?")
+        params.append(ag)
+    join_s = ""
+    if norm_storage:
+        join_s = " JOIN sessions s ON s.id = m.session_rowid"
+        where_parts.append("s.storage = ?")
+        params.append(norm_storage)
+    cond = " AND ".join(where_parts) if where_parts else "1=1"
     rows = idx.conn.execute(
         f"""
         SELECT json_extract(je.value, '$.name') AS name, COUNT(*) AS n
-        FROM messages m, json_each(m.tools) je
-        WHERE {where} AND json_extract(je.value, '$.name') IS NOT NULL
+        FROM messages m{join_s}, json_each(m.tools) je
+        WHERE {cond} AND json_extract(je.value, '$.name') IS NOT NULL
         GROUP BY name ORDER BY n DESC LIMIT 500
         """,
         params,
@@ -1240,6 +1378,7 @@ def list_workspaces(
     subagent: bool | None = None,
     ts_from: int | None = None,
     ts_to: int | None = None,
+    storage: str | None = None,
     limit: int = 200,
 ) -> list[dict]:
     """Aggregate sessions by working directory (real NFC-normalized cwd)."""
@@ -1258,6 +1397,10 @@ def list_workspaces(
     if ts_to is not None:
         where.append("s.first_ts <= ?")
         params.append(ts_to)
+    norm_storage = _normalize_storage(storage)
+    if norm_storage:
+        where.append("s.storage = ?")
+        params.append(norm_storage)
     cond = " AND ".join(where) if where else "1=1"
     rows = idx.conn.execute(
         f"""
@@ -1400,6 +1543,7 @@ def get_insights(
     agents: list[str] | None = None,
     cwd: str | None = None,
     days: int = 90,
+    storage: str | None = None,
 ) -> dict:
     """Lightweight analytics snapshot over the index for the Web UI Insights view."""
     import collections
@@ -1421,6 +1565,10 @@ def get_insights(
         clause, glob = _cwd_sql(cwd.strip(), "s.cwd")
         where.append(clause)
         params.append(glob)
+    norm_storage = _normalize_storage(storage)
+    if norm_storage:
+        where.append("s.storage = ?")
+        params.append(norm_storage)
 
     rows = idx.conn.execute(
         f"""
@@ -1483,6 +1631,9 @@ def get_insights(
         clause, glob = _cwd_sql(cwd.strip(), "s.cwd")
         s_where.append(clause)
         s_params.append(glob)
+    if norm_storage:
+        s_where.append("s.storage = ?")
+        s_params.append(norm_storage)
     s_cond = " AND ".join(s_where) if s_where else "1=1"
     u_tot = idx.conn.execute(
         f"""
@@ -1545,6 +1696,9 @@ def get_insights(
         clause, glob = _cwd_sql(cwd.strip(), "s.cwd")
         kw_where.append(clause)
         kw_params.append(glob)
+    if norm_storage:
+        kw_where.append("s.storage = ?")
+        kw_params.append(norm_storage)
     kw_rows = idx.conn.execute(
         f"""
         SELECT m.snippet
@@ -1573,10 +1727,10 @@ def get_insights(
             large_cache_miss_tokens=u_tot["large_cache_miss_tokens"],
         ),
         "activity": activity,
-        "agents": list_agents(idx),
-        "models": list_models(idx, agents=norm_agents or None, cwd=cwd)[:15],
-        "tools": list_tools(idx, agent=single_agent)[:20],
-        "workspaces": list_workspaces(idx, agents=norm_agents or None, limit=15),
+        "agents": list_agents(idx, storage=norm_storage),
+        "models": list_models(idx, agents=norm_agents or None, cwd=cwd, storage=norm_storage)[:15],
+        "tools": list_tools(idx, agent=single_agent, storage=norm_storage)[:20],
+        "workspaces": list_workspaces(idx, agents=norm_agents or None, storage=norm_storage, limit=15),
         "top_cache_miss_sessions": top_cache_miss_sessions,
         "keywords": keywords,
     }

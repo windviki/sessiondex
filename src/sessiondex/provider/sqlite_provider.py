@@ -125,6 +125,22 @@ class SqliteProvider(Provider):
     def _is_subagent(self, row: sqlite3.Row) -> bool:
         return False
 
+    def _session_filter_sql(self, cols: set[str]) -> str:
+        """Optional SQL WHERE predicate (without ``WHERE``) to filter sessions."""
+        return ""
+
+    def _part_order_sql(self, conn: sqlite3.Connection) -> str:
+        """Return the ORDER BY expression for ``part`` rows."""
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(part)")}
+        if "sequence" in cols:
+            order_cols = ["sequence"]
+            if "time_created" in cols:
+                order_cols.append("time_created")
+            if "id" in cols:
+                order_cols.append("id")
+            return ", ".join(order_cols)
+        return "rowid"
+
     # -- Provider API ------------------------------------------------------
 
     def source_fingerprint(self, path: str) -> tuple[int, int]:
@@ -154,7 +170,11 @@ class SqliteProvider(Provider):
                           "task_type", "parent_id")
                 if c in cols
             ]
-            rows = conn.execute(f"SELECT {', '.join(wanted)} FROM session").fetchall()
+            where = self._session_filter_sql(cols)
+            sql = f"SELECT {', '.join(wanted)} FROM session"
+            if where:
+                sql += f" WHERE {where}"
+            rows = conn.execute(sql).fetchall()
         finally:
             conn.close()
         out = []
@@ -181,12 +201,19 @@ class SqliteProvider(Provider):
     def _session_index(self, conn: sqlite3.Connection) -> dict[str, dict]:
         out: dict[str, dict] = {}
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(session)")}
+        where = self._session_filter_sql(cols)
         wanted = [c for c in ("id", "directory", "task_type", "parent_id") if c in cols]
-        for row in conn.execute(f"SELECT {', '.join(wanted)} FROM session"):
+        sql = f"SELECT {', '.join(wanted)} FROM session"
+        if where:
+            sql += f" WHERE {where}"
+        for row in conn.execute(sql):
             out[str(row["id"])] = {
                 "cwd": str(row["directory"] or "") if "directory" in row.keys() else "",
                 "subagent": self._is_subagent(row),
             }
+        if where:
+            for row in conn.execute(f"SELECT id FROM session WHERE NOT ({where})"):
+                out[str(row["id"])] = {"cwd": "", "subagent": False, "excluded": True}
         return out
 
     def load_message(
@@ -196,6 +223,8 @@ class SqliteProvider(Provider):
         sessions: dict[str, dict],
         db_path: str,
         for_index: bool,
+        *,
+        part_order: str | None = None,
     ) -> MessageRecord | None:
         row = conn.execute(
             "SELECT rowid, id, session_id, time_created, data FROM message WHERE id = ?",
@@ -218,6 +247,8 @@ class SqliteProvider(Provider):
             ts = int(row["time_created"])
         session_id = str(row["session_id"])
         sinfo = sessions.get(session_id, {})
+        if for_index and sinfo.get("excluded"):
+            return None
         cwd = ""
         path = data.get("path")
         if isinstance(path, dict):
@@ -245,8 +276,10 @@ class SqliteProvider(Provider):
         reasoning: list[str] = []
         tools: list[ToolCall] = []
         step_usage = UsageStats()
+        order_sql = part_order or self._part_order_sql(conn)
         parts = conn.execute(
-            "SELECT data FROM part WHERE message_id = ? ORDER BY rowid", (message_id,)
+            f"SELECT data FROM part WHERE message_id = ? ORDER BY {order_sql}",
+            (message_id,),
         ).fetchall()
         for prow in parts:
             try:
@@ -353,6 +386,11 @@ class SqliteProvider(Provider):
             max_part = conn.execute(
                 "SELECT COALESCE(MAX(rowid), 0) FROM part"
             ).fetchone()[0]
+            # VACUUM renumbers rowids so MAX(rowid) can drop below stored watermarks;
+            # self-heal by resetting watermarks so incremental scans never stall.
+            if max_msg < msg_wm or max_part < part_wm:
+                msg_wm = 0
+                part_wm = 0
             affected: set[str] = set()
             for row in conn.execute(
                 "SELECT id FROM message WHERE rowid > ? ORDER BY rowid", (msg_wm,)
@@ -365,6 +403,7 @@ class SqliteProvider(Provider):
                     affected.add(str(row["message_id"]))
             if affected:
                 sessions = self._session_index(conn)
+                part_order = self._part_order_sql(conn)
                 ids = sorted(affected)
                 for i in range(0, len(ids), 500):
                     chunk = ids[i : i + 500]
@@ -374,7 +413,12 @@ class SqliteProvider(Provider):
                         chunk,
                     ):
                         rec = self.load_message(
-                            conn, str(row["id"]), sessions, path, for_index=True
+                            conn,
+                            str(row["id"]),
+                            sessions,
+                            path,
+                            for_index=True,
+                            part_order=part_order,
                         )
                         if rec is not None:
                             emit(rec)
@@ -389,29 +433,43 @@ class SqliteProvider(Provider):
         conn = connect_readonly(Path(db), self.cache_dir)
         try:
             sessions = self._session_index(conn)
+            part_order = self._part_order_sql(conn)
             for row in conn.execute(
                 "SELECT id, rowid FROM message WHERE session_id = ? ORDER BY rowid",
                 (session.session_id,),
             ):
                 rec = self.load_message(
-                    conn, str(row["id"]), sessions, db, for_index=False
+                    conn,
+                    str(row["id"]),
+                    sessions,
+                    db,
+                    for_index=False,
+                    part_order=part_order,
                 )
                 if rec is None:
                     continue
                 if include_raw:
-                    raw = self._raw_message(conn, str(row["id"]))
+                    raw = self._raw_message(conn, str(row["id"]), part_order=part_order)
                     yield rec, raw  # type: ignore[misc]
                 else:
                     yield rec
         finally:
             conn.close()
 
-    def _raw_message(self, conn: sqlite3.Connection, message_id: str) -> dict:
+    def _raw_message(
+        self,
+        conn: sqlite3.Connection,
+        message_id: str,
+        *,
+        part_order: str | None = None,
+    ) -> dict:
         row = conn.execute(
             "SELECT * FROM message WHERE id = ?", (message_id,)
         ).fetchone()
+        order_sql = part_order or self._part_order_sql(conn)
         parts = conn.execute(
-            "SELECT * FROM part WHERE message_id = ? ORDER BY rowid", (message_id,)
+            f"SELECT * FROM part WHERE message_id = ? ORDER BY {order_sql}",
+            (message_id,),
         ).fetchall()
         return {
             "message": {k: row[k] for k in row.keys()} if row else {},

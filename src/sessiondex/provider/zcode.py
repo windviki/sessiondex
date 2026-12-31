@@ -21,3 +21,8 @@ class ZcodeProvider(SqliteProvider):
         if str(row["id"]).startswith("sess_subagent"):
             return True
         return "task_type" in keys and row["task_type"] == "subagent_child"
+
+    def _session_filter_sql(self, cols: set[str]) -> str:
+        if "time_deleted" in cols:
+            return "time_deleted IS NULL"
+        return ""

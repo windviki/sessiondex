@@ -36,14 +36,15 @@ HTTP API, or background auto-scanning.
    `grep=`, `role=`, `tool=`.
 
 ```bash
-sessiondex search "keywords" [filters] --json [--compact] [--relaxed]   # message hits
-sessiondex sessions "keywords" [filters] --json [--compact] [--relaxed] # one row per conversation
+sessiondex search "keywords" [filters] --json [--compact] [--relaxed] [--storage all|live|archived]
+sessiondex sessions "keywords" [filters] --json [--compact] [--relaxed] [--storage all|live|archived]
 sessiondex export <agent|auto> <id-or-prefix> -f outline                # turn-by-turn TOC
 sessiondex export <agent|auto> <id-or-prefix> -P <parts> -f <fmt> [-o FILE] [--no-usage]
 sessiondex show <agent|auto> <id-or-prefix> [--around <msg_id>] --json  # raw JSON records
 sessiondex stats <agent|auto> <id-or-prefix> --json                     # token/cache/cost telemetry
-sessiondex agents / sessiondex tools / sessiondex models [--json]       # discover filter values
-sessiondex scan [--prune]                                               # only if a result's hint says the index is stale
+sessiondex agents / sessiondex tools / sessiondex models [--storage …] [--json]
+sessiondex scan [--prune] [--archive-only]                              # only if a result's hint says the index is stale
+sessiondex archive plan|run|verify|pack-transfer|receive|purge-cloud|mounts|restore  # lossless .sdx cold archive
 ```
 
 MCP tools: `search_sessions`, `list_sessions`, `read_session`, `list_agents`,
@@ -68,7 +69,13 @@ Every search result explains itself — read it before trying another query:
   a zero strict match. Then call `refresh_index` (returns within seconds) and retry.
 - `session not found` — `read_session` (and CLI `show`/`export`/`stats`)
   already ran one incremental rescan; the error lists `index.age_s`, the
-  `rescanned` agents and `suggestions` (e.g. wrong agent — omit `agent`).
+  `rescanned` agents and `suggestions` (e.g. wrong agent — omit `agent`). If
+  a session was purged from Cloud after verified transfer to a local PC
+  archive, `relocated` reports the destination label and date from
+  `ledger.jsonl`.
+- `archive_offline` — the session lives on a detached removable archive mount;
+  search snippets still work offline, and the error gives the exact mount
+  `label`, `mount_id`, and `root_path` to reconnect for full reads.
 - Inline reads longer than `max_inline_chars` are cut at a message/turn
   boundary and end with `Continue with start=<n>`; follow that instead of
   guessing a smaller slice, or pass `output_path=` to write the full export.
@@ -144,6 +151,8 @@ are excluded by default so `role=user` means real prompts; `--include-injected`
 | "只要子 agent / 仅子代理" | `--subagent` (`subagent=true` — **excludes** main sessions) |
 | "只要主会话 / 不算子 agent" | `--main-only` (`subagent=false`) |
 | "在 xx 项目 / xx 仓库里的会话" | `--cwd "/path/to/project*"` (prefix or glob) |
+| "只查归档会话 / 冷备会话" | `--storage archived` (`storage="archived"` — searches `.sdx` archives only) |
+| "只查当前活跃/未归档会话" | `--storage live` (`storage="live"`; omit or `"all"` to search both seamlessly) |
 
 ## Reading a session (`read_session` / `sessiondex export`)
 

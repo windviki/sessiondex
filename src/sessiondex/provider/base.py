@@ -77,6 +77,7 @@ def parse_usage_dict(
             "cache_read_input_tokens",
             "cache_read_tokens",
             "cacheReadTokens",
+            "inputCacheRead",
             "cached_tokens",
             "cachedTokens",
             "cached_input_tokens",
@@ -91,6 +92,7 @@ def parse_usage_dict(
             "cache_write_input_tokens",
             "cache_write_tokens",
             "cacheWriteTokens",
+            "inputCacheCreation",
         )
         or _int_val(cache_obj, "write")
     )
@@ -102,7 +104,15 @@ def parse_usage_dict(
 
     # OpenCode step-finish keeps reasoning disjoint from output (total == input + cache + output + reasoning)
     reported_total = _int_val(usage, "total", "total_tokens", "totalTokens")
-    raw_in = _int_val(usage, "input_tokens", "inputTokens", "prompt_tokens", "promptTokens", "input")
+    raw_in = _int_val(
+        usage,
+        "input_tokens",
+        "inputTokens",
+        "prompt_tokens",
+        "promptTokens",
+        "inputOther",
+        "input",
+    )
 
     if ds_hit or ds_miss:
         eff_cost = cost_usd if cost_usd is not None else _float_val(usage, "cost_usd", "costUSD", "cost", "costUsd")
@@ -127,6 +137,9 @@ def parse_usage_dict(
         if (
             "cache_read_input_tokens" in usage
             or "cache_creation_input_tokens" in usage
+            or "inputOther" in usage
+            or "inputCacheRead" in usage
+            or "inputCacheCreation" in usage
             or bool(cache_obj)
         ):
             includes_cache = False

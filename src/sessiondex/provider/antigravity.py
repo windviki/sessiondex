@@ -53,6 +53,9 @@ _TASK_MESSAGE = re.compile(
 )
 _MESSAGE_END = re.compile(r"\s*</SYSTEM_MESSAGE>\s*$")
 _ANNOTATION_TITLE = re.compile(r'^title:"((?:[^"\\]|\\.)*)"', re.M)
+_STEP_OUTPUT_POINTER = re.compile(
+    r"(?:file://[^\s'\"<>]*|[^\s'\"<>]*)?\.system_generated[/\\]steps[/\\](\d+)[/\\]output\.txt"
+)
 
 #: Antigravity tool arguments are PascalCase. Lowercased keys let the shared
 #: input summary find ``prompt`` / ``name`` / ``description``; these few are
@@ -68,6 +71,34 @@ _ARG_KEYS = {
 
 def _text(value: Any) -> str:
     return value if isinstance(value, str) else ""
+
+
+def resolve_step_output_file(brain_dir: Path, content: str) -> str | None:
+    """Hydrate truncated Antigravity tool outputs from ``brain_dir`` (read-only).
+
+    Antigravity's ``transcript_full.jsonl`` truncates large tool outputs (~10 KB)
+    and embeds a pointer to ``.system_generated/steps/<n>/output.txt``. When
+    *content* references such a step output file and it exists safely inside
+    *brain_dir*, return its full UTF-8 text; otherwise return ``None``.
+    """
+    if not isinstance(content, str) or "output.txt" not in content:
+        return None
+    match = _STEP_OUTPUT_POINTER.search(content[:2048])
+    if not match:
+        return None
+    step_num = match.group(1)
+    base = Path(brain_dir)
+    target = base / ".system_generated" / "steps" / step_num / "output.txt"
+    try:
+        resolved_base = base.resolve()
+        resolved_target = target.resolve()
+        if not resolved_target.is_relative_to(resolved_base):
+            return None
+        if not resolved_target.is_file():
+            return None
+        return resolved_target.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
 
 
 def _user_text(content: str) -> str:

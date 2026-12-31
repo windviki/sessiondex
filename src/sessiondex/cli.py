@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import datetime as _dt
 import json
 import os
 import re
@@ -9,22 +10,49 @@ import sys
 import time
 import webbrowser
 from contextlib import contextmanager
-from typing import Iterator, Optional
+from pathlib import Path
+from typing import Any, Iterator, Optional
 
 import typer
 from rich.console import Console
 from rich.markup import escape as rich_escape
 from rich.table import Table
 
-from . import __version__, daemon, exporter, reader, search as search_mod, service
+from . import AGENTS, __version__, daemon, exporter, reader, search as search_mod, service
+from .archive import (
+    SENTINEL_FILENAME,
+    ArchiveError,
+    ArchiveOfflineError,
+    dedup_archives,
+    ensure_archive_root,
+    export_batch,
+    pack_transfer,
+    probe_mount,
+    purge_cloud,
+    read_ledger,
+    receive_batch,
+    resolve_bundle_path,
+    verify_bundle,
+)
+from .archive.collectors import (
+    ArchiveOptions,
+    clean_caches,
+    plan_archive,
+    purge_sources_for_batch,
+    restore_session,
+    run_archive,
+)
 from .config import (
+    Config,
     default_config_path,
     format_scalar,
     get_config_entry,
     inspect_config,
     load_config,
     resolve_config_path,
+    set_archive_mount,
     set_config_value,
+    unset_archive_mount,
     unset_config_value,
     write_default_config,
 )
@@ -43,27 +71,317 @@ service_app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
+archive_app = typer.Typer(
+    name="archive",
+    help="Lossless .sdx session archiving, transfer, verification, and lifecycle management.",
+    no_args_is_help=True,
+    add_completion=False,
+)
 app.add_typer(service_app, name="service")
+app.add_typer(archive_app, name="archive")
 console = Console()
 err = Console(stderr=True)
 
 _MARK = re.compile(r"</?mark>")
+_DURATION_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|h|hr|hrs|d|day|days|w|wk|wks|week|weeks|mo|month|months|y|yr|yrs|year|years)?\s*$",
+    re.IGNORECASE,
+)
+_SIZE_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(b|k|kb|kib|m|mb|mib|g|gb|gib|t|tb|tib)?\s*$",
+    re.IGNORECASE,
+)
 
 
 @contextmanager
-def _open_index() -> Iterator[Index]:
-    cfg = load_config()
-    if not cfg.index_path.exists():
+def _open_index(cfg: Config | None = None) -> Iterator[Index]:
+    eff_cfg = cfg if cfg is not None else load_config()
+    if not eff_cfg.index_path.exists():
         err.print(
-            f"[yellow]index not found at {rich_escape(str(cfg.index_path))};"
+            f"[yellow]index not found at {rich_escape(str(eff_cfg.index_path))};"
             " start the local service with `sessiondex service ensure` or run `sessiondex scan` first[/yellow]"
         )
         raise typer.Exit(1)
-    idx = Index(cfg.index_path)
+    idx = Index(eff_cfg.index_path)
     try:
         yield idx
     finally:
         idx.close()
+
+
+def _parse_duration_days(raw: str) -> float:
+    """Parse a human duration such as ``30d``, ``12h``, ``2w``, ``90d`` into days."""
+    m = _DURATION_RE.fullmatch(str(raw or ""))
+    if not m:
+        raise ValueError(
+            f"invalid duration {raw!r}; expected e.g. 30d, 12h, 2w, 90d, 6mo"
+        )
+    val = float(m.group(1))
+    unit = (m.group(2) or "d").lower()
+    if unit in ("s", "sec", "secs"):
+        return val / 86400.0
+    if unit in ("m", "min", "mins"):
+        return val / 1440.0
+    if unit in ("h", "hr", "hrs"):
+        return val / 24.0
+    if unit in ("d", "day", "days"):
+        return val
+    if unit in ("w", "wk", "wks", "week", "weeks"):
+        return val * 7.0
+    if unit in ("mo", "month", "months"):
+        return val * 30.0
+    if unit in ("y", "yr", "yrs", "year", "years"):
+        return val * 365.0
+    raise ValueError(f"unsupported duration unit in {raw!r}")
+
+
+def _parse_size_bytes(raw: str) -> int:
+    """Parse a human byte size such as ``10M``, ``500K``, ``1.5G``, ``4096``."""
+    m = _SIZE_RE.fullmatch(str(raw or ""))
+    if not m:
+        raise ValueError(f"invalid size {raw!r}; expected e.g. 500K, 10M, 1G, 4096")
+    val = float(m.group(1))
+    unit = (m.group(2) or "b").lower()
+    mult = {
+        "b": 1,
+        "k": 1024,
+        "kb": 1024,
+        "kib": 1024,
+        "m": 1024**2,
+        "mb": 1024**2,
+        "mib": 1024**2,
+        "g": 1024**3,
+        "gb": 1024**3,
+        "gib": 1024**3,
+        "t": 1024**4,
+        "tb": 1024**4,
+        "tib": 1024**4,
+    }[unit]
+    return int(val * mult)
+
+
+def _fmt_bytes(n: int | float | None) -> str:
+    v = float(n or 0)
+    if v < 1024:
+        return f"{int(v)} B"
+    for unit in ("KiB", "MiB", "GiB", "TiB"):
+        v /= 1024.0
+        if v < 1024.0 or unit == "TiB":
+            return f"{v:.1f} {unit}"
+    return f"{v:.1f} TiB"
+
+
+def _fmt_ts_ms(ts_ms: int | None) -> str:
+    if not ts_ms:
+        return "-"
+    try:
+        return (
+            _dt.datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=_dt.timezone.utc)
+            .astimezone()
+            .strftime("%Y-%m-%d %H:%M")
+        )
+    except (OSError, OverflowError, ValueError):
+        return "-"
+
+
+def _walk_sdx_bundles(root: Path) -> list[Path]:
+    out: list[Path] = []
+    if not root.is_dir():
+        return out
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".staging", "transfers"))
+        for fname in sorted(filenames):
+            if fname.endswith(".sdx"):
+                out.append(Path(dirpath) / fname)
+    return out
+
+
+def _confirm_destructive(prompt: str, *, yes: bool) -> None:
+    """Require explicit ``--yes`` in non-interactive mode or interactive confirmation."""
+    if yes:
+        return
+    if sys.stdin is None or not sys.stdin.isatty():
+        err.print(
+            "[red]refusing destructive operation in non-interactive mode; "
+            "re-run with --yes to confirm[/red]"
+        )
+        raise typer.Exit(2)
+    if not typer.confirm(prompt, default=False):
+        err.print("[yellow]aborted[/yellow]")
+        raise typer.Exit(1)
+
+
+def _print_offline_error(
+    exc: ArchiveOfflineError, idx: Index | None = None
+) -> None:
+    mount_id = exc.mount_id
+    label = exc.label
+    root_path = exc.root_path
+    if idx is not None and mount_id and (not root_path or not label or label == mount_id):
+        try:
+            mrow = idx.get_archive_mount(mount_id)
+        except Exception:  # noqa: BLE001
+            mrow = None
+        if mrow:
+            if not root_path and mrow.get("root_path"):
+                root_path = str(mrow["root_path"])
+            if (not label or label == mount_id) and mrow.get("label"):
+                label = str(mrow["label"])
+    desc = label or mount_id or "unknown"
+    err.print(
+        f"[red]archive mount offline:[/red] {rich_escape(desc)}"
+        f" (mount_id={rich_escape(mount_id or '-')},"
+        f" path={rich_escape(root_path or '-')})"
+    )
+    err.print(f"[yellow]{rich_escape(str(exc))}[/yellow]")
+
+
+def _norm_mount_path(path: Path | str) -> str:
+    try:
+        return str(Path(path).expanduser().resolve(strict=False))
+    except OSError:
+        return str(path)
+
+
+def _collect_archive_mounts_summary(
+    cfg: Config, idx: Index | None = None
+) -> list[dict[str, Any]]:
+    """Combine live-probed configured mounts with indexed mount counts and on-disk bundle counts."""
+    db_mounts = idx.list_archive_mounts() if idx is not None else []
+    db_by_id = {m["mount_id"]: m for m in db_mounts}
+    db_by_path: dict[str, dict[str, Any]] = {}
+    for m in db_mounts:
+        if m.get("root_path"):
+            db_by_path[_norm_mount_path(m["root_path"])] = m
+
+    seen_db_ids: set[str] = set()
+    rows: list[dict[str, Any]] = []
+
+    for probed in cfg.resolved_archive_mounts():
+        db_row = db_by_id.get(probed.mount_id)
+        if db_row is None and not probed.online:
+            cand = db_by_path.get(_norm_mount_path(probed.root_path))
+            if cand is not None and cand["mount_id"] not in seen_db_ids:
+                db_row = cand
+
+        eff_id = (
+            str(db_row["mount_id"])
+            if (db_row is not None and not probed.online)
+            else probed.mount_id
+        )
+        eff_label = (
+            probed.label
+            if probed.online
+            else (
+                str(db_row["label"])
+                if (db_row and db_row.get("label"))
+                else probed.label
+            )
+        )
+        if db_row is not None:
+            seen_db_ids.add(str(db_row["mount_id"]))
+
+        bundles_count = 0
+        bundle_bytes = 0
+        if probed.online:
+            for bp in _walk_sdx_bundles(probed.root_path):
+                bundles_count += 1
+                try:
+                    bundle_bytes += bp.stat().st_size
+                except OSError:
+                    pass
+
+        rows.append(
+            {
+                "mount_id": eff_id,
+                "label": eff_label,
+                "root_path": str(probed.root_path),
+                "removable": bool(probed.removable),
+                "primary": bool(probed.primary),
+                "online": bool(probed.online),
+                "last_seen_ts": int(db_row["last_seen_ts"]) if db_row else 0,
+                "sessions": int(db_row["sessions"]) if db_row else 0,
+                "bundles": bundles_count,
+                "bundle_bytes": bundle_bytes,
+            }
+        )
+
+    for db_row in db_mounts:
+        mid = str(db_row["mount_id"])
+        if mid in seen_db_ids:
+            continue
+        rows.append(
+            {
+                "mount_id": mid,
+                "label": str(db_row.get("label") or ""),
+                "root_path": str(db_row.get("root_path") or ""),
+                "removable": bool(db_row.get("removable")),
+                "primary": False,
+                "online": False,
+                "last_seen_ts": int(db_row.get("last_seen_ts") or 0),
+                "sessions": int(db_row.get("sessions") or 0),
+                "bundles": 0,
+                "bundle_bytes": 0,
+            }
+        )
+
+    rows.sort(
+        key=lambda m: (
+            0 if m.get("primary") else 1,
+            0 if m.get("online") else 1,
+            1 if m.get("removable") else 0,
+            str(m.get("mount_id") or ""),
+        )
+    )
+    return rows
+
+
+def _cfg_with_archive_dir(cfg: Config, archive_dir: Path) -> Config:
+    if _norm_mount_path(archive_dir) == _norm_mount_path(cfg.effective_archive_dir()):
+        return cfg
+    return dataclasses.replace(cfg, archive_dir=archive_dir)
+
+
+def _build_archive_options(
+    cfg: Config,
+    *,
+    include_antigravity_db: bool | None = None,
+    include_opencode_events: bool | None = None,
+    include_kimi_server_events: bool | None = None,
+    compression_level: int | None = None,
+    frame_target_kb: int | None = None,
+    active_grace_seconds: int = 300,
+    force_online_sqlite: bool = False,
+) -> ArchiveOptions:
+    return ArchiveOptions(
+        include_antigravity_db=(
+            cfg.archive_include_antigravity_db
+            if include_antigravity_db is None
+            else bool(include_antigravity_db)
+        ),
+        include_opencode_events=(
+            cfg.archive_include_opencode_events
+            if include_opencode_events is None
+            else bool(include_opencode_events)
+        ),
+        include_kimi_server_events=(
+            cfg.archive_include_kimi_server_events
+            if include_kimi_server_events is None
+            else bool(include_kimi_server_events)
+        ),
+        compression_level=(
+            cfg.archive_compression_level
+            if compression_level is None
+            else int(compression_level)
+        ),
+        frame_target_kb=(
+            cfg.archive_frame_target_kb
+            if frame_target_kb is None
+            else int(frame_target_kb)
+        ),
+        active_grace_seconds=max(0, int(active_grace_seconds)),
+        force_online_sqlite=bool(force_online_sqlite),
+    )
 
 
 def _split_csv(values: Optional[list[str]]) -> list[str] | None:
@@ -126,13 +444,21 @@ def scan(
     prune: bool = typer.Option(
         False, "--prune", help="remove watermarks/messages for deleted source files"
     ),
+    archive_only: bool = typer.Option(
+        False, "--archive-only", help="scan only configured .sdx archive mounts (skip live providers)"
+    ),
     quiet: bool = typer.Option(False, "--quiet", "-q"),
 ) -> None:
-    """Scan agent session directories and update the index incrementally."""
+    """Scan agent session directories and `.sdx` archive mounts to update the index incrementally."""
     cfg = load_config()
     progress = None if quiet else (lambda msg: err.print(f"[dim]{rich_escape(msg)}[/dim]"))
     stats = scan_config(
-        cfg, full=full, only=_split_csv(agent), prune=prune, progress=progress
+        cfg,
+        full=full,
+        only=_split_csv(agent),
+        prune=prune,
+        archive_only=archive_only,
+        progress=progress,
     )
     table = Table(title="scan complete")
     table.add_column("agent")
@@ -145,6 +471,20 @@ def scan(
         table.add_row(
             name, str(s["sessions"]), str(s["sources_scanned"]),
             str(s["sources_skipped"]), str(s["messages"]), str(s["errors"]),
+        )
+    if stats.archive:
+        a = stats.archive
+        m_label = f"archive ({a.get('mounts_online', 0)} online"
+        if a.get("mounts_offline"):
+            m_label += f", {a['mounts_offline']} offline"
+        m_label += ")"
+        table.add_row(
+            m_label,
+            str(a.get("sessions", 0)),
+            str(a.get("sources_scanned", 0)),
+            str(a.get("sources_skipped", 0)),
+            str(a.get("messages", 0)),
+            str(a.get("errors", 0)),
         )
     console.print(table)
     console.print(
@@ -168,7 +508,7 @@ def _print_result_notes(result: dict) -> None:
 
 def _resolve_or_exit(idx: Index, agent: str, session_id: str, cfg: Config) -> dict:
     """Resolve a session id with one automatic incremental rescan on a miss,
-    or print actionable diagnostics and exit."""
+    or print actionable diagnostics (including relocated archive stubs) and exit."""
     try:
         row, scanned = resolve_or_refresh(idx, agent, session_id, cfg=cfg)
     except ValueError as exc:
@@ -176,9 +516,12 @@ def _resolve_or_exit(idx: Index, agent: str, session_id: str, cfg: Config) -> di
         raise typer.Exit(2) from None
     if row is not None:
         return row
-    payload = search_mod.not_found_payload(idx, agent, session_id, scanned)
+    payload = search_mod.not_found_payload(idx, agent, session_id, scanned, cfg=cfg)
     err.print(f"[red]{rich_escape(payload['error'])}[/red]")
-    err.print(f"[yellow]{rich_escape(payload['hint'])}[/yellow]")
+    if payload.get("relocated"):
+        err.print(f"[yellow]relocated: {rich_escape(payload['relocated']['message'])}[/yellow]")
+    else:
+        err.print(f"[yellow]{rich_escape(payload['hint'])}[/yellow]")
     if payload.get("suggestions"):
         err.print("suggestions: " + rich_escape("; ".join(payload["suggestions"])))
     raise typer.Exit(1)
@@ -207,6 +550,9 @@ def search(
     cwd: Optional[str] = typer.Option(None, "--cwd", help="working dir glob/prefix"),
     session: Optional[str] = typer.Option(None, "--session", help="session id"),
     subagent: Optional[bool] = typer.Option(None, "--subagent/--main-only"),
+    storage: Optional[str] = typer.Option(
+        None, "--storage", help="storage filter: all | live | archived"
+    ),
     order: str = typer.Option("bm25", "--order", help="bm25 | ts"),
     prefer: Optional[str] = typer.Option(
         None, "--prefer", "-p", help="rank these roles first (user|assistant), no filtering"
@@ -226,8 +572,9 @@ def search(
     as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
 ) -> None:
     """Full-text search across indexed agent messages."""
+    cfg = load_config()
     ts_from, ts_to = _parse_dates(date_from, date_to)
-    with _open_index() as idx:
+    with _open_index(cfg) as idx:
         try:
             result = search_mod.search_messages(
                 idx, q,
@@ -244,6 +591,8 @@ def search(
                 compact=compact and as_json,
                 fallback=relaxed,
                 exclude_injected=not include_injected,
+                storage=storage,
+                cfg=cfg,
             )
             result["index"] = search_mod.index_envelope(
                 idx, ts_from=ts_from, total=result.get("strict_total", result["total"])
@@ -264,13 +613,17 @@ def search(
     table.add_column("session", style="cyan", max_width=30)
     table.add_column("snippet", max_width=76, overflow="ellipsis")
     for item in result["items"]:
+        sess_meta = item["session"]
+        ag_disp = rich_escape(item["agent"])
+        if sess_meta.get("storage") == "archive":
+            ag_disp += " [dim](arch)[/dim]" if sess_meta.get("archive_online", True) else " [yellow](offline)[/yellow]"
         table.add_row(
             str(item["id"]),
             (item["ts"] or "")[:19],
-            rich_escape(item["agent"]),
+            ag_disp,
             "[blue]user[/blue]" if item["role"] == "user" else "[green]agent[/green]",
             rich_escape(item.get("model") or "-"),
-            rich_escape((item["session"]["session_id"] or "")[-30:]),
+            rich_escape((sess_meta["session_id"] or "")[-30:]),
             rich_escape(_MARK.sub("", item["snippet"]).replace("\n", " ")),
         )
     console.print(table)
@@ -296,6 +649,9 @@ def sessions_cmd(
         None, "--in", help="scope full-text search to fields: text, reasoning/thinking, tools, outputs"
     ),
     subagent: Optional[bool] = typer.Option(None, "--subagent/--main-only"),
+    storage: Optional[str] = typer.Option(
+        None, "--storage", help="storage filter: all | live | archived"
+    ),
     order: Optional[str] = typer.Option(None, "--order", help="bm25 | ts | tokens | misses | cost"),
     prefer: Optional[str] = typer.Option(
         None, "--prefer", "-p", help="rank these roles first (user|assistant)"
@@ -315,8 +671,9 @@ def sessions_cmd(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """List sessions matching filters (q = any-message full-text)."""
+    cfg = load_config()
     ts_from, ts_to = _parse_dates(date_from, date_to)
-    with _open_index() as idx:
+    with _open_index(cfg) as idx:
         try:
             result = search_mod.search_sessions(
                 idx, q,
@@ -333,6 +690,8 @@ def sessions_cmd(
                 compact=compact and as_json,
                 fallback=relaxed,
                 exclude_injected=not include_injected,
+                storage=storage,
+                cfg=cfg,
             )
             result["index"] = search_mod.index_envelope(
                 idx, ts_from=ts_from, total=result.get("strict_total", result["total"])
@@ -358,8 +717,11 @@ def sessions_cmd(
     for s in result["items"]:
         u = s.get("usage") or {}
         misses = int(u.get("large_cache_misses") or 0)
+        ag_disp = rich_escape(s["agent"])
+        if s.get("storage") == "archive":
+            ag_disp += " [dim](arch)[/dim]" if s.get("archive_online", True) else " [yellow](offline)[/yellow]"
         table.add_row(
-            rich_escape(s["agent"]),
+            ag_disp,
             rich_escape(s["session_id"][-32:]),
             (s.get("last_ts") or "")[:19],
             str(s["matched_messages"]),
@@ -415,14 +777,14 @@ def show(
     ),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Print a session's messages read from the original storage."""
+    """Print a session's messages read from the original storage (live or `.sdx` archive)."""
     ts_from, ts_to = _parse_dates(date_from, date_to)
     eff_limit: int | None = None if (show_all or tail is not None) else limit
     cfg = load_config()
 
     # Formatted or file-targeted output delegates directly to the exporter
     if fmt is not None or output is not None:
-        with _open_index() as idx:
+        with _open_index(cfg) as idx:
             row = _resolve_or_exit(idx, agent, session_id, cfg)
             try:
                 res = exporter.export_session(
@@ -441,6 +803,9 @@ def show(
                     include_usage=not no_usage,
                     cfg=cfg,
                 )
+            except ArchiveOfflineError as exc:
+                _print_offline_error(exc, idx=idx)
+                raise typer.Exit(2) from None
             except ValueError as exc:
                 err.print(f"[red]{exc}[/red]")
                 raise typer.Exit(2) from None
@@ -460,7 +825,7 @@ def show(
         sys.stdout.write(res["content"])
         return
 
-    with _open_index() as idx:
+    with _open_index(cfg) as idx:
         row = _resolve_or_exit(idx, agent, session_id, cfg)
         try:
             result = reader.session_messages(
@@ -477,6 +842,9 @@ def show(
                 strip_reminders=strip_reminders,
                 cfg=cfg,
             )
+        except ArchiveOfflineError as exc:
+            _print_offline_error(exc, idx=idx)
+            raise typer.Exit(2) from None
         except ValueError as exc:
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(2) from None
@@ -487,19 +855,26 @@ def show(
         _print_json(result)
         return
     sess = result["session"]
+    storage_note = (
+        f"  storage: archive (mount={rich_escape(sess.get('archive_mount') or '-')})"
+        if sess.get("storage") == "archive"
+        else ""
+    )
     console.print(
         f"[bold]{rich_escape(result['agent'])}[/bold]/{rich_escape(result['session_id'])}\n"
         f"  title: {rich_escape(sess['title'] or '-')}\n"
         f"  cwd: {rich_escape(sess['cwd'] or '-')}"
-        f"  messages: {result['total']} (showing {result['returned']})"
+        f"  messages: {result['total']} (showing {result['returned']}){storage_note}"
     )
     for m in result["messages"]:
         who = "[blue]user[/blue]" if m["role"] == "user" else "[green]agent[/green]"
         idx_tag = f"[#{m['index']}] " if "index" in m else ""
+        loc = m.get("locator") or {}
+        loc_ref = loc.get("line", loc.get("message_id", loc.get("seq", "")))
         head = (
             f"{idx_tag}{who} {(m['ts'] or '')[:19]} "
             f"[magenta]{rich_escape(m.get('model') or '-')}[/magenta] "
-            f"#{rich_escape(str(m['locator'].get('line', m['locator'].get('message_id', ''))))}"
+            f"#{rich_escape(str(loc_ref))}"
         )
         console.rule(head)
         thinking = m.get("thinking") or m.get("reasoning") or ""
@@ -576,7 +951,7 @@ def export_cmd(
     eff_ctx = context if context is not None else (3 if around is not None else 0)
     cfg = load_config()
 
-    with _open_index() as idx:
+    with _open_index(cfg) as idx:
         row = _resolve_or_exit(idx, agent, session_id, cfg)
         try:
             res = exporter.export_session(
@@ -595,6 +970,9 @@ def export_cmd(
                 include_usage=not no_usage,
                 cfg=cfg,
             )
+        except ArchiveOfflineError as exc:
+            _print_offline_error(exc, idx=idx)
+            raise typer.Exit(2) from None
         except ValueError as exc:
             err.print(f"[red]{exc}[/red]")
             raise typer.Exit(2) from None
@@ -620,17 +998,20 @@ def export_cmd(
 
 @app.command()
 def status(as_json: bool = typer.Option(False, "--json")) -> None:
-    """Show index statistics, config path, autostart state, and local HTTP/Web server status."""
+    """Show index statistics, archive mounts, config path, autostart state, and local server status."""
     cfg = load_config()
     srv = service.service_status(cfg, probe=True)
-    with _open_index() as idx:
+    with _open_index(cfg) as idx:
         st = idx.stats()
         st["last_scan"] = time.strftime(
             "%Y-%m-%d %H:%M:%S", time.localtime(st["last_scan"] / 1000)
         ) if st["last_scan"] else None
         agents_list = search_mod.list_agents(idx)
+        mounts_list = _collect_archive_mounts_summary(cfg, idx)
     if as_json:
         st["agents"] = agents_list
+        st["archive_dir"] = str(cfg.effective_archive_dir())
+        st["archive_mounts"] = mounts_list
         st["server"] = srv
         st["service"] = srv
         st["config_path"] = str(cfg.config_path) if cfg.config_path else None
@@ -652,6 +1033,19 @@ def status(as_json: bool = typer.Option(False, "--json")) -> None:
         f"path: {rich_escape(str(st['index_path']))}  size: {st['index_size_bytes']/1e6:.1f}MB"
         f"  tool-index: {t_idx}  last scan: {st['last_scan'] or '-'}"
     )
+    console.print(
+        f"sessions: total={st.get('sessions', 0)}  "
+        f"live={st.get('live_sessions', 0)}  "
+        f"archived={st.get('archived_sessions', 0)}"
+    )
+    if mounts_list:
+        m_parts = []
+        for m in mounts_list:
+            st_tag = "[green]online[/green]" if m["online"] else "[yellow]offline[/yellow]"
+            m_parts.append(
+                f"{rich_escape(m['label'] or m['mount_id'])}({st_tag}, {m['sessions']} sess)"
+            )
+        console.print("archive mounts: " + ", ".join(m_parts))
     u = st.get("usage") or {}
     if u.get("has_usage"):
         console.print(
@@ -686,15 +1080,23 @@ def models(
     cwd: Optional[str] = typer.Option(None, "--cwd"),
     date_from: Optional[str] = typer.Option(None, "--from"),
     date_to: Optional[str] = typer.Option(None, "--to"),
+    storage: Optional[str] = typer.Option(
+        None, "--storage", help="storage filter: all | live | archived"
+    ),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """List models recorded in the index with message/session counts."""
     ts_from, ts_to = _parse_dates(date_from, date_to)
     with _open_index() as idx:
-        rows = search_mod.list_models(
-            idx, agents=_split_csv(agent), cwd=cwd,
-            ts_from=ts_from, ts_to=ts_to,
-        )
+        try:
+            rows = search_mod.list_models(
+                idx, agents=_split_csv(agent), cwd=cwd,
+                ts_from=ts_from, ts_to=ts_to,
+                storage=storage,
+            )
+        except ValueError as exc:
+            err.print(f"[red]{exc}[/red]")
+            raise typer.Exit(2) from None
     if as_json:
         _print_json({"items": rows})
         return
@@ -734,14 +1136,30 @@ def stats_cmd(
     threshold: Optional[int] = typer.Option(
         None, "--threshold", help="override large cache miss fresh-token threshold"
     ),
+    storage: Optional[str] = typer.Option(
+        None, "--storage", help="require matching storage: all | live | archived"
+    ),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Show session token, cache hit, fresh input, large cache invalidation, subagent, and cost stats."""
     cfg = load_config()
     eff_thr = cfg.cache_miss_threshold if threshold is None else threshold
-    with _open_index() as idx:
+    try:
+        want_storage = search_mod._normalize_storage(storage)
+    except ValueError as exc:
+        err.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2) from None
+    with _open_index(cfg) as idx:
         row = _resolve_or_exit(idx, agent, session_id, cfg)
+        row_storage = str(row.get("storage") or "live")
+        if want_storage and row_storage != want_storage:
+            err.print(
+                f"[red]session {rich_escape(row['agent'])}/{rich_escape(row['session_id'])} "
+                f"is stored as '{row_storage}', not '{want_storage}'[/red]"
+            )
+            raise typer.Exit(1)
         bd = idx.session_usage_breakdown(int(row["id"]), cache_miss_threshold=eff_thr)
+        arch_meta = reader._archive_session_meta(idx, row)
     payload = {
         "agent": row["agent"],
         "session_id": row["session_id"],
@@ -751,6 +1169,7 @@ def stats_cmd(
         "parent_session_id": row.get("parent_session_id") or "",
         "msg_count": int(row.get("msg_count") or 0),
         "models": [m for m in str(row.get("models") or "").split(",") if m],
+        **arch_meta,
         **bd,
     }
     if as_json:
@@ -818,10 +1237,19 @@ def stats_cmd(
 
 
 @app.command()
-def agents(as_json: bool = typer.Option(False, "--json")) -> None:
+def agents(
+    storage: Optional[str] = typer.Option(
+        None, "--storage", help="storage filter: all | live | archived"
+    ),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
     """List agents present in the index."""
     with _open_index() as idx:
-        items = search_mod.list_agents(idx)
+        try:
+            items = search_mod.list_agents(idx, storage=storage)
+        except ValueError as exc:
+            err.print(f"[red]{exc}[/red]")
+            raise typer.Exit(2) from None
     if as_json:
         _print_json(items)
         return
@@ -835,12 +1263,19 @@ def agents(as_json: bool = typer.Option(False, "--json")) -> None:
 @app.command()
 def tools(
     agent: Optional[str] = typer.Option(None, "--agent", "-a"),
+    storage: Optional[str] = typer.Option(
+        None, "--storage", help="storage filter: all | live | archived"
+    ),
     limit: int = typer.Option(50, "--limit", "-l"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """List tool names appearing in the index (for tool-type filters)."""
     with _open_index() as idx:
-        items = search_mod.list_tools(idx, agent)[:limit]
+        try:
+            items = search_mod.list_tools(idx, agent, storage=storage)[:limit]
+        except ValueError as exc:
+            err.print(f"[red]{exc}[/red]")
+            raise typer.Exit(2) from None
     if as_json:
         _print_json(items)
         return
@@ -1306,6 +1741,1168 @@ def service_sync_cmd(
         f"[green]autostart synced[/green] ({res['action']}, {rich_escape(res['backend'])})"
         f" -> {rich_escape(res['service_path'])}"
     )
+
+
+# -- `sessiondex archive` subcommands -----------------------------------------
+
+
+@archive_app.command("status")
+def archive_status_cmd(
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Show primary archive directory, mounts (online/offline + bundles), ledger stats, and policy flags."""
+    cfg = load_config()
+    idx: Index | None = None
+    live_sessions = 0
+    archived_sessions = 0
+    try:
+        if cfg.index_path.exists():
+            idx = Index(cfg.index_path)
+            st = idx.stats()
+            live_sessions = int(st.get("live_sessions") or 0)
+            archived_sessions = int(st.get("archived_sessions") or 0)
+        mounts = _collect_archive_mounts_summary(cfg, idx)
+    finally:
+        if idx is not None:
+            idx.close()
+
+    ledger_counts: dict[str, int] = {}
+    total_events = 0
+    for root in cfg.all_archive_roots():
+        for ev in read_ledger(root):
+            ev_type = str(ev.get("event") or "unknown")
+            ledger_counts[ev_type] = ledger_counts.get(ev_type, 0) + 1
+            total_events += 1
+
+    payload: dict[str, Any] = {
+        "archive_dir": str(cfg.effective_archive_dir()),
+        "live_sessions": live_sessions,
+        "archived_sessions": archived_sessions,
+        "mounts": mounts,
+        "ledger": {
+            "total_events": total_events,
+            "by_event": ledger_counts,
+        },
+        "config": {
+            "include_antigravity_db": cfg.archive_include_antigravity_db,
+            "include_opencode_events": cfg.archive_include_opencode_events,
+            "include_kimi_server_events": cfg.archive_include_kimi_server_events,
+            "compression_level": cfg.archive_compression_level,
+            "frame_target_kb": cfg.archive_frame_target_kb,
+            "index_tool_output_cap": cfg.archive_index_tool_output_cap,
+            "store_excerpt_cap": cfg.archive_store_excerpt_cap,
+        },
+    }
+    if as_json:
+        _print_json(payload)
+        return
+
+    console.print(f"archive dir: {rich_escape(payload['archive_dir'])}")
+    console.print(
+        f"indexed sessions: live={live_sessions}  archived={archived_sessions}"
+    )
+    if mounts:
+        mt = Table(title="archive mounts")
+        mt.add_column("mount_id", style="cyan")
+        mt.add_column("label")
+        mt.add_column("status")
+        mt.add_column("type")
+        mt.add_column("bundles", justify="right")
+        mt.add_column("disk", justify="right")
+        mt.add_column("indexed", justify="right")
+        mt.add_column("path", style="dim")
+        for m in mounts:
+            st_disp = "[green]online[/green]" if m["online"] else "[yellow]offline[/yellow]"
+            kind_disp = "primary" if m["primary"] else ("removable" if m["removable"] else "mount")
+            mt.add_row(
+                rich_escape(m["mount_id"]),
+                rich_escape(m["label"] or "-"),
+                st_disp,
+                kind_disp,
+                str(m["bundles"]),
+                _fmt_bytes(m["bundle_bytes"]) if m["online"] else "-",
+                str(m["sessions"]),
+                rich_escape(m["root_path"]),
+            )
+        console.print(mt)
+    else:
+        console.print("[dim]no archive mounts configured[/dim]")
+
+    if total_events:
+        ev_summary = ", ".join(f"{k}={v}" for k, v in sorted(ledger_counts.items()))
+        console.print(f"ledger: {total_events} event(s) ({rich_escape(ev_summary)})")
+    else:
+        console.print("ledger: [dim]empty[/dim]")
+
+    c = payload["config"]
+    console.print(
+        f"defaults: include_antigravity_db={str(c['include_antigravity_db']).lower()}  "
+        f"include_opencode_events={str(c['include_opencode_events']).lower()}  "
+        f"include_kimi_server_events={str(c['include_kimi_server_events']).lower()}  "
+        f"zstd=L{c['compression_level']}  frame={c['frame_target_kb']}KiB"
+    )
+
+
+@archive_app.command("plan")
+def archive_plan_cmd(
+    agent: Optional[list[str]] = typer.Option(
+        None, "--agent", "-a", help="limit to agent(s), repeatable or comma-separated"
+    ),
+    older_than: Optional[str] = typer.Option(
+        None, "--older-than", help="only sessions older than duration (e.g. 30d, 12h, 2w)"
+    ),
+    before: Optional[str] = typer.Option(
+        None, "--before", help="only sessions before date (YYYY-MM-DD, -30d, ISO datetime)"
+    ),
+    cwd: Optional[str] = typer.Option(None, "--cwd", help="working directory glob"),
+    session: Optional[list[str]] = typer.Option(
+        None, "--session", help="specific session id(s), repeatable or comma-separated"
+    ),
+    native_archived: bool = typer.Option(
+        False, "--native-archived", help="only sessions marked archived natively by their agent"
+    ),
+    min_size: Optional[str] = typer.Option(
+        None, "--min-size", help="minimum estimated source size (e.g. 1M, 500K)"
+    ),
+    include_antigravity_db: Optional[bool] = typer.Option(
+        None,
+        "--include-antigravity-db/--no-include-antigravity-db",
+        help="include Antigravity native SQLite .db files",
+    ),
+    include_opencode_events: Optional[bool] = typer.Option(
+        None,
+        "--include-opencode-events/--no-include-opencode-events",
+        help="include OpenCode streaming event tables",
+    ),
+    include_kimi_server_events: Optional[bool] = typer.Option(
+        None,
+        "--include-kimi-server-events/--no-include-kimi-server-events",
+        help="include Kimi server/events SSE replay logs",
+    ),
+    active_grace: int = typer.Option(
+        300, "--active-grace", help="active-session mtime grace window in seconds"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Dry-run discovery of eligible session trees, skipped active sessions, and cache advisories."""
+    cfg = load_config()
+    try:
+        older_days = _parse_duration_days(older_than) if older_than else None
+        before_ts = search_mod.parse_date(before, end=True) if before else None
+        min_bytes = _parse_size_bytes(min_size) if min_size else 0
+        opts = _build_archive_options(
+            cfg,
+            include_antigravity_db=include_antigravity_db,
+            include_opencode_events=include_opencode_events,
+            include_kimi_server_events=include_kimi_server_events,
+            active_grace_seconds=active_grace,
+        )
+        plan = plan_archive(
+            cfg,
+            agents=_split_csv(agent),
+            older_than_days=older_days,
+            before_ts=before_ts,
+            cwd_glob=cwd,
+            session_ids=_split_csv(session),
+            native_archived_only=native_archived,
+            min_bytes=min_bytes,
+            options=opts,
+        )
+    except (ValueError, KeyError, ArchiveError) as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(2) from None
+
+    if as_json:
+        _print_json(plan.to_dict())
+        return
+
+    table = Table(
+        title=f"archive plan: {len(plan.items)} eligible tree(s) ({_fmt_bytes(plan.total_estimated_bytes)})"
+    )
+    table.add_column("agent")
+    table.add_column("root_session_id", style="cyan", max_width=32)
+    table.add_column("trees", justify="right")
+    table.add_column("est. size", justify="right")
+    table.add_column("last activity", style="dim")
+    table.add_column("cwd", max_width=28, overflow="ellipsis")
+    table.add_column("title", max_width=32, overflow="ellipsis")
+    for it in plan.items:
+        table.add_row(
+            rich_escape(it.agent),
+            rich_escape(it.root_session_id[-32:]),
+            str(len(it.session_ids)),
+            _fmt_bytes(it.estimated_bytes),
+            _fmt_ts_ms(it.last_ts or it.first_ts),
+            rich_escape(it.cwd or "-"),
+            rich_escape(it.title or "-"),
+        )
+    console.print(table)
+
+    if plan.skipped_active:
+        st = Table(
+            title=f"skipped active/locked: {len(plan.skipped_active)} tree(s) ({_fmt_bytes(plan.skipped_bytes)})"
+        )
+        st.add_column("agent")
+        st.add_column("root_session_id", style="yellow", max_width=32)
+        st.add_column("est. size", justify="right")
+        st.add_column("reason")
+        for it in plan.skipped_active:
+            st.add_row(
+                rich_escape(it.agent),
+                rich_escape(it.root_session_id[-32:]),
+                _fmt_bytes(it.estimated_bytes),
+                rich_escape(it.active_reason),
+            )
+        console.print(st)
+
+    if plan.cache_advisories:
+        ct = Table(title=f"non-session cache advisories ({len(plan.cache_advisories)})")
+        ct.add_column("id", style="cyan")
+        ct.add_column("agent")
+        ct.add_column("size", justify="right")
+        ct.add_column("description")
+        ct.add_column("path", style="dim")
+        for adv in plan.cache_advisories:
+            ct.add_row(
+                rich_escape(adv.id),
+                rich_escape(adv.agent),
+                _fmt_bytes(adv.bytes),
+                rich_escape(adv.description),
+                rich_escape(str(adv.path)),
+            )
+        console.print(ct)
+        console.print(
+            "[dim]tip: clean non-session caches explicitly with `sessiondex archive clean-caches --apply`[/dim]"
+        )
+
+
+@archive_app.command("run")
+def archive_run_cmd(
+    agent: Optional[list[str]] = typer.Option(
+        None, "--agent", "-a", help="limit to agent(s), repeatable or comma-separated"
+    ),
+    older_than: Optional[str] = typer.Option(
+        None, "--older-than", help="only sessions older than duration (e.g. 30d, 12h, 2w)"
+    ),
+    before: Optional[str] = typer.Option(
+        None, "--before", help="only sessions before date (YYYY-MM-DD, -30d, ISO datetime)"
+    ),
+    cwd: Optional[str] = typer.Option(None, "--cwd", help="working directory glob"),
+    session: Optional[list[str]] = typer.Option(
+        None, "--session", help="specific session id(s), repeatable or comma-separated"
+    ),
+    native_archived: bool = typer.Option(
+        False, "--native-archived", help="only sessions marked archived natively by their agent"
+    ),
+    min_size: Optional[str] = typer.Option(
+        None, "--min-size", help="minimum estimated source size (e.g. 1M, 500K)"
+    ),
+    archive_dir: Optional[str] = typer.Option(
+        None, "--archive-dir", help="override destination archive root directory"
+    ),
+    purge_source: bool = typer.Option(
+        False,
+        "--purge-source/--no-purge",
+        help="purge verified live sources after deep verification (default: archive-only)",
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="confirm destructive source purge without interactive prompt"
+    ),
+    include_antigravity_db: Optional[bool] = typer.Option(
+        None,
+        "--include-antigravity-db/--no-include-antigravity-db",
+        help="include Antigravity native SQLite .db files",
+    ),
+    include_opencode_events: Optional[bool] = typer.Option(
+        None,
+        "--include-opencode-events/--no-include-opencode-events",
+        help="include OpenCode streaming event tables",
+    ),
+    include_kimi_server_events: Optional[bool] = typer.Option(
+        None,
+        "--include-kimi-server-events/--no-include-kimi-server-events",
+        help="include Kimi server/events SSE replay logs",
+    ),
+    compression_level: Optional[int] = typer.Option(
+        None, "--compression-level", min=1, max=22, help="Zstd compression level (1-22)"
+    ),
+    frame_target_kb: Optional[int] = typer.Option(
+        None, "--frame-target-kb", min=64, max=16384, help="Zstd frame size in KiB"
+    ),
+    active_grace: int = typer.Option(
+        300, "--active-grace", help="active-session mtime grace window in seconds"
+    ),
+    force_online_sqlite: bool = typer.Option(
+        False,
+        "--force-online-sqlite",
+        help="skip SQLite VACUUM swap when live writer holds FD (passive checkpoint instead)",
+    ),
+    no_scan: bool = typer.Option(
+        False, "--no-scan", help="skip automatic index update after archiving"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Losslessly archive eligible sessions into `.sdx` bundles (and optionally purge verified sources)."""
+    cfg = load_config()
+    try:
+        older_days = _parse_duration_days(older_than) if older_than else None
+        before_ts = search_mod.parse_date(before, end=True) if before else None
+        min_bytes = _parse_size_bytes(min_size) if min_size else 0
+        opts = _build_archive_options(
+            cfg,
+            include_antigravity_db=include_antigravity_db,
+            include_opencode_events=include_opencode_events,
+            include_kimi_server_events=include_kimi_server_events,
+            compression_level=compression_level,
+            frame_target_kb=frame_target_kb,
+            active_grace_seconds=active_grace,
+            force_online_sqlite=force_online_sqlite,
+        )
+        plan = plan_archive(
+            cfg,
+            agents=_split_csv(agent),
+            older_than_days=older_days,
+            before_ts=before_ts,
+            cwd_glob=cwd,
+            session_ids=_split_csv(session),
+            native_archived_only=native_archived,
+            min_bytes=min_bytes,
+            options=opts,
+        )
+    except (ValueError, KeyError, ArchiveError) as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(2) from None
+
+    if purge_source and plan.items:
+        _confirm_destructive(
+            f"Archive and PERMANENTLY PURGE live sources for {len(plan.items)} session tree(s) "
+            f"({_fmt_bytes(plan.total_estimated_bytes)})?",
+            yes=yes,
+        )
+
+    dest_root = (
+        Path(archive_dir).expanduser() if archive_dir else cfg.effective_archive_dir()
+    )
+    try:
+        res = run_archive(
+            cfg,
+            plan,
+            archive_root=dest_root,
+            purge_source=purge_source,
+            options=opts,
+        )
+    except (ArchiveError, OSError, ValueError) as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(2) from None
+
+    if not no_scan and (res.get("archived_count", 0) > 0 or res.get("purged_count", 0) > 0):
+        eff_cfg = _cfg_with_archive_dir(cfg, dest_root)
+        did_purge = bool(purge_source and res.get("purged_count", 0) > 0)
+        scan_stats = scan_config(
+            eff_cfg,
+            prune=did_purge,
+            archive_only=not did_purge,
+        )
+        res["scan"] = scan_stats.to_dict()
+
+    if as_json:
+        _print_json(res)
+        return
+
+    src_b = int(res.get("total_source_bytes") or 0)
+    bun_b = int(res.get("total_bundle_bytes") or 0)
+    ratio = f" ({bun_b / src_b * 100:.1f}%)" if src_b > 0 else ""
+    console.print(
+        f"[green]archived[/green] {res['archived_count']} session tree(s) -> "
+        f"{rich_escape(res['archive_root'])}  batch={rich_escape(res['batch_id'])}"
+    )
+    console.print(
+        f"  size: {_fmt_bytes(src_b)} -> {_fmt_bytes(bun_b)}{ratio}"
+        f"  purged={res['purged_count']}  skipped_active={len(res['skipped_active'])}"
+        f"  failed={len(res['failed'])}"
+    )
+    for f in res.get("failed") or []:
+        err.print(
+            f"[red]failed[/red] {rich_escape(str(f.get('agent')))}/"
+            f"{rich_escape(str(f.get('root_session_id')))}: {rich_escape(str(f.get('error')))}"
+        )
+
+
+@archive_app.command("verify")
+def archive_verify_cmd(
+    path: Optional[str] = typer.Argument(
+        None, help="path to a .sdx bundle file or directory containing .sdx bundles"
+    ),
+    verify_all: bool = typer.Option(
+        False, "--all", help="verify all .sdx bundles across all online archive mounts"
+    ),
+    quick: bool = typer.Option(
+        False, "--quick", help="skip deep decompression; check ZIP + manifest SHA-256 only"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Verify integrity of one `.sdx` bundle or all bundles across online archive mounts."""
+    if path is not None and verify_all:
+        err.print("[red]cannot combine PATH and --all[/red]")
+        raise typer.Exit(2)
+    if path is None and not verify_all:
+        err.print("[red]specify a bundle PATH or pass --all[/red]")
+        raise typer.Exit(2)
+
+    targets: list[Path] = []
+    if path is not None:
+        p = Path(path).expanduser()
+        if p.is_file():
+            targets = [p]
+        elif p.is_dir():
+            targets = _walk_sdx_bundles(p)
+        else:
+            err.print(f"[red]path not found: {rich_escape(str(p))}[/red]")
+            raise typer.Exit(2)
+    else:
+        cfg = load_config()
+        for m in cfg.resolved_archive_mounts():
+            if m.online:
+                targets.extend(_walk_sdx_bundles(m.root_path))
+
+    results: list[dict[str, Any]] = []
+    verified_count = 0
+    failed_count = 0
+    for target in targets:
+        try:
+            info = verify_bundle(target, deep=not quick)
+            results.append(
+                {
+                    "ok": True,
+                    "path": str(target),
+                    "archive_id": info.get("archive_id", ""),
+                    "agent": info.get("agent", ""),
+                    "root_session_id": info.get("root_session_id", ""),
+                    "bundle_sha256": info.get("bundle_sha256", ""),
+                    "bundle_bytes": info.get("bundle_bytes", 0),
+                    "session_count": info.get("session_count", 0),
+                    "member_count": info.get("member_count", 0),
+                    "deep": not quick,
+                }
+            )
+            verified_count += 1
+        except (ArchiveError, OSError, ValueError) as exc:
+            results.append(
+                {
+                    "ok": False,
+                    "path": str(target),
+                    "deep": not quick,
+                    "error": str(exc),
+                }
+            )
+            failed_count += 1
+
+    payload = {
+        "ok": failed_count == 0,
+        "deep": not quick,
+        "total": len(targets),
+        "verified": verified_count,
+        "failed": failed_count,
+        "results": results,
+    }
+    if as_json:
+        _print_json(payload)
+        if failed_count > 0:
+            raise typer.Exit(1)
+        return
+
+    mode = "quick" if quick else "deep"
+    for r in results:
+        if r["ok"]:
+            console.print(
+                f"[green]OK[/green] ({mode}) {rich_escape(r['path'])}  "
+                f"[{rich_escape(r['agent'])}/{rich_escape(r['root_session_id'])}, "
+                f"{r['session_count']} sess, {_fmt_bytes(r['bundle_bytes'])}]"
+            )
+        else:
+            err.print(
+                f"[red]FAIL[/red] ({mode}) {rich_escape(r['path'])}: {rich_escape(r['error'])}"
+            )
+    console.print(
+        f"verified {verified_count}/{len(targets)} bundle(s) ({mode}, failed={failed_count})"
+    )
+    if failed_count > 0:
+        raise typer.Exit(1)
+
+
+@archive_app.command("purge-source")
+def archive_purge_source_cmd(
+    batch: Optional[str] = typer.Option(
+        None, "--batch", help="restrict purge to a specific archive batch_id"
+    ),
+    archive_id: Optional[list[str]] = typer.Option(
+        None, "--archive-id", help="restrict purge to specific archive_id(s), repeatable or csv"
+    ),
+    archive_dir: Optional[str] = typer.Option(
+        None, "--archive-dir", help="archive root containing ledger.jsonl"
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="confirm destructive source purge without interactive prompt"
+    ),
+    active_grace: int = typer.Option(
+        300, "--active-grace", help="active-session mtime grace window in seconds"
+    ),
+    force_online_sqlite: bool = typer.Option(
+        False,
+        "--force-online-sqlite",
+        help="allow SQLite purge with passive WAL checkpoint when live writer holds FD",
+    ),
+    no_scan: bool = typer.Option(
+        False, "--no-scan", help="skip automatic index update/prune after purge"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Deferred second-phase purge of live agent sources for already-verified `.sdx` bundles."""
+    cfg = load_config()
+    dest_root = (
+        Path(archive_dir).expanduser() if archive_dir else cfg.effective_archive_dir()
+    )
+    scope = f"batch={batch}" if batch else (f"archive_id={','.join(_split_csv(archive_id) or [])}" if archive_id else "all unpurged archived sessions")
+    _confirm_destructive(
+        f"Re-verify `.sdx` bundles and PERMANENTLY PURGE live agent sources ({scope})?",
+        yes=yes,
+    )
+    opts = _build_archive_options(
+        cfg,
+        active_grace_seconds=active_grace,
+        force_online_sqlite=force_online_sqlite,
+    )
+    try:
+        res = purge_sources_for_batch(
+            cfg,
+            dest_root,
+            batch_id=batch,
+            archive_ids=_split_csv(archive_id),
+            options=opts,
+        )
+    except (ArchiveError, OSError, ValueError) as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(2) from None
+
+    if not no_scan and res.get("purged_count", 0) > 0:
+        eff_cfg = _cfg_with_archive_dir(cfg, dest_root)
+        scan_stats = scan_config(eff_cfg, prune=True)
+        res["scan"] = scan_stats.to_dict()
+
+    if as_json:
+        _print_json(res)
+        return
+
+    console.print(
+        f"[green]purged[/green] {res['purged_count']} live session tree(s)  "
+        f"skipped={len(res.get('skipped') or [])}  errors={len(res.get('errors') or [])}"
+    )
+    for e in res.get("errors") or []:
+        err.print(
+            f"[red]error[/red] {rich_escape(str(e.get('archive_id') or '-'))}: "
+            f"{rich_escape(str(e.get('error')))}"
+        )
+
+
+@archive_app.command("pack-transfer")
+def archive_pack_transfer_cmd(
+    dest_label: str = typer.Option(
+        ..., "--dest-label", help="destination label (e.g. 'Local PC Archive')"
+    ),
+    out: Optional[str] = typer.Option(
+        None, "--out", "-o", help="output sdx-transfer/1 manifest JSON path"
+    ),
+    agent: Optional[list[str]] = typer.Option(
+        None, "--agent", "-a", help="limit to agent(s), repeatable or comma-separated"
+    ),
+    include_already_transferred: bool = typer.Option(
+        False,
+        "--include-already-transferred",
+        help="include bundles already recorded as transferred in ledger.jsonl",
+    ),
+    archive_dir: Optional[str] = typer.Option(
+        None, "--archive-dir", help="source archive root directory"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Create a signed `sdx-transfer/1` batch manifest for Cloud-to-PC transfer."""
+    cfg = load_config()
+    src_root = (
+        Path(archive_dir).expanduser() if archive_dir else cfg.effective_archive_dir()
+    )
+    try:
+        res = pack_transfer(
+            src_root,
+            dest_label=dest_label,
+            out_path=Path(out).expanduser() if out else None,
+            agents=_split_csv(agent),
+            include_already_transferred=include_already_transferred,
+        )
+    except (ArchiveError, OSError, ValueError) as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(2) from None
+
+    if as_json:
+        _print_json(res)
+        return
+    console.print(
+        f"[green]packed transfer manifest[/green] {rich_escape(res['batch_id'])}\n"
+        f"  dest: {rich_escape(res['dest_label'])}  bundles: {res['bundle_count']}  "
+        f"size: {_fmt_bytes(res['total_bytes'])}\n"
+        f"  manifest: {rich_escape(res['manifest_path'])}"
+    )
+
+
+@archive_app.command("export-batch")
+def archive_export_batch_cmd(
+    manifest: str = typer.Option(
+        ..., "--manifest", help="path to signed sdx-transfer/1 manifest JSON"
+    ),
+    out_dir: str = typer.Option(
+        ..., "--out-dir", help="output directory for split uncompressed .tar chunks"
+    ),
+    split_gb: float = typer.Option(
+        2.0, "--split-gb", help="max chunk size in GiB (uncompressed tar for filesctl/manual copy)"
+    ),
+    archive_dir: Optional[str] = typer.Option(
+        None, "--archive-dir", help="source archive root directory"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Export a transfer batch into split uncompressed `.tar` chunks for `filesctl` or manual copy."""
+    cfg = load_config()
+    src_root = (
+        Path(archive_dir).expanduser() if archive_dir else cfg.effective_archive_dir()
+    )
+    try:
+        res = export_batch(
+            src_root,
+            Path(manifest).expanduser(),
+            Path(out_dir).expanduser(),
+            split_gb=split_gb,
+        )
+    except (ArchiveError, OSError, ValueError) as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(2) from None
+
+    if as_json:
+        _print_json(res)
+        return
+    console.print(
+        f"[green]exported batch[/green] {rich_escape(res['batch_id'])} -> "
+        f"{rich_escape(res['out_dir'])} ({res['chunk_count']} chunk(s), "
+        f"{res['bundle_count']} bundle(s), {_fmt_bytes(res['total_bytes'])})"
+    )
+    for c in res.get("chunks") or []:
+        console.print(
+            f"  part {c['part']:03d}: {rich_escape(c['filename'])} "
+            f"({_fmt_bytes(c['bytes'])}, {len(c['bundles'])} bundle(s))"
+        )
+
+
+@archive_app.command("receive")
+def archive_receive_cmd(
+    manifest: str = typer.Option(
+        ..., "--manifest", help="path to signed sdx-transfer/1 manifest JSON"
+    ),
+    source: str = typer.Option(
+        ..., "--source", help="directory of .sdx/.tar chunks or single .tar file"
+    ),
+    receipt_out: Optional[str] = typer.Option(
+        None, "--receipt-out", help="output path for signed sdx-receipt/1 JSON"
+    ),
+    archive_dir: Optional[str] = typer.Option(
+        None, "--archive-dir", help="destination local archive root directory"
+    ),
+    no_scan: bool = typer.Option(
+        False, "--no-scan", help="skip indexing received .sdx bundles into local index.sqlite"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Deep-verify and install transferred `.sdx` bundles, emit `sdx-receipt/1`, and index them."""
+    cfg = load_config()
+    dest_root = (
+        Path(archive_dir).expanduser() if archive_dir else cfg.effective_archive_dir()
+    )
+    try:
+        res = receive_batch(
+            dest_root,
+            Path(manifest).expanduser(),
+            Path(source).expanduser(),
+            receipt_out=Path(receipt_out).expanduser() if receipt_out else None,
+        )
+    except (ArchiveError, OSError, ValueError) as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(2) from None
+
+    if not no_scan and res.get("verified_count", 0) > 0:
+        eff_cfg = _cfg_with_archive_dir(cfg, dest_root)
+        scan_stats = scan_config(eff_cfg, archive_only=True)
+        res["scan"] = scan_stats.to_dict()
+
+    if as_json:
+        _print_json(res)
+        if not res.get("all_verified"):
+            raise typer.Exit(1)
+        return
+
+    badge = "[green]ALL VERIFIED[/green]" if res.get("all_verified") else "[red]PARTIAL/FAILED[/red]"
+    console.print(
+        f"{badge} batch={rich_escape(res['batch_id'])}  "
+        f"verified={res['verified_count']}  failed={res['failed_count']}\n"
+        f"  receipt: {rich_escape(res['receipt_path'])}"
+    )
+    for b in res.get("bundles") or []:
+        if b.get("status") != "verified":
+            err.print(
+                f"[red]{rich_escape(str(b.get('status')))}[/red] "
+                f"{rich_escape(str(b.get('relpath')))}: {rich_escape(str(b.get('error')))}"
+            )
+    if not res.get("all_verified"):
+        raise typer.Exit(1)
+
+
+@archive_app.command("purge-cloud")
+def archive_purge_cloud_cmd(
+    receipt: str = typer.Option(
+        ..., "--receipt", help="path to verified sdx-receipt/1 JSON from receiving host"
+    ),
+    manifest: Optional[str] = typer.Option(
+        None, "--manifest", help="optional matching sdx-transfer/1 manifest JSON"
+    ),
+    archive_dir: Optional[str] = typer.Option(
+        None, "--archive-dir", help="cloud archive root directory"
+    ),
+    compact_index: bool = typer.Option(
+        True,
+        "--compact-index/--no-compact-index",
+        help="rebuild and VACUUM index.sqlite after unlinking bundles to reclaim FTS5 orphan space",
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="preview bundles to purge without deleting anything"
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="confirm cloud bundle deletion without interactive prompt"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Receipt-gated deletion of transferred `.sdx` bundles + `moved_off_host` stubs + index compaction."""
+    cfg = load_config()
+    root = (
+        Path(archive_dir).expanduser() if archive_dir else cfg.effective_archive_dir()
+    )
+    if not dry_run:
+        _confirm_destructive(
+            f"Verify receipt and delete transferred `.sdx` bundles from {root}?",
+            yes=yes,
+        )
+    try:
+        res = purge_cloud(
+            root,
+            Path(receipt).expanduser(),
+            manifest_path=Path(manifest).expanduser() if manifest else None,
+            dry_run=dry_run,
+        )
+    except (ArchiveError, OSError, ValueError) as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(2) from None
+
+    compacted = False
+    if not dry_run and compact_index and res.get("purged_count", 0) > 0:
+        eff_cfg = _cfg_with_archive_dir(cfg, root)
+        scan_stats = scan_config(eff_cfg, full=True)
+        res["scan"] = scan_stats.to_dict()
+        compacted = True
+    res["compacted"] = compacted
+
+    if as_json:
+        _print_json(res)
+        return
+
+    verb = "[yellow]dry-run[/yellow]" if dry_run else "[green]purged[/green]"
+    console.print(
+        f"{verb} {res['purged_count']} bundle(s) ({_fmt_bytes(res['reclaimed_bytes'])}) "
+        f"-> dest={rich_escape(res.get('dest_label') or '-')}"
+        f"  compacted_index={compacted}"
+    )
+
+
+@archive_app.command("dedup")
+def archive_dedup_cmd(
+    apply: bool = typer.Option(
+        False,
+        "--apply",
+        help="delete exact duplicates and strict-prefix superseded bundles (default: dry-run preview)",
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="confirm deletion when --apply is set"
+    ),
+    no_scan: bool = typer.Option(
+        False, "--no-scan", help="skip pruning index.sqlite after --apply"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Detect and optionally remove exact duplicate & strict-prefix superseded `.sdx` bundles."""
+    cfg = load_config()
+    mounts = cfg.resolved_archive_mounts()
+    if apply:
+        _confirm_destructive(
+            "Delete exact duplicate and strict-prefix superseded archive bundles across online mounts?",
+            yes=yes,
+        )
+    try:
+        res = dedup_archives(mounts, apply=apply)
+    except (ArchiveError, OSError, ValueError) as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(2) from None
+
+    if apply and not no_scan and res.get("removed_count", 0) > 0:
+        scan_stats = scan_config(cfg, prune=True, archive_only=True)
+        res["scan"] = scan_stats.to_dict()
+
+    if as_json:
+        _print_json(res)
+        return
+
+    console.print(
+        f"scanned={res['scanned_bundles']}  exact_dups={len(res['exact_duplicates'])}  "
+        f"prefix_superseded={len(res['prefix_superseded'])}  "
+        f"diverged_kept={len(res['diverged_groups'])}"
+    )
+    if apply:
+        console.print(
+            f"[green]removed[/green] {res['removed_count']} bundle(s) "
+            f"({_fmt_bytes(res['reclaimed_bytes'])} reclaimed)"
+        )
+    else:
+        cand_bytes = sum(
+            int(d.get("bytes") or 0)
+            for d in (res["exact_duplicates"] + res["prefix_superseded"])
+        )
+        console.print(
+            f"[dim]dry-run: {_fmt_bytes(cand_bytes)} reclaimable (pass --apply --yes to delete)[/dim]"
+        )
+
+
+@archive_app.command("restore")
+def archive_restore_cmd(
+    bundle_or_session: str = typer.Argument(
+        ..., help="path to a .sdx bundle, archived session_id, agent/session_id, or agent name"
+    ),
+    session_id_arg: Optional[str] = typer.Argument(
+        None, help="session_id when invoked as `archive restore <agent> <session_id>`"
+    ),
+    agent: Optional[str] = typer.Option(
+        None, "--agent", "-a", help="agent name when restoring by session_id"
+    ),
+    target_root: Optional[str] = typer.Option(
+        None, "--target-root", help="override target native agent root directory"
+    ),
+    force: bool = typer.Option(
+        False, "--force", help="overwrite existing target files or DB rows"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Restore a verified `.sdx` bundle (or archived session_id) back to native agent storage."""
+    cfg = load_config()
+    bundle_path: Path | None = None
+    if session_id_arg is None:
+        cand_path = Path(bundle_or_session).expanduser()
+        if cand_path.is_file():
+            bundle_path = cand_path
+
+    if bundle_path is None:
+        if session_id_arg is not None:
+            eff_agent = agent or bundle_or_session
+            eff_sid = session_id_arg
+        else:
+            eff_agent = agent
+            eff_sid = bundle_or_session
+            if eff_agent is None and "/" in eff_sid and not eff_sid.endswith(".sdx"):
+                first, rest = eff_sid.split("/", 1)
+                if first.strip().lower() in AGENTS and rest.strip():
+                    eff_agent = first.strip().lower()
+                    eff_sid = rest.strip()
+        with _open_index(cfg) as idx:
+            try:
+                row = idx.resolve_session(eff_agent, eff_sid)
+            except ValueError as exc:
+                err.print(f"[red]{rich_escape(str(exc))}[/red]")
+                raise typer.Exit(2) from None
+        if row is None:
+            stub = reader.check_relocated_session(cfg, eff_agent, eff_sid)
+            if stub is not None:
+                err.print(f"[yellow]relocated: {rich_escape(stub['message'])}[/yellow]")
+                raise typer.Exit(1)
+            ref_str = f"{eff_agent}/{eff_sid}" if eff_agent else eff_sid
+            err.print(
+                f"[red]archived session or bundle not found: {rich_escape(ref_str)}[/red]"
+            )
+            raise typer.Exit(1)
+        if str(row.get("storage") or "live") != "archive":
+            err.print(
+                f"[yellow]session {rich_escape(row['agent'])}/{rich_escape(row['session_id'])} "
+                "is already live (not archived)[/yellow]"
+            )
+            raise typer.Exit(2)
+        mounts_by_id = {m.mount_id: m for m in cfg.resolved_archive_mounts()}
+        try:
+            bundle_path = resolve_bundle_path(
+                str(row.get("archive_mount") or ""),
+                str(row.get("archive_relpath") or ""),
+                mounts_by_id,
+            )
+        except ArchiveOfflineError as exc:
+            with _open_index(cfg) as idx_err:
+                _print_offline_error(exc, idx=idx_err)
+            raise typer.Exit(2) from None
+        except (FileNotFoundError, ValueError) as exc:
+            err.print(f"[red]{rich_escape(str(exc))}[/red]")
+            raise typer.Exit(2) from None
+
+    try:
+        res = restore_session(
+            cfg,
+            bundle_path,
+            target_root=Path(target_root).expanduser() if target_root else None,
+            force=force,
+        )
+    except (ArchiveError, OSError, ValueError, KeyError) as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(2) from None
+
+    if as_json:
+        _print_json(res)
+        return
+    console.print(
+        f"[green]restored[/green] {rich_escape(str(res.get('agent') or '-'))}/"
+        f"{rich_escape(str(res.get('root_session_id') or '-'))} from "
+        f"{rich_escape(str(bundle_path))}"
+    )
+
+
+@archive_app.command("mounts")
+def archive_mounts_cmd(
+    action: str = typer.Argument("list", help="list | add | remove | init"),
+    arg1: Optional[str] = typer.Argument(
+        None, help="mount name (add/remove) or archive directory path (init)"
+    ),
+    arg2: Optional[str] = typer.Argument(None, help="archive directory path (for add)"),
+    label: str = typer.Option(
+        "", "--label", help="human-readable mount label (for add/init)"
+    ),
+    removable: bool = typer.Option(
+        False, "--removable", help="mark mount as removable cold storage (for add/init)"
+    ),
+    config_file: Optional[str] = typer.Option(
+        None, "--file", "-f", help="target config.toml file"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """List, initialize, add, or remove archive.mounts entries and .sessiondex-archive.json sentinels."""
+    act = (action or "list").strip().lower()
+    target_cfg = resolve_config_path(config_file)
+
+    if act == "list":
+        cfg = load_config(target_cfg)
+        idx: Index | None = None
+        try:
+            if cfg.index_path.exists():
+                idx = Index(cfg.index_path)
+            mounts = _collect_archive_mounts_summary(cfg, idx)
+        finally:
+            if idx is not None:
+                idx.close()
+        payload = {
+            "archive_dir": str(cfg.effective_archive_dir()),
+            "config_path": str(target_cfg),
+            "mounts": mounts,
+        }
+        if as_json:
+            _print_json(payload)
+            return
+        table = Table(title="archive mounts")
+        table.add_column("mount_id", style="cyan")
+        table.add_column("label")
+        table.add_column("status")
+        table.add_column("type")
+        table.add_column("bundles", justify="right")
+        table.add_column("indexed", justify="right")
+        table.add_column("path", style="dim")
+        for m in mounts:
+            table.add_row(
+                rich_escape(m["mount_id"]),
+                rich_escape(m["label"] or "-"),
+                "[green]online[/green]" if m["online"] else "[yellow]offline[/yellow]",
+                "primary" if m["primary"] else ("removable" if m["removable"] else "mount"),
+                str(m["bundles"]),
+                str(m["sessions"]),
+                rich_escape(m["root_path"]),
+            )
+        console.print(table)
+        return
+
+    if act == "init":
+        if not arg1:
+            err.print("[red]`archive mounts init` requires a directory PATH[/red]")
+            raise typer.Exit(2)
+        try:
+            m = ensure_archive_root(
+                Path(arg1).expanduser(), label=label, removable=removable
+            )
+        except (OSError, ValueError) as exc:
+            err.print(f"[red]{rich_escape(str(exc))}[/red]")
+            raise typer.Exit(2) from None
+        payload = {
+            "mount_id": m.mount_id,
+            "label": m.label,
+            "root_path": str(m.root_path),
+            "removable": m.removable,
+            "online": m.online,
+            "sentinel": str(m.root_path / SENTINEL_FILENAME),
+        }
+        if as_json:
+            _print_json(payload)
+            return
+        console.print(
+            f"[green]initialized archive root[/green] {rich_escape(str(m.root_path))}  "
+            f"mount_id={rich_escape(m.mount_id)}  label={rich_escape(m.label)}  "
+            f"removable={m.removable}"
+        )
+        return
+
+    if act == "add":
+        if not arg1 or not arg2:
+            err.print("[red]`archive mounts add` requires <name> <path>[/red]")
+            raise typer.Exit(2)
+        try:
+            res = set_archive_mount(arg1, arg2, config_path=target_cfg)
+        except ValueError as exc:
+            err.print(f"[red]{rich_escape(str(exc))}[/red]")
+            raise typer.Exit(2) from None
+        mount_path = Path(res["path"]).expanduser()
+        if mount_path.is_dir():
+            sentinel_exists = (mount_path / SENTINEL_FILENAME).is_file()
+            init_label = label or ("" if sentinel_exists else arg1)
+            m = ensure_archive_root(
+                mount_path, label=init_label, removable=removable
+            )
+        else:
+            m = probe_mount(
+                mount_path,
+                fallback_id=arg1,
+                label=label or arg1,
+                removable=True,
+            )
+        payload = {
+            **res,
+            "mount_id": m.mount_id,
+            "label": m.label,
+            "removable": m.removable,
+            "online": m.online,
+        }
+        if as_json:
+            _print_json(payload)
+            return
+        st_disp = "[green]online[/green]" if m.online else "[yellow]offline[/yellow]"
+        console.print(
+            f"[green]added mount[/green] {rich_escape(arg1)} -> {rich_escape(res['path'])} "
+            f"({st_disp}, mount_id={rich_escape(m.mount_id)})"
+        )
+        return
+
+    if act in ("remove", "rm", "del"):
+        if not arg1:
+            err.print("[red]`archive mounts remove` requires <name>[/red]")
+            raise typer.Exit(2)
+        try:
+            res = unset_archive_mount(arg1, config_path=target_cfg)
+        except ValueError as exc:
+            err.print(f"[red]{rich_escape(str(exc))}[/red]")
+            raise typer.Exit(2) from None
+        if as_json:
+            _print_json(res)
+            return
+        if res["existed"]:
+            console.print(
+                f"[green]removed mount[/green] {rich_escape(arg1)} from {rich_escape(res['config_path'])}"
+            )
+        else:
+            console.print(f"[yellow]mount not found in config:[/yellow] {rich_escape(arg1)}")
+        return
+
+    err.print(
+        f"[red]unknown mounts action {rich_escape(repr(action))}; expected: list, add, remove, init[/red]"
+    )
+    raise typer.Exit(2)
+
+
+@archive_app.command("clean-caches")
+def archive_clean_caches_cmd(
+    agent: Optional[list[str]] = typer.Option(
+        None, "--agent", "-a", help="limit to agent(s), repeatable or comma-separated"
+    ),
+    cache_id: Optional[list[str]] = typer.Option(
+        None, "--id", help="limit to specific cache advisory id(s), repeatable or csv"
+    ),
+    apply: bool = typer.Option(
+        False, "--apply", help="delete eligible non-session cache/backup dirs (default: dry-run)"
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="confirm deletion when --apply is set"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Inspect or explicitly clean large non-session agent caches and upgrade backups."""
+    cfg = load_config()
+    agents_list = _split_csv(agent)
+    ids_list = _split_csv(cache_id)
+
+    try:
+        if apply:
+            preview = clean_caches(cfg, agents=agents_list, ids=ids_list, dry_run=True)
+            if preview["cleaned_count"] > 0:
+                _confirm_destructive(
+                    f"Delete {preview['cleaned_count']} non-session cache/backup item(s) "
+                    f"({_fmt_bytes(preview['reclaimed_bytes'])})?",
+                    yes=yes,
+                )
+        res = clean_caches(cfg, agents=agents_list, ids=ids_list, dry_run=not apply)
+    except (KeyError, ValueError, ArchiveError, OSError) as exc:
+        err.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(2) from None
+
+    if as_json:
+        _print_json(res)
+        return
+
+    title = (
+        f"cleaned caches ({res['cleaned_count']} item(s), {_fmt_bytes(res['reclaimed_bytes'])})"
+        if apply
+        else f"reclaimable non-session caches ({res['cleaned_count']} item(s), {_fmt_bytes(res['reclaimed_bytes'])})"
+    )
+    table = Table(title=title)
+    table.add_column("id", style="cyan")
+    table.add_column("agent")
+    table.add_column("size", justify="right")
+    table.add_column("description")
+    table.add_column("path", style="dim")
+    for c in res.get("cleaned") or []:
+        table.add_row(
+            rich_escape(str(c["id"])),
+            rich_escape(str(c["agent"])),
+            _fmt_bytes(c.get("bytes")),
+            rich_escape(str(c.get("description") or "")),
+            rich_escape(str(c.get("path") or "")),
+        )
+    console.print(table)
+    for sk in res.get("skipped") or []:
+        err.print(
+            f"[yellow]skipped[/yellow] {rich_escape(str(sk.get('id')))}: "
+            f"{rich_escape(str(sk.get('reason')))}"
+        )
+    if not apply and res["cleaned_count"] > 0:
+        console.print("[dim]dry-run only: pass --apply --yes to delete these caches[/dim]")
 
 
 # -- `sessiondex config`: print + git-style single-key read/write/unset -------

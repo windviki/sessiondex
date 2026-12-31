@@ -26,16 +26,19 @@ import sqlite3
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import orjson
 
 from . import model, tokenize
 from .model import MessageRecord, SessionMeta
 
+if TYPE_CHECKING:
+    from .archive.mounts import ArchiveMount
+
 #: bump on incompatible index/parser-format changes; an older index is wiped on
 #: open (it is fully rebuildable from the agent storage in minutes)
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(
@@ -65,18 +68,38 @@ CREATE TABLE IF NOT EXISTS sessions(
   cost_usd REAL,
   large_cache_misses INTEGER NOT NULL DEFAULT 0,
   large_cache_miss_tokens INTEGER NOT NULL DEFAULT 0,
+  storage TEXT NOT NULL DEFAULT 'live',
+  archive_mount TEXT NOT NULL DEFAULT '',
+  archive_relpath TEXT NOT NULL DEFAULT '',
+  archived_at INTEGER NOT NULL DEFAULT 0,
+  source_host TEXT NOT NULL DEFAULT '',
+  root_session_id TEXT NOT NULL DEFAULT '',
+  content_sha256 TEXT NOT NULL DEFAULT '',
   UNIQUE(agent, session_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, last_ts);
 CREATE INDEX IF NOT EXISTS idx_sessions_cwd ON sessions(cwd);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(agent, parent_session_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_storage ON sessions(storage, last_ts);
+CREATE INDEX IF NOT EXISTS idx_sessions_mount ON sessions(archive_mount);
+CREATE INDEX IF NOT EXISTS idx_sessions_root ON sessions(agent, root_session_id);
 CREATE TABLE IF NOT EXISTS sources(
   path TEXT PRIMARY KEY,
   agent TEXT NOT NULL,
   session_key TEXT NOT NULL,
   size INTEGER NOT NULL,
   mtime_ns INTEGER NOT NULL,
-  state TEXT NOT NULL DEFAULT '{}'
+  state TEXT NOT NULL DEFAULT '{}',
+  storage TEXT NOT NULL DEFAULT 'live',
+  mount_id TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS archive_mounts(
+  mount_id TEXT PRIMARY KEY,
+  label TEXT NOT NULL DEFAULT '',
+  root_path TEXT NOT NULL,
+  removable INTEGER NOT NULL DEFAULT 0,
+  online INTEGER NOT NULL DEFAULT 1,
+  last_seen_ts INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -165,7 +188,11 @@ def usage_summary_dict(
 
 def message_key(rec: MessageRecord) -> str:
     loc = rec.locator
-    if loc.get("kind") == "sqlite":
+    kind = loc.get("kind")
+    if kind == "sdx":
+        sid = loc.get("session_id") or rec.session_id
+        return f"sdx:{rec.agent}:{sid}:{loc.get('seq')}"
+    if kind == "sqlite":
         return f"{rec.agent}:{loc.get('message_id')}"
     return f"{loc.get('path')}:{loc.get('line')}"
 
@@ -216,6 +243,7 @@ class Index:
                 "DROP TABLE IF EXISTS message_tools;"
                 "DROP TABLE IF EXISTS messages;"
                 "DROP TABLE IF EXISTS sources;"
+                "DROP TABLE IF EXISTS archive_mounts;"
                 "DROP TABLE IF EXISTS sessions;"
                 "DROP TABLE IF EXISTS meta;"
             )
@@ -274,18 +302,42 @@ class Index:
 
     # -- sessions ----------------------------------------------------------
 
-    def upsert_session(self, meta: SessionMeta) -> int:
+    def upsert_session(
+        self, meta: SessionMeta, *, replace_storage: bool = False
+    ) -> int:
         cwd = (
             unicodedata.normalize("NFC", meta.cwd)
             if meta.cwd and not meta.cwd.isascii()
             else meta.cwd
         )
-        cur = self.conn.execute(
+        storage = str(getattr(meta, "storage", "live") or "live")
+        archive_mount = str(getattr(meta, "archive_mount", "") or "")
+        archive_relpath = str(getattr(meta, "archive_relpath", "") or "")
+        archived_at = int(getattr(meta, "archived_at", 0) or 0)
+        source_host = str(getattr(meta, "source_host", "") or "")
+        root_session_id = str(getattr(meta, "root_session_id", "") or "")
+        content_sha256 = str(getattr(meta, "content_sha256", "") or "")
+
+        if replace_storage:
+            update_clause = """
+              title=CASE WHEN excluded.title <> '' THEN excluded.title ELSE sessions.title END,
+              cwd=CASE WHEN excluded.cwd <> '' THEN excluded.cwd ELSE sessions.cwd END,
+              file_path=excluded.file_path,
+              sources=excluded.sources,
+              subagent=CASE WHEN excluded.subagent <> 0 THEN excluded.subagent ELSE sessions.subagent END,
+              parent_session_id=CASE WHEN excluded.parent_session_id <> '' THEN excluded.parent_session_id ELSE sessions.parent_session_id END,
+              first_ts=CASE WHEN excluded.first_ts <> 0 THEN excluded.first_ts ELSE sessions.first_ts END,
+              last_ts=CASE WHEN excluded.last_ts <> 0 THEN excluded.last_ts ELSE sessions.last_ts END,
+              storage=excluded.storage,
+              archive_mount=excluded.archive_mount,
+              archive_relpath=excluded.archive_relpath,
+              archived_at=excluded.archived_at,
+              source_host=excluded.source_host,
+              root_session_id=excluded.root_session_id,
+              content_sha256=excluded.content_sha256
             """
-            INSERT INTO sessions(agent, session_id, title, cwd, file_path, sources,
-                                 subagent, parent_session_id, first_ts, last_ts)
-            VALUES(?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(agent, session_id) DO UPDATE SET
+        else:
+            update_clause = """
               title=CASE WHEN excluded.title <> '' THEN excluded.title ELSE sessions.title END,
               cwd=CASE WHEN excluded.cwd <> '' THEN excluded.cwd ELSE sessions.cwd END,
               file_path=CASE WHEN excluded.file_path <> '' THEN excluded.file_path ELSE sessions.file_path END,
@@ -293,7 +345,25 @@ class Index:
               subagent=CASE WHEN excluded.subagent <> 0 THEN excluded.subagent ELSE sessions.subagent END,
               parent_session_id=CASE WHEN excluded.parent_session_id <> '' THEN excluded.parent_session_id ELSE sessions.parent_session_id END,
               first_ts=CASE WHEN excluded.first_ts <> 0 THEN excluded.first_ts ELSE sessions.first_ts END,
-              last_ts=CASE WHEN excluded.last_ts <> 0 THEN excluded.last_ts ELSE sessions.last_ts END
+              last_ts=CASE WHEN excluded.last_ts <> 0 THEN excluded.last_ts ELSE sessions.last_ts END,
+              storage=CASE WHEN excluded.storage <> 'live' THEN excluded.storage ELSE sessions.storage END,
+              archive_mount=CASE WHEN excluded.archive_mount <> '' THEN excluded.archive_mount ELSE sessions.archive_mount END,
+              archive_relpath=CASE WHEN excluded.archive_relpath <> '' THEN excluded.archive_relpath ELSE sessions.archive_relpath END,
+              archived_at=CASE WHEN excluded.archived_at <> 0 THEN excluded.archived_at ELSE sessions.archived_at END,
+              source_host=CASE WHEN excluded.source_host <> '' THEN excluded.source_host ELSE sessions.source_host END,
+              root_session_id=CASE WHEN excluded.root_session_id <> '' THEN excluded.root_session_id ELSE sessions.root_session_id END,
+              content_sha256=CASE WHEN excluded.content_sha256 <> '' THEN excluded.content_sha256 ELSE sessions.content_sha256 END
+            """
+
+        self.conn.execute(
+            f"""
+            INSERT INTO sessions(agent, session_id, title, cwd, file_path, sources,
+                                 subagent, parent_session_id, first_ts, last_ts,
+                                 storage, archive_mount, archive_relpath, archived_at,
+                                 source_host, root_session_id, content_sha256)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(agent, session_id) DO UPDATE SET
+              {update_clause}
             """,
             (
                 meta.agent,
@@ -306,6 +376,13 @@ class Index:
                 meta.parent_session_id,
                 int(meta.first_ts),
                 int(meta.last_ts),
+                storage,
+                archive_mount,
+                archive_relpath,
+                archived_at,
+                source_host,
+                root_session_id,
+                content_sha256,
             ),
         )
         row = self.conn.execute(
@@ -780,19 +857,51 @@ class Index:
     # -- messages ----------------------------------------------------------
 
     def upsert_message(
-        self, rec: MessageRecord, session_rowid: int, *, commit: bool = True
+        self,
+        rec: MessageRecord,
+        session_rowid: int,
+        *,
+        commit: bool = True,
+        text_cap: int | None = None,
+        tool_output_cap: int | None = None,
     ) -> int | None:
         """Index one message. Stored columns are capped excerpts; the FTS
         feed covers the *complete* text/reasoning/tool outputs (contentless
-        — nothing reconstructable is stored)."""
+        — nothing reconstructable is stored).
+
+        Optional *text_cap* and *tool_output_cap* (positive ints) override
+        ``model.TEXT_CAP`` / ``model.TOOL_OUTPUT_CAP`` for thin-index mode
+        (e.g. cold-archive indexing).
+        """
         key = message_key(rec)
-        text = rec.text[: model.TEXT_CAP]
-        reasoning = rec.reasoning[: model.REASONING_CAP]
+        eff_text_cap = (
+            int(text_cap)
+            if text_cap is not None and int(text_cap) > 0
+            else model.TEXT_CAP
+        )
+        eff_reasoning_cap = (
+            min(model.REASONING_CAP, int(text_cap))
+            if text_cap is not None and int(text_cap) > 0
+            else model.REASONING_CAP
+        )
+        eff_tool_output_cap = (
+            int(tool_output_cap)
+            if tool_output_cap is not None and int(tool_output_cap) > 0
+            else model.TOOL_OUTPUT_CAP
+        )
+        eff_preview_cap = (
+            min(model.TOOL_OUTPUT_PREVIEW_CAP, eff_tool_output_cap)
+            if eff_tool_output_cap > 0
+            else model.TOOL_OUTPUT_PREVIEW_CAP
+        )
+
+        text = rec.text[:eff_text_cap]
+        reasoning = rec.reasoning[:eff_reasoning_cap]
         tools = [
             {
                 "name": t.name,
                 "input_summary": t.input_summary[: model.TOOL_INPUT_CAP],
-                "output_preview": t.output[: model.TOOL_OUTPUT_PREVIEW_CAP],
+                "output_preview": t.output[:eff_preview_cap],
             }
             for t in rec.tools
         ]
@@ -800,8 +909,24 @@ class Index:
             f"{t.name} {t.input_summary}"[: model.TOOL_INPUT_CAP * 2]
             for t in rec.tools
         )[:1200]
-        outputs_text = "\n".join(t.output for t in rec.tools if t.output)[:512_000]
+        if eff_tool_output_cap > 0:
+            outputs_text = "\n".join(
+                t.output[:eff_tool_output_cap] for t in rec.tools if t.output
+            )[:512_000]
+        else:
+            outputs_text = "\n".join(t.output for t in rec.tools if t.output)[:512_000]
         snippet = " ".join((text or reasoning).split())[:200]
+
+        if rec.locator.get("kind") == "sdx":
+            m_id = str(rec.locator.get("mount_id") or "")
+            rel = str(rec.locator.get("relpath") or "")
+            src_val = (
+                f"sdx://{m_id}/{rel}"
+                if (m_id and rel)
+                else str(rec.locator.get("path") or "")
+            )
+        else:
+            src_val = str(rec.locator.get("path") or rec.locator.get("db") or "")
 
         old = self.conn.execute(
             "SELECT id FROM messages WHERE msg_key=?", (key,)
@@ -836,7 +961,7 @@ class Index:
                 (
                     rec.agent,
                     session_rowid,
-                    str(rec.locator.get("path") or rec.locator.get("db") or ""),
+                    src_val,
                     key,
                     rec.role,
                     int(rec.ts_ms),
@@ -904,8 +1029,28 @@ class Index:
                 return _delete()
         return _delete()
 
+    def delete_messages_for_session(
+        self, session_rowid: int, *, commit: bool = True
+    ) -> int:
+        """Remove all indexed messages belonging to *session_rowid*."""
+        def _delete() -> int:
+            self.conn.execute(
+                "DELETE FROM message_tools WHERE message_id IN"
+                " (SELECT id FROM messages WHERE session_rowid=?)",
+                (session_rowid,),
+            )
+            cur = self.conn.execute(
+                "DELETE FROM messages WHERE session_rowid=?", (session_rowid,)
+            )
+            return cur.rowcount
+
+        if commit:
+            with self.conn:
+                return _delete()
+        return _delete()
+
     def delete_agent(self, agent: str) -> None:
-        """Remove all indexed data for a single agent (used by ``scan --full --agent``)."""
+        """Remove all indexed data for a single agent (live + archive, online + offline)."""
         with self.conn:
             self.conn.execute("DELETE FROM message_tools WHERE agent=?", (agent,))
             self.conn.execute("DELETE FROM messages WHERE agent=?", (agent,))
@@ -916,11 +1061,299 @@ class Index:
             for k in [k for k in cache if k[0] == agent]:
                 del cache[k]
 
+    def delete_agent_online(
+        self, agent: str, *, include_offline_archives: bool = False
+    ) -> None:
+        """Remove indexed data for *agent*, preserving sessions on offline archive mounts
+        unless *include_offline_archives* is True."""
+        if include_offline_archives:
+            self.delete_agent(agent)
+            return
+        offline_session_clause = (
+            "storage = 'archive' AND archive_mount <> ''"
+            " AND NOT EXISTS ("
+            "   SELECT 1 FROM archive_mounts am"
+            "   WHERE am.mount_id = sessions.archive_mount AND am.online = 1"
+            " )"
+        )
+        offline_source_clause = (
+            "storage = 'archive' AND mount_id <> ''"
+            " AND NOT EXISTS ("
+            "   SELECT 1 FROM archive_mounts am"
+            "   WHERE am.mount_id = sources.mount_id AND am.online = 1"
+            " )"
+        )
+        with self.conn:
+            self.conn.execute(
+                f"""
+                DELETE FROM message_tools
+                WHERE agent = ?
+                  AND message_id IN (
+                    SELECT m.id FROM messages m
+                    WHERE m.agent = ?
+                      AND m.session_rowid NOT IN (
+                        SELECT id FROM sessions WHERE agent = ? AND ({offline_session_clause})
+                      )
+                  )
+                """,
+                (agent, agent, agent),
+            )
+            self.conn.execute(
+                f"""
+                DELETE FROM messages
+                WHERE agent = ?
+                  AND session_rowid NOT IN (
+                    SELECT id FROM sessions WHERE agent = ? AND ({offline_session_clause})
+                  )
+                """,
+                (agent, agent),
+            )
+            self.conn.execute(
+                f"DELETE FROM sources WHERE agent = ? AND NOT ({offline_source_clause})",
+                (agent,),
+            )
+            self.conn.execute(
+                f"DELETE FROM sessions WHERE agent = ? AND NOT ({offline_session_clause})",
+                (agent,),
+            )
+        cache = getattr(self, "_session_row_cache", None)
+        if cache:
+            for k in [k for k in cache if k[0] == agent]:
+                del cache[k]
+
     def get_message(self, msg_id: int) -> dict[str, Any] | None:
         row = self.conn.execute(
             "SELECT * FROM messages WHERE id=?", (msg_id,)
         ).fetchone()
         return dict(row) if row else None
+
+    # -- archive mounts & zero-orphan rebind --------------------------------
+
+    def upsert_archive_mount(
+        self, mount: ArchiveMount | dict[str, Any], *, commit: bool = True
+    ) -> None:
+        """Insert or update a row in ``archive_mounts``."""
+        if isinstance(mount, dict):
+            mount_id = str(mount["mount_id"])
+            label = str(mount.get("label") or "")
+            root_path = str(mount.get("root_path") or "")
+            removable = 1 if mount.get("removable") else 0
+            online = 1 if mount.get("online", True) else 0
+            last_seen_ts = int(mount.get("last_seen_ts") or (int(time.time() * 1000) if online else 0))
+        else:
+            mount_id = str(mount.mount_id)
+            label = str(mount.label or "")
+            root_path = str(mount.root_path)
+            removable = 1 if mount.removable else 0
+            online = 1 if mount.online else 0
+            last_seen_ts = int(time.time() * 1000) if online else 0
+
+        def _write() -> None:
+            self.conn.execute(
+                """
+                INSERT INTO archive_mounts(mount_id, label, root_path, removable, online, last_seen_ts)
+                VALUES(?,?,?,?,?,?)
+                ON CONFLICT(mount_id) DO UPDATE SET
+                  label=CASE WHEN excluded.label <> '' THEN excluded.label ELSE archive_mounts.label END,
+                  root_path=CASE WHEN excluded.root_path <> '' THEN excluded.root_path ELSE archive_mounts.root_path END,
+                  removable=excluded.removable,
+                  online=excluded.online,
+                  last_seen_ts=CASE WHEN excluded.online = 1 THEN excluded.last_seen_ts ELSE archive_mounts.last_seen_ts END
+                """,
+                (mount_id, label, root_path, removable, online, last_seen_ts),
+            )
+
+        if commit:
+            with self.conn:
+                _write()
+        else:
+            _write()
+
+    def set_mount_online(
+        self, mount_id: str, online: bool, *, commit: bool = True
+    ) -> None:
+        """Update the ``online`` flag for an existing archive mount."""
+        now_ms = int(time.time() * 1000)
+        on_val = 1 if online else 0
+
+        def _write() -> None:
+            if online:
+                self.conn.execute(
+                    "UPDATE archive_mounts SET online=?, last_seen_ts=? WHERE mount_id=?",
+                    (on_val, now_ms, mount_id),
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE archive_mounts SET online=? WHERE mount_id=?",
+                    (on_val, mount_id),
+                )
+
+        if commit:
+            with self.conn:
+                _write()
+        else:
+            _write()
+
+    def list_archive_mounts(self) -> list[dict[str, Any]]:
+        """List all known archive mounts with online status and indexed session counts."""
+        rows = self.conn.execute(
+            """
+            SELECT am.mount_id, am.label, am.root_path, am.removable,
+                   am.online, am.last_seen_ts,
+                   COUNT(s.id) AS sessions
+            FROM archive_mounts am
+            LEFT JOIN sessions s
+              ON s.storage = 'archive' AND s.archive_mount = am.mount_id
+            GROUP BY am.mount_id
+            ORDER BY am.online DESC, am.removable ASC, am.mount_id ASC
+            """
+        ).fetchall()
+        return [
+            {
+                "mount_id": str(r["mount_id"]),
+                "label": str(r["label"] or ""),
+                "root_path": str(r["root_path"] or ""),
+                "removable": bool(r["removable"]),
+                "online": bool(r["online"]),
+                "last_seen_ts": int(r["last_seen_ts"] or 0),
+                "sessions": int(r["sessions"] or 0),
+            }
+            for r in rows
+        ]
+
+    def get_archive_mount(self, mount_id: str) -> dict[str, Any] | None:
+        """Return a single mount record by *mount_id*, or ``None``."""
+        r = self.conn.execute(
+            """
+            SELECT am.mount_id, am.label, am.root_path, am.removable,
+                   am.online, am.last_seen_ts,
+                   COUNT(s.id) AS sessions
+            FROM archive_mounts am
+            LEFT JOIN sessions s
+              ON s.storage = 'archive' AND s.archive_mount = am.mount_id
+            WHERE am.mount_id = ?
+            GROUP BY am.mount_id
+            """,
+            (mount_id,),
+        ).fetchone()
+        if r is None:
+            return None
+        return {
+            "mount_id": str(r["mount_id"]),
+            "label": str(r["label"] or ""),
+            "root_path": str(r["root_path"] or ""),
+            "removable": bool(r["removable"]),
+            "online": bool(r["online"]),
+            "last_seen_ts": int(r["last_seen_ts"] or 0),
+            "sessions": int(r["sessions"] or 0),
+        }
+
+    def rebind_session_to_archive(
+        self,
+        agent: str,
+        session_id: str,
+        *,
+        archive_mount: str,
+        archive_relpath: str,
+        archived_at: int,
+        source_host: str,
+        root_session_id: str,
+        content_sha256: str,
+        session_idx: int,
+        frame_map: list[list[int]] | dict[int, tuple[int, int]],
+    ) -> bool:
+        """Zero-orphan in-place rebinding of an indexed live session to an `.sdx` bundle.
+
+        Updates ``sessions`` metadata and ``messages.{src, locator, msg_key}`` while
+        preserving ``messages.id`` (hence ``messages_fts.rowid``) whenever the indexed
+        message count matches the canonical stream described by *frame_map*.
+
+        Returns ``True`` if rebound in place, or ``False`` if the session is missing or
+        its indexed message count differs from *frame_map* (caller should fall back to
+        normal archive scan).
+        """
+        from .archive.format import normalize_archive_relpath
+        from .archive.provider import make_sdx_uri
+
+        sess = self.get_session(agent, session_id)
+        if sess is None:
+            return False
+        srow = int(sess["id"])
+
+        seq_to_fl: dict[int, tuple[int, int]] = {}
+        if isinstance(frame_map, dict):
+            for seq, fl in frame_map.items():
+                seq_to_fl[int(seq)] = (int(fl[0]), int(fl[1]))
+        else:
+            for f_idx, f_entry in enumerate(frame_map):
+                start_seq, count = int(f_entry[0]), int(f_entry[1])
+                for offset in range(count):
+                    seq_to_fl[start_seq + offset] = (f_idx, offset)
+
+        msg_rows = self.conn.execute(
+            "SELECT id, msg_key FROM messages WHERE session_rowid=? ORDER BY ts_ms ASC, id ASC",
+            (srow,),
+        ).fetchall()
+        if len(msg_rows) != len(seq_to_fl):
+            return False
+        if any(i not in seq_to_fl for i in range(len(msg_rows))):
+            return False
+
+        norm_rel = normalize_archive_relpath(archive_relpath)
+        sdx_uri = make_sdx_uri(archive_mount, norm_rel)
+        sources_json = orjson.dumps([sdx_uri]).decode()
+
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE sessions SET
+                  storage='archive',
+                  file_path=?,
+                  sources=?,
+                  archive_mount=?,
+                  archive_relpath=?,
+                  archived_at=?,
+                  source_host=?,
+                  root_session_id=?,
+                  content_sha256=?
+                WHERE id=?
+                """,
+                (
+                    sdx_uri,
+                    sources_json,
+                    str(archive_mount),
+                    norm_rel,
+                    int(archived_at or 0),
+                    str(source_host or ""),
+                    str(root_session_id or session_id),
+                    str(content_sha256 or ""),
+                    srow,
+                ),
+            )
+            # Guard against transient msg_key collisions during re-rebind
+            if any(str(r["msg_key"]).startswith("sdx:") for r in msg_rows):
+                self.conn.execute(
+                    "UPDATE messages SET msg_key = '__rebind__' || id WHERE session_rowid=?",
+                    (srow,),
+                )
+            for seq, mrow in enumerate(msg_rows):
+                frame, line_in_frame = seq_to_fl[seq]
+                new_loc = {
+                    "kind": "sdx",
+                    "mount_id": str(archive_mount),
+                    "relpath": norm_rel,
+                    "session_idx": int(session_idx),
+                    "session_id": str(session_id),
+                    "seq": seq,
+                    "frame": frame,
+                    "line_in_frame": line_in_frame,
+                }
+                new_key = f"sdx:{agent}:{session_id}:{seq}"
+                self.conn.execute(
+                    "UPDATE messages SET src=?, locator=?, msg_key=? WHERE id=?",
+                    (sdx_uri, orjson.dumps(new_loc).decode(), new_key, int(mrow["id"])),
+                )
+        return True
 
     # -- sources (scan watermarks) ------------------------------------------
 
@@ -938,17 +1371,36 @@ class Index:
         return out
 
     def set_source(
-        self, path: str, agent: str, session_key: str, size: int, mtime_ns: int, state: dict
+        self,
+        path: str,
+        agent: str,
+        session_key: str,
+        size: int,
+        mtime_ns: int,
+        state: dict,
+        *,
+        storage: str = "live",
+        mount_id: str = "",
     ) -> None:
         self.conn.execute(
             """
-            INSERT INTO sources(path, agent, session_key, size, mtime_ns, state)
-            VALUES(?,?,?,?,?,?)
+            INSERT INTO sources(path, agent, session_key, size, mtime_ns, state, storage, mount_id)
+            VALUES(?,?,?,?,?,?,?,?)
             ON CONFLICT(path) DO UPDATE SET agent=excluded.agent,
               session_key=excluded.session_key, size=excluded.size,
-              mtime_ns=excluded.mtime_ns, state=excluded.state
+              mtime_ns=excluded.mtime_ns, state=excluded.state,
+              storage=excluded.storage, mount_id=excluded.mount_id
             """,
-            (path, agent, session_key, size, mtime_ns, json.dumps(state)),
+            (
+                path,
+                agent,
+                session_key,
+                size,
+                mtime_ns,
+                json.dumps(state),
+                str(storage or "live"),
+                str(mount_id or ""),
+            ),
         )
 
     # -- misc ---------------------------------------------------------------
@@ -985,9 +1437,12 @@ class Index:
             "index_path": str(self.path),
             "index_size_bytes": self.path.stat().st_size if self.path.exists() else 0,
             "sessions": one("SELECT COUNT(*) FROM sessions"),
+            "live_sessions": one("SELECT COUNT(*) FROM sessions WHERE storage = 'live'"),
+            "archived_sessions": one("SELECT COUNT(*) FROM sessions WHERE storage = 'archive'"),
             "messages": one("SELECT COUNT(*) FROM messages"),
             "tools_indexed": self.tools_indexed(),
             "agents": agents,
+            "archive_mounts": self.list_archive_mounts(),
             "usage": usage_summary_dict(
                 input_tokens=u_row["input_tokens"],
                 fresh_input_tokens=u_row["fresh_input_tokens"],
@@ -1018,6 +1473,7 @@ class Index:
             self.conn.execute("DROP TABLE IF EXISTS message_tools")
             self.conn.execute("DROP TABLE IF EXISTS messages")
             self.conn.execute("DROP TABLE IF EXISTS sources")
+            self.conn.execute("DROP TABLE IF EXISTS archive_mounts")
             self.conn.execute("DROP TABLE IF EXISTS sessions")
             self.conn.execute("DROP TABLE IF EXISTS meta")
         self._reclaim_space()

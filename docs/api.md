@@ -14,6 +14,11 @@ same-origin / loopback `Origin` checks against browser CSRF.
 Common parameter conventions:
 
 - `agent` / `tool` / `model` / `fields` accept comma-separated lists (`agent=zcode,claude`, `tool=Edit,Write`).
+- `storage` filters by storage tier: `all` (default — live + archived), `live`
+  (active agent stores only), or `archived` (also accepts `archive` — `.sdx`
+  archive bundles only). Supported across `/api/search`, `/api/sessions`,
+  `/api/workspaces`, `/api/models`, `/api/agents`, `/api/tools`, and
+  `/api/insights`.
 - Date parameters accept `today`, `yesterday`, `-30m`, `-2h`, `-7d`, `-2w`, `YYYY-MM-DD`,
   or ISO datetimes, in local time. `date_from` is inclusive from 00:00,
   `date_to` inclusive to 23:59:59.999 of that day.
@@ -22,13 +27,55 @@ Common parameter conventions:
 - `model` is matched case-insensitively and supports `*`/`?` globs (`GLM-5*`).
 - `{agent}/{session_id}` endpoints accept unambiguous session-id prefixes
   (or suffixes ≥ 8 chars), and `agent=auto` resolves across all agents when unique.
-- Invalid dates / formats / parts / ambiguous prefixes return `422` with a message.
+- Session objects returned by `/api/sessions`, `/api/search`, and
+  `/api/sessions/{agent}/{session_id}/messages` include archive metadata:
+  `storage` (`"live"` | `"archive"`), `archived_at` (epoch ms int, `0` when
+  live), `source_host` (string), `archive_mount` (mount ID string), and
+  `archive_online` (bool, `true` for live sessions and online archive mounts).
+- Invalid dates / formats / parts / storage values / ambiguous prefixes return `422` with a message.
+
+### Offline & Relocated Archive Errors
+
+On session-reading endpoints (`/api/sessions/{agent}/{session_id}/messages`,
+`/export`, `/outline`, `/artifacts`, `/artifacts/{artifact_key}`, and
+`POST /api/messages/read`):
+
+- **HTTP `503 Service Unavailable` (`archive_offline`)** — the session is
+  indexed from a `.sdx` archive mount whose drive/directory is currently
+  disconnected or missing `.sessiondex-archive.json`:
+  ```json
+  {
+    "detail": "Archive mount 'Cold HDD' (cold-hdd-01) is offline...",
+    "error": "archive_offline",
+    "mount_id": "cold-hdd-01",
+    "label": "Cold HDD",
+    "root_path": "/Volumes/ColdDrive/sessiondex-archive",
+    "relpath": "zcode/2026/10/20261028__sess_abc__deadbeef.sdx"
+  }
+  ```
+- **HTTP `410 Gone` (`session_relocated`)** — the session is no longer in this
+  host's index, but a relocation stub was found in `ledger.jsonl` indicating it
+  was verified and migrated to another host (e.g. cloud → local PC):
+  ```json
+  {
+    "detail": "Session zcode/sess_abc was relocated to 'local-pc' on 2026-12-31...",
+    "error": "session_relocated",
+    "relocated": {
+      "dest_label": "local-pc",
+      "moved_at": 1798689600000,
+      "mount_id": "pc-archive-01",
+      "message": "Session zcode/sess_abc was relocated to 'local-pc' on 2026-12-31..."
+    }
+  }
+  ```
+  Genuinely unknown sessions continue to return **HTTP `404`**.
 
 ---
 
 ## GET /api/health
 
-Index stats: per-agent session/message counts, index path & size, `tools_indexed`
+Index stats: per-agent session/message counts, `live_sessions`,
+`archived_sessions`, `archive_mounts`, index path & size, `tools_indexed`
 status, last scan time (epoch ms), whether a scan is running (`scanning`, plus
 `last_scan_error` when the latest background scan failed), `web_enabled`,
 `auth_required`, and `autostart_enabled`. Never auth-gated.
@@ -36,7 +83,7 @@ status, last scan time (epoch ms), whether a scan is running (`scanning`, plus
 ## GET /api/config
 
 Resolved configuration (`config_path`, `config_exists`, nested sections `server` /
-`web` / `service` / `stats` / `index` / `providers`, flat `entries[]` with
+`web` / `service` / `stats` / `index` / `archive` / `providers`, flat `entries[]` with
 `default`, `file_value`, `source`, `env`, `description`, `restart_required`), plus
 `service_status` (platform login autostart registration state) and `runtime`.
 Secrets such as `server.token` are masked (`token_set` indicates presence).
@@ -57,11 +104,12 @@ Reconciles OS login autostart registration with `config.toml` (optional body
 `{"autostart": true|false}` updates `service.autostart` first). Protected by same-origin
 CSRF checks.
 
-## POST /api/scan?full=false&prune=false&agent=&wait=true
+## POST /api/scan?full=false&prune=false&archive_only=false&agent=&wait=true
 
 Run an incremental scan (or full rebuild with `full=true`; `prune=true` removes
-watermarks and messages for deleted source files; `agent=zcode,claude` limits
-the scope) synchronously.
+watermarks and messages for deleted live sources and verified online archives
+while leaving offline cold mounts untouched; `archive_only=true` scans `.sdx`
+archive mounts only; `agent=zcode,claude` limits the scope) synchronously.
 Returns per-agent `{sessions, sources_scanned, sources_skipped, messages,
 errors}` and the total duration. `409` if a scan is already running.
 With `wait=false` the scan runs on a background thread and the call returns
@@ -69,27 +117,57 @@ With `wait=false` the scan runs on a background thread and the call returns
 `refresh_index` uses this so it never exceeds a client tool timeout); poll
 `GET /api/health` for `scanning` / `last_scan` / `last_scan_error`.
 
-## GET /api/agents
+## GET /api/archives
 
-`[{agent, sessions, messages, last_activity}]`
+Inspect configured archive storage, live vs. archived session counts, active
+archive policy flags, and live Online/Offline mount status:
 
-## GET /api/tools?agent=
+```json
+{
+  "archive_dir": "/home/coder/.local/share/sessiondex/archive",
+  "mounts": [
+    {
+      "mount_id": "archive-a1b2c3d4",
+      "label": "archive",
+      "root_path": "/home/coder/.local/share/sessiondex/archive",
+      "removable": false,
+      "online": true,
+      "sessions": 124
+    }
+  ],
+  "archived_sessions": 124,
+  "live_sessions": 85,
+  "config": {
+    "include_antigravity_db": false,
+    "include_opencode_events": false,
+    "include_kimi_server_events": false,
+    "compression_level": 6,
+    "frame_target_kb": 1024
+  }
+}
+```
+
+## GET /api/agents?storage=
+
+`[{agent, sessions, messages, last_activity}]` (filtered by optional `storage=all|live|archived`).
+
+## GET /api/tools?agent=&storage=
 
 Aggregated tool names with counts: `[{tool, count}]` — backed by the indexed
 `message_tools` lookup table. Use this to discover valid values for the `tool`
 filter.
 
-## GET /api/models?agent=&cwd=&date_from=&date_to=
+## GET /api/models?agent=&cwd=&date_from=&date_to=&storage=
 
 Distinct models recorded in the index with message/session counts and time span:
 `[{model, messages, sessions, first_ts, last_ts}]`.
 
-## GET /api/workspaces?agent=&subagent=&date_from=&date_to=&limit=200
+## GET /api/workspaces?agent=&subagent=&date_from=&date_to=&storage=&limit=200
 
 Sessions aggregated by normalized working directory (`cwd`), ordered by most
 recent activity: `[{cwd, sessions, messages, agents, last_activity, last_ts_ms}]`.
 
-## GET /api/insights?agent=&cwd=&days=90
+## GET /api/insights?agent=&cwd=&storage=&days=90
 
 Lightweight analytics snapshot for the Web UI: daily activity heatmap (`days`
 7–365), agent/model/tool/workspace breakdowns, and top user-prompt keywords.
@@ -110,6 +188,7 @@ Message-level search.
 | `cwd` | glob | session working directory |
 | `session` | string | exact session id or unambiguous prefix/suffix |
 | `subagent` | bool | `true` = subagent only, `false` = main only, omit = both |
+| `storage` | enum | `all` (default) \| `live` \| `archived` (`archive`) |
 | `order` | enum | `bm25` (default with `q`) \| `ts` (newest first) |
 | `prefer` | csv | `user` / `assistant` — **no filtering**; ranks the preferred role's hits first ("search everything, but these first") |
 | `limit` / `offset` | int | limit ≤ 500 |
@@ -144,13 +223,16 @@ Response:
 
 Session-level search (one row per conversation with ≥1 matching message).
 Supports all `/api/search` filters (`q`, `agent`, `role`, `date_from`/`date_to`,
-`tool`, `model`, `fields`, `cwd`, `cwd_exact`, `session`, `subagent`, `order`,
-`prefer`, `limit`, `offset`, plus opt-in `compact`, `relaxed`, `exclude_injected`), where `order` accepts `bm25`, `ts`, `tokens`,
+`tool`, `model`, `fields`, `cwd`, `cwd_exact`, `session`, `subagent`, `storage`,
+`order`, `prefer`, `limit`, `offset`, plus opt-in `compact`, `relaxed`,
+`exclude_injected`), where `order` accepts `bm25`, `ts`, `tokens`,
 `misses` (large cache misses), or `cost`. Response items include
 `matched_messages`, `msg_count`, `first_ts`, `last_ts`, `title`, `cwd`,
-`parent_session_id`, `models`, `usage` (input/fresh/cache_read/cache_write/output
-tokens, `cache_hit_rate`, `large_cache_misses`, `large_cache_miss_tokens`,
-native `cost_usd`), `best_message_id`, and (when `q` is set) `best_snippet`.
+`parent_session_id`, `models`, `storage` (`"live"` | `"archive"`),
+`archived_at`, `source_host`, `archive_mount`, `archive_online`, `usage`
+(input/fresh/cache_read/cache_write/output tokens, `cache_hit_rate`,
+`large_cache_misses`, `large_cache_miss_tokens`, native `cost_usd`),
+`best_message_id`, and (when `q` is set) `best_snippet`.
 
 ## GET /api/sessions/{agent}/{session_id}
 
@@ -209,13 +291,60 @@ Extract and render all or part of a session in a standardized format.
 
 Returns the rendered document with the matching `Content-Type` (`text/markdown`,
 `text/plain`, `application/json`, `application/x-ndjson`, `text/html`) plus
-`X-Sessiondex-Total` / `X-Sessiondex-Returned` headers.
+`X-Sessiondex-Total` / `X-Sessiondex-Returned` headers. Returns `503`
+(`archive_offline`) when the backing cold mount is offline or `410`
+(`session_relocated`) when a relocation ledger stub exists.
+
+## GET /api/sessions/{agent}/{session_id}/artifacts
+
+List archived raw artifacts, media, and sidecars stored in the session's `.sdx`
+bundle (`raw/manifest.json`). For live sessions, returns an empty `artifacts`
+list (`storage: "live"`). Returns `503` (`archive_offline`) if the mount is
+offline, `410` (`session_relocated`) if relocated, or `404` if unknown.
+
+```json
+{
+  "agent": "antigravity",
+  "session_id": "00918bca-...",
+  "storage": "archive",
+  "artifacts": [
+    {
+      "key": "brain/00918bca/media/diagram.png",
+      "relpath": "brain/00918bca/media/diagram.png",
+      "category": "media",
+      "size": 48210,
+      "mime": "image/png",
+      "sha256": "9a8b7c..."
+    }
+  ]
+}
+```
+
+## GET /api/sessions/{agent}/{session_id}/artifacts/{artifact_key}?download=false
+
+Stream raw artifact bytes directly from the session's `.sdx` bundle (supports
+nested slash-separated `artifact_key` paths). Always sets
+`X-Content-Type-Options: nosniff`; serves safe preview types (non-SVG
+`image/*`, `text/*`, `application/json`, `text/markdown`, `application/pdf`)
+with `Content-Disposition: inline` (unless `download=true` is passed) and
+HTML, SVG, or binary payloads as `attachment` to prevent script execution.
+Returns `503` (`archive_offline`), `410` (`session_relocated`), or `404` when
+the session or artifact key is missing.
+
+## GET /api/messages/{msg_id}/raw
+
+Read the complete original record for an indexed message id directly from its
+live store or `.sdx` bundle. Returns `503` (`archive_offline`) when the cold
+archive mount is offline, `410` (`session_relocated`) when relocated, or `404`
+when the message id does not exist.
 
 ## POST /api/messages/read
 
 Body: `{"agent": "zcode", "locator": {…}}` (from a search hit). Returns the
-complete original record — the JSONL line, or `{"message": …, "parts": […]}`
-for SQLite agents. `404` if the record can no longer be found.
+complete original record — the JSONL line, `{"message": …, "parts": […]}`
+for SQLite agents, or the canonical message record from `.sdx` archives
+(`kind: "sdx"`). Returns `503` if the archive mount is offline or `404` if the
+record can no longer be found.
 
 ## MCP endpoint
 
@@ -223,21 +352,31 @@ While `sessiondex serve` is running, `POST /mcp` speaks MCP
 streamable-HTTP (any MCP client can point at it). Tools mirror the REST
 surface: `ensure_service`, `search_sessions`, `list_sessions`, `read_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`
 (`get_session_messages` / `export_session` remain callable as hidden aliases of
-`read_session`). Unlike the REST rows, the tools return compact agent-facing rows
+`read_session`). `search_sessions`, `list_sessions`, `list_agents`, `list_tools`, and
+`list_models` accept `storage` (`"all"` | `"live"` | `"archived"`) to scope
+queries across live and `.sdx` archived sessions. Unlike the REST rows, the tools return compact agent-facing rows
 (one per line), relax a zero-hit AND query automatically (`strict=true` to opt
 out), exclude harness-injected user rows (`include_injected=true` to opt in) and
 attach `index.age_s` with a staleness `hint`. `read_session` accepts `output_path`
 to write directly to disk and return a compact manifest, cuts inline renders at a
-message boundary with a `start=` continuation, and omits token/cache telemetry
-unless `include_usage=true`; `refresh_index` delegates to `POST /api/scan?wait=false`
-while the service runs; and `ensure_service` lets agents check or start the local
-background service on demand when OS autostart is disabled.
+message boundary with a `start=` continuation, omits token/cache telemetry
+unless `include_usage=true`, and surfaces clear, actionable notices when a
+cold archive mount is offline or a session was relocated to another host;
+`refresh_index` delegates to `POST /api/scan?wait=false` while the service runs;
+and `ensure_service` lets agents check or start the local background service on
+demand when OS autostart is disabled.
 
 ## Examples
 
 ```bash
 # the canonical example: zcode sessions from today mentioning ch011
 curl 'http://127.0.0.1:8765/api/search?q=ch011&agent=zcode&date_from=today'
+# → search only archived sessions across all mounts
+curl 'http://127.0.0.1:8765/api/sessions?storage=archived&limit=50'
+# → inspect archive directory, live vs archived counts, and online/offline mounts
+curl 'http://127.0.0.1:8765/api/archives'
+# → list and fetch archived raw artifacts / screenshots from a .sdx bundle
+curl 'http://127.0.0.1:8765/api/sessions/antigravity/00918bca/artifacts'
 # → export just the clean dialogue (no thinking/tool dumps) as Markdown
 curl 'http://127.0.0.1:8765/api/sessions/zcode/sess_…/export?format=markdown&parts=dialogue'
 # → inspect a large session's turn map first, then pull one turn with full tool outputs

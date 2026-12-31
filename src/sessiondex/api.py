@@ -16,13 +16,15 @@ import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Iterator, Optional
-from urllib.parse import urlsplit
+from typing import Any, Iterator, Optional
+from urllib.parse import unquote, urlsplit
 
+import orjson
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from . import __version__, exporter, reader, search as search_mod, service
+from .archive import ArchiveError, ArchiveOfflineError, ArchiveProvider
 from .config import (
     Config,
     default_config_path,
@@ -120,6 +122,169 @@ def _csv(value: Optional[str]) -> list[str] | None:
     return out or None
 
 
+_SAFE_INLINE_MIMES: frozenset[str] = frozenset(
+    {
+        "text/plain",
+        "text/markdown",
+        "application/json",
+        "application/x-ndjson",
+        "application/yaml",
+        "application/toml",
+        "application/pdf",
+    }
+)
+
+
+def _offline_response(
+    exc: ArchiveOfflineError, idx: Index | None = None
+) -> JSONResponse:
+    mount_id = exc.mount_id
+    label = exc.label
+    root_path = exc.root_path
+    relpath = exc.relpath
+    detail = str(exc)
+    if idx is not None and mount_id and (not root_path or not label or label == mount_id):
+        try:
+            mrow = idx.get_archive_mount(mount_id)
+        except Exception:  # noqa: BLE001
+            mrow = None
+        if mrow:
+            if not root_path and mrow.get("root_path"):
+                root_path = str(mrow["root_path"])
+            if (not label or label == mount_id) and mrow.get("label"):
+                label = str(mrow["label"])
+            if root_path and root_path not in detail:
+                desc = label or mount_id or "unknown"
+                target = f" ({relpath})" if relpath else ""
+                detail = (
+                    f"Archive mount '{desc}' at {root_path} is offline or unavailable{target}. "
+                    "Attach/mount the archive volume and retry."
+                )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": detail,
+            "error": "archive_offline",
+            "mount_id": mount_id,
+            "label": label or mount_id,
+            "root_path": root_path,
+            "relpath": relpath,
+        },
+    )
+
+
+def _not_found_or_relocated(
+    cfg: Config, agent: str | None, session_id: str
+) -> JSONResponse:
+    stub = reader.check_relocated_session(cfg, agent, session_id)
+    if stub is not None:
+        return JSONResponse(
+            status_code=410,
+            content={
+                "detail": stub["message"],
+                "error": "session_relocated",
+                "relocated": stub,
+            },
+        )
+    raise HTTPException(404, "session not found")
+
+
+def _norm_mount_path(path: Path | str) -> str:
+    try:
+        return str(Path(path).expanduser().resolve(strict=False))
+    except OSError:
+        return str(path)
+
+
+def _merge_archive_mounts(cfg: Config, idx: Index) -> list[dict[str, Any]]:
+    """Merge live-probed configured mounts with indexed ``archive_mounts`` session counts."""
+    db_mounts = idx.list_archive_mounts()
+    db_by_id = {m["mount_id"]: m for m in db_mounts}
+    db_by_path: dict[str, dict[str, Any]] = {}
+    for m in db_mounts:
+        if m.get("root_path"):
+            db_by_path[_norm_mount_path(m["root_path"])] = m
+
+    seen_db_ids: set[str] = set()
+    merged: list[dict[str, Any]] = []
+
+    for probed in cfg.resolved_archive_mounts():
+        db_row = db_by_id.get(probed.mount_id)
+        if db_row is None and not probed.online:
+            cand = db_by_path.get(_norm_mount_path(probed.root_path))
+            if cand is not None and cand["mount_id"] not in seen_db_ids:
+                db_row = cand
+
+        eff_id = str(db_row["mount_id"]) if (db_row is not None and not probed.online) else probed.mount_id
+        eff_label = (
+            probed.label
+            if probed.online
+            else (str(db_row["label"]) if (db_row and db_row.get("label")) else probed.label)
+        )
+        if db_row is not None:
+            seen_db_ids.add(str(db_row["mount_id"]))
+
+        merged.append(
+            {
+                "mount_id": eff_id,
+                "label": eff_label,
+                "root_path": str(probed.root_path),
+                "removable": bool(probed.removable),
+                "primary": bool(probed.primary),
+                "online": bool(probed.online),
+                "last_seen_ts": int(db_row["last_seen_ts"]) if db_row else 0,
+                "sessions": int(db_row["sessions"]) if db_row else 0,
+            }
+        )
+
+    for db_row in db_mounts:
+        mid = str(db_row["mount_id"])
+        if mid in seen_db_ids:
+            continue
+        merged.append(
+            {
+                "mount_id": mid,
+                "label": str(db_row.get("label") or ""),
+                "root_path": str(db_row.get("root_path") or ""),
+                "removable": bool(db_row.get("removable")),
+                "primary": False,
+                "online": False,
+                "last_seen_ts": int(db_row.get("last_seen_ts") or 0),
+                "sessions": int(db_row.get("sessions") or 0),
+            }
+        )
+
+    merged.sort(
+        key=lambda m: (
+            0 if m.get("primary") else 1,
+            0 if m.get("online") else 1,
+            1 if m.get("removable") else 0,
+            str(m.get("mount_id") or ""),
+        )
+    )
+    return merged
+
+
+def _artifact_content_disposition(
+    artifact_key: str, mime: str, *, force_download: bool = False
+) -> str:
+    fname = Path(artifact_key).name or "artifact"
+    safe_name = "".join(
+        c if (c.isascii() and c.isprintable() and c not in '"\\/;') else "_"
+        for c in fname
+    ).strip() or "artifact"
+    mime_base = mime.split(";", 1)[0].strip().lower()
+    allow_inline = (
+        not force_download
+        and (
+            (mime_base.startswith("image/") and mime_base != "image/svg+xml")
+            or mime_base in _SAFE_INLINE_MIMES
+        )
+    )
+    disp = "inline" if allow_inline else "attachment"
+    return f'{disp}; filename="{safe_name}"'
+
+
 def create_app(cfg: Config | None = None, start_background_scan: bool = False) -> FastAPI:
     cfg = cfg or load_config()
 
@@ -142,6 +307,11 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
     live = {
         "cache_miss_threshold": cfg.cache_miss_threshold,
         "autostart": cfg.autostart,
+        "archive_include_antigravity_db": cfg.archive_include_antigravity_db,
+        "archive_include_opencode_events": cfg.archive_include_opencode_events,
+        "archive_include_kimi_server_events": cfg.archive_include_kimi_server_events,
+        "archive_compression_level": cfg.archive_compression_level,
+        "archive_frame_target_kb": cfg.archive_frame_target_kb,
     }
 
     def _cfg_file_target() -> Path:
@@ -201,12 +371,22 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
             conn_idx.close()
 
     def _run_scan_locked(
-        full: bool, prune: bool = False, only: Optional[list[str]] = None
+        full: bool,
+        prune: bool = False,
+        only: Optional[list[str]] = None,
+        archive_only: bool = False,
     ) -> dict:
         """Run a scan assuming ``state['scanning']`` is already True."""
         try:
             with _dedicated_idx() as scan_idx:
-                stats = scan(scan_idx, cfg=cfg, full=full, prune=prune, only=only)
+                stats = scan(
+                    scan_idx,
+                    cfg=cfg,
+                    full=full,
+                    prune=prune,
+                    only=only,
+                    archive_only=archive_only,
+                )
                 last_ms = int(scan_idx.get_meta("last_scan", "0") or 0) or None
             with idx_lock:
                 state["last_scan"] = last_ms
@@ -221,14 +401,19 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                 state["scanning"] = False
 
     def _do_scan(
-        full: bool, prune: bool = False, only: Optional[list[str]] = None
+        full: bool,
+        prune: bool = False,
+        only: Optional[list[str]] = None,
+        archive_only: bool = False,
     ) -> dict:
         with idx_lock:
             if state["scanning"]:
                 raise HTTPException(409, "a scan is already running")
             state["scanning"] = True
             state["last_scan_error"] = None
-        return _run_scan_locked(full, prune=prune, only=only)
+        return _run_scan_locked(
+            full, prune=prune, only=only, archive_only=archive_only
+        )
 
     if start_background_scan and cfg.scan_interval > 0:
 
@@ -323,6 +508,11 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         fresh_cfg = load_config(target)
         live["cache_miss_threshold"] = fresh_cfg.cache_miss_threshold
         live["autostart"] = fresh_cfg.autostart
+        live["archive_include_antigravity_db"] = fresh_cfg.archive_include_antigravity_db
+        live["archive_include_opencode_events"] = fresh_cfg.archive_include_opencode_events
+        live["archive_include_kimi_server_events"] = fresh_cfg.archive_include_kimi_server_events
+        live["archive_compression_level"] = fresh_cfg.archive_compression_level
+        live["archive_frame_target_kb"] = fresh_cfg.archive_frame_target_kb
 
         sync_res = None
         if res["autostart_touched"] and _can_sync_service():
@@ -375,9 +565,11 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         full: bool = False,
         prune: bool = False,
         agent: Optional[str] = None,
+        archive_only: bool = Query(False),
         wait: bool = True,
     ) -> dict:
         """Run a scan. ``agent`` limits it to a comma-separated agent list.
+        ``archive_only=true`` scans only configured `.sdx` archive mounts.
         ``wait=false`` starts it on a background thread and returns at once
         (poll ``/api/health`` for ``scanning``/``last_scan``) — the form MCP
         ``refresh_index`` uses so it never exceeds a client's tool timeout."""
@@ -385,7 +577,9 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
             raise HTTPException(403, "cross-origin request rejected")
         only = [a.strip() for a in (agent or "").split(",") if a.strip()] or None
         if wait:
-            return _do_scan(full, prune=prune, only=only)
+            return _do_scan(
+                full, prune=prune, only=only, archive_only=archive_only
+            )
         with idx_lock:
             last_ms = int(idx.get_meta("last_scan", "0") or 0) or None
             if state["scanning"]:
@@ -397,7 +591,9 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
 
         def _bg() -> None:
             try:
-                _run_scan_locked(full, prune=prune, only=only)
+                _run_scan_locked(
+                    full, prune=prune, only=only, archive_only=archive_only
+                )
             except Exception:  # noqa: BLE001 - recorded in state['last_scan_error']
                 pass
 
@@ -409,15 +605,45 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
             raise
         return {"started": True, "already_running": False, "last_scan": last_ms}
 
-    @app.get("/api/agents")
-    def agents() -> list[dict]:
+    @app.get("/api/archives")
+    def archives() -> dict:
         with idx_lock:
-            return search_mod.list_agents(idx)
+            st = idx.stats()
+            mounts = _merge_archive_mounts(cfg, idx)
+        return {
+            "archive_dir": str(cfg.effective_archive_dir()),
+            "mounts": mounts,
+            "archived_sessions": int(st.get("archived_sessions") or 0),
+            "live_sessions": int(st.get("live_sessions") or 0),
+            "config": {
+                "include_antigravity_db": live["archive_include_antigravity_db"],
+                "include_opencode_events": live["archive_include_opencode_events"],
+                "include_kimi_server_events": live["archive_include_kimi_server_events"],
+                "compression_level": live["archive_compression_level"],
+                "frame_target_kb": live["archive_frame_target_kb"],
+            },
+        }
+
+    @app.get("/api/agents")
+    def agents(
+        storage: Optional[str] = Query(None, description="all | live | archived | archive"),
+    ) -> list[dict]:
+        try:
+            with idx_lock:
+                return search_mod.list_agents(idx, storage=storage)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
 
     @app.get("/api/tools")
-    def tools(agent: Optional[str] = None) -> list[dict]:
-        with idx_lock:
-            return search_mod.list_tools(idx, agent)
+    def tools(
+        agent: Optional[str] = None,
+        storage: Optional[str] = Query(None, description="all | live | archived | archive"),
+    ) -> list[dict]:
+        try:
+            with idx_lock:
+                return search_mod.list_tools(idx, agent, storage=storage)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
 
     @app.get("/api/models")
     def models(
@@ -425,15 +651,22 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         cwd: Optional[str] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        storage: Optional[str] = Query(None, description="all | live | archived | archive"),
     ) -> list[dict]:
-        with idx_lock:
-            return search_mod.list_models(
-                idx,
-                agents=_csv(agent),
-                cwd=cwd,
-                ts_from=_parse_date_or_422(date_from),
-                ts_to=_parse_date_or_422(date_to, end=True),
-            )
+        ts_from = _parse_date_or_422(date_from)
+        ts_to = _parse_date_or_422(date_to, end=True)
+        try:
+            with idx_lock:
+                return search_mod.list_models(
+                    idx,
+                    agents=_csv(agent),
+                    cwd=cwd,
+                    ts_from=ts_from,
+                    ts_to=ts_to,
+                    storage=storage,
+                )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
 
     @app.get("/api/workspaces")
     def workspaces(
@@ -441,33 +674,43 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         subagent: Optional[bool] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        storage: Optional[str] = Query(None, description="all | live | archived | archive"),
         limit: int = Query(200, ge=1, le=1000),
     ) -> list[dict]:
         ts_from = _parse_date_or_422(date_from)
         ts_to = _parse_date_or_422(date_to, end=True)
-        with idx_lock:
-            return search_mod.list_workspaces(
-                idx,
-                agents=_csv(agent),
-                subagent=subagent,
-                ts_from=ts_from,
-                ts_to=ts_to,
-                limit=limit,
-            )
+        try:
+            with idx_lock:
+                return search_mod.list_workspaces(
+                    idx,
+                    agents=_csv(agent),
+                    subagent=subagent,
+                    ts_from=ts_from,
+                    ts_to=ts_to,
+                    storage=storage,
+                    limit=limit,
+                )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
 
     @app.get("/api/insights")
     def insights(
         agent: Optional[str] = None,
         cwd: Optional[str] = None,
         days: int = Query(90, ge=7, le=365),
+        storage: Optional[str] = Query(None, description="all | live | archived | archive"),
     ) -> dict:
-        with idx_lock:
-            return search_mod.get_insights(
-                idx,
-                agents=_csv(agent),
-                cwd=cwd,
-                days=days,
-            )
+        try:
+            with idx_lock:
+                return search_mod.get_insights(
+                    idx,
+                    agents=_csv(agent),
+                    cwd=cwd,
+                    days=days,
+                    storage=storage,
+                )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
 
     @app.get("/api/search")
     def search(
@@ -484,6 +727,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         cwd: Optional[str] = None,
         session: Optional[str] = None,
         subagent: Optional[bool] = None,
+        storage: Optional[str] = Query(None, description="all | live | archived | archive"),
         order: str = Query("bm25", pattern="^(bm25|ts)$"),
         prefer: Optional[str] = Query(
             None,
@@ -515,6 +759,8 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                     compact=compact,
                     fallback=relaxed,
                     exclude_injected=exclude_injected,
+                    storage=storage,
+                    cfg=cfg,
                 )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
@@ -535,6 +781,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
             None, description="comma-separated FTS fields: text, reasoning, tools, outputs"
         ),
         subagent: Optional[bool] = None,
+        storage: Optional[str] = Query(None, description="all | live | archived | archive"),
         order: Optional[str] = Query(None, pattern="^(bm25|ts|tokens|misses|cost)$"),
         prefer: Optional[str] = Query(None, description="user or assistant"),
         limit: int = Query(50, ge=1, le=500),
@@ -563,27 +810,31 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
                     compact=compact,
                     fallback=relaxed,
                     exclude_injected=exclude_injected,
+                    storage=storage,
+                    cfg=cfg,
                 )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
 
     @app.get("/api/sessions/{agent}/{session_id}")
-    def session_detail(agent: str, session_id: str) -> dict:
+    def session_detail(agent: str, session_id: str) -> Any:
         with idx_lock:
             try:
                 row = idx.resolve_session(agent, session_id)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
             if row is None:
-                raise HTTPException(404, "session not found")
+                return _not_found_or_relocated(cfg, agent, session_id)
             matches = search_mod.search_sessions(
-                idx, None, agents=[row["agent"]], session_id=row["session_id"], limit=1
+                idx, None, agents=[row["agent"]], session_id=row["session_id"], limit=1, cfg=cfg
             )
             stats = idx.session_usage_breakdown(
                 int(row["id"]), cache_miss_threshold=live["cache_miss_threshold"]
             )
+            arch_meta = reader._archive_session_meta(idx, row)
         detail = dict(row)
         detail.pop("id", None)
+        detail.update(arch_meta)
         detail["matched"] = matches["items"][0] if matches["items"] else None
         detail["stats"] = stats
         return detail
@@ -593,18 +844,19 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         agent: str,
         session_id: str,
         threshold: Optional[int] = Query(None, ge=0, description="override large cache miss fresh-token threshold"),
-    ) -> dict:
+    ) -> Any:
         with idx_lock:
             try:
                 row = idx.resolve_session(agent, session_id)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
             if row is None:
-                raise HTTPException(404, "session not found")
+                return _not_found_or_relocated(cfg, agent, session_id)
             stats = idx.session_usage_breakdown(
                 int(row["id"]),
                 cache_miss_threshold=live["cache_miss_threshold"] if threshold is None else threshold,
             )
+            arch_meta = reader._archive_session_meta(idx, row)
         return {
             "agent": row["agent"],
             "session_id": row["session_id"],
@@ -614,6 +866,7 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
             "parent_session_id": row.get("parent_session_id") or "",
             "msg_count": int(row.get("msg_count") or 0),
             "models": [m for m in str(row.get("models") or "").split(",") if m],
+            **arch_meta,
             **stats,
         }
 
@@ -624,22 +877,25 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         strip_reminders: bool = True,
         preview_chars: int = Query(160, ge=20, le=500),
         include_usage: bool = True,
-    ) -> dict:
+    ) -> Any:
         try:
             with _dedicated_idx() as req_idx:
-                result = exporter.build_outline(
-                    req_idx,
-                    agent,
-                    session_id,
-                    strip_reminders=strip_reminders,
-                    preview_chars=preview_chars,
-                    include_usage=include_usage,
-                    cfg=cfg,
-                )
+                try:
+                    result = exporter.build_outline(
+                        req_idx,
+                        agent,
+                        session_id,
+                        strip_reminders=strip_reminders,
+                        preview_chars=preview_chars,
+                        include_usage=include_usage,
+                        cfg=cfg,
+                    )
+                except ArchiveOfflineError as exc:
+                    return _offline_response(exc, idx=req_idx)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         if result is None:
-            raise HTTPException(404, "session not found")
+            return _not_found_or_relocated(cfg, agent, session_id)
         return result
 
     @app.get("/api/sessions/{agent}/{session_id}/messages")
@@ -667,31 +923,34 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         max_tool_output_chars: Optional[int] = Query(None, ge=0),
         strip_reminders: bool = False,
         raw: bool = False,
-    ) -> dict:
+    ) -> Any:
         ts_from = _parse_date_or_422(date_from)
         ts_to = _parse_date_or_422(date_to, end=True)
         eff_ctx = context if (around is not None or grep) else 0
         try:
             with _dedicated_idx() as req_idx:
-                result = reader.session_messages(
-                    req_idx, agent, session_id,
-                    role=role, subagent=subagent, tools=_csv(tool), grep=grep,
-                    ts_from=ts_from, ts_to=ts_to,
-                    around_message_id=around, context=eff_ctx,
-                    start=start, end=end, tail=tail,
-                    limit=None if tail is not None else limit,
-                    offset=offset, include_raw=raw,
-                    parts=parts,
-                    max_text_chars=max_text_chars,
-                    max_thinking_chars=max_thinking_chars,
-                    max_tool_output_chars=max_tool_output_chars,
-                    strip_reminders=strip_reminders,
-                    cfg=cfg,
-                )
+                try:
+                    result = reader.session_messages(
+                        req_idx, agent, session_id,
+                        role=role, subagent=subagent, tools=_csv(tool), grep=grep,
+                        ts_from=ts_from, ts_to=ts_to,
+                        around_message_id=around, context=eff_ctx,
+                        start=start, end=end, tail=tail,
+                        limit=None if tail is not None else limit,
+                        offset=offset, include_raw=raw,
+                        parts=parts,
+                        max_text_chars=max_text_chars,
+                        max_thinking_chars=max_thinking_chars,
+                        max_tool_output_chars=max_tool_output_chars,
+                        strip_reminders=strip_reminders,
+                        cfg=cfg,
+                    )
+                except ArchiveOfflineError as exc:
+                    return _offline_response(exc, idx=req_idx)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         if result is None:
-            raise HTTPException(404, "session not found")
+            return _not_found_or_relocated(cfg, agent, session_id)
         return result
 
     @app.get("/api/sessions/{agent}/{session_id}/export")
@@ -728,27 +987,30 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
         eff_ctx = context if context is not None else (3 if around is not None else 0)
         try:
             with _dedicated_idx() as req_idx:
-                res = exporter.export_session(
-                    req_idx, agent, session_id,
-                    fmt=format,
-                    parts=parts,
-                    role=role, subagent=subagent, tools=_csv(tool), grep=grep,
-                    ts_from=ts_from, ts_to=ts_to,
-                    around_message_id=around, context=eff_ctx,
-                    start=start, end=end, tail=tail,
-                    offset=offset, limit=limit,
-                    max_text_chars=max_text_chars,
-                    max_thinking_chars=max_thinking_chars,
-                    max_tool_output_chars=max_tool_output_chars,
-                    strip_reminders=strip_reminders,
-                    skip_empty=False if keep_empty else None,
-                    include_usage=include_usage,
-                    cfg=cfg,
-                )
+                try:
+                    res = exporter.export_session(
+                        req_idx, agent, session_id,
+                        fmt=format,
+                        parts=parts,
+                        role=role, subagent=subagent, tools=_csv(tool), grep=grep,
+                        ts_from=ts_from, ts_to=ts_to,
+                        around_message_id=around, context=eff_ctx,
+                        start=start, end=end, tail=tail,
+                        offset=offset, limit=limit,
+                        max_text_chars=max_text_chars,
+                        max_thinking_chars=max_thinking_chars,
+                        max_tool_output_chars=max_tool_output_chars,
+                        strip_reminders=strip_reminders,
+                        skip_empty=False if keep_empty else None,
+                        include_usage=include_usage,
+                        cfg=cfg,
+                    )
+                except ArchiveOfflineError as exc:
+                    return _offline_response(exc, idx=req_idx)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         if res is None:
-            raise HTTPException(404, "session not found")
+            return _not_found_or_relocated(cfg, agent, session_id)
         headers = {
             "X-Sessiondex-Agent": str(res["agent"]),
             "X-Sessiondex-Session": str(res["session_id"]),
@@ -763,8 +1025,128 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
             )
         return Response(content=res["content"], media_type=res["mime_type"], headers=headers)
 
+    @app.get("/api/sessions/{agent}/{session_id}/artifacts")
+    def session_artifacts(agent: str, session_id: str) -> Any:
+        try:
+            with _dedicated_idx() as req_idx:
+                row = req_idx.resolve_session(agent, session_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if row is None:
+            return _not_found_or_relocated(cfg, agent, session_id)
+        storage = str(row.get("storage") or "live")
+        if storage != "archive":
+            return {
+                "agent": str(row["agent"]),
+                "session_id": str(row["session_id"]),
+                "storage": "live",
+                "artifacts": [],
+            }
+        meta = reader._meta_from_row(row)
+        provider = ArchiveProvider(cfg.resolved_archive_mounts())
+        try:
+            raw_items = provider.list_artifacts(meta)
+        except ArchiveOfflineError as exc:
+            with idx_lock:
+                return _offline_response(exc, idx=idx)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except ArchiveError as exc:
+            raise HTTPException(500, str(exc)) from None
+        artifacts = [
+            {
+                **item,
+                "mime": item.get("mime_type", "application/octet-stream"),
+            }
+            for item in raw_items
+        ]
+        return {
+            "agent": str(row["agent"]),
+            "session_id": str(row["session_id"]),
+            "storage": "archive",
+            "artifacts": artifacts,
+        }
+
+    @app.get("/api/sessions/{agent}/{session_id}/artifacts/{artifact_key:path}")
+    def session_artifact_content(
+        request: Request,
+        agent: str,
+        session_id: str,
+        artifact_key: str,
+        download: bool = False,
+    ) -> Response:
+        try:
+            with _dedicated_idx() as req_idx:
+                row = req_idx.resolve_session(agent, session_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if row is None:
+            return _not_found_or_relocated(cfg, agent, session_id)
+        if str(row.get("storage") or "live") != "archive":
+            raise HTTPException(404, "session is not archived")
+        # Prefer single-unquoted raw_path suffix so literal '%' sequences (e.g.
+        # '%20' or '%25' in filenames) are not double-decoded by ASGI/Starlette.
+        eff_key = artifact_key
+        raw_path_bytes = request.scope.get("raw_path")
+        if raw_path_bytes:
+            raw_str = raw_path_bytes.decode("latin1")
+            marker = "/api/sessions/"
+            pos = raw_str.find(marker)
+            if pos != -1:
+                segs = raw_str[pos + len(marker) :].split("/", 3)
+                if len(segs) == 4 and segs[2] == "artifacts" and segs[3]:
+                    eff_key = unquote(segs[3])
+        meta = reader._meta_from_row(row)
+        provider = ArchiveProvider(cfg.resolved_archive_mounts())
+        try:
+            try:
+                data, mime = provider.read_artifact(meta, eff_key)
+            except KeyError:
+                if eff_key != artifact_key:
+                    data, mime = provider.read_artifact(meta, artifact_key)
+                    eff_key = artifact_key
+                else:
+                    raise
+        except ArchiveOfflineError as exc:
+            with idx_lock:
+                return _offline_response(exc, idx=idx)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(404, f"artifact not found: {exc}") from None
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        except ArchiveError as exc:
+            raise HTTPException(500, str(exc)) from None
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": _artifact_content_disposition(
+                eff_key, mime, force_download=download
+            ),
+        }
+        return Response(content=data, media_type=mime, headers=headers)
+
+    @app.get("/api/messages/{msg_id}/raw")
+    def read_message_raw(msg_id: int) -> Any:
+        """Read the full original record for an indexed message id."""
+        with idx_lock:
+            mrow = idx.get_message(int(msg_id))
+        if mrow is None:
+            raise HTTPException(404, "message not found")
+        try:
+            locator = orjson.loads(mrow.get("locator") or "{}")
+        except orjson.JSONDecodeError:
+            raise HTTPException(500, "corrupt message locator") from None
+        if not isinstance(locator, dict):
+            raise HTTPException(500, "corrupt message locator")
+        try:
+            return reader.read_raw(str(mrow["agent"]), locator, cfg=cfg)
+        except ArchiveOfflineError as exc:
+            with idx_lock:
+                return _offline_response(exc, idx=idx)
+        except (KeyError, OSError) as exc:
+            raise HTTPException(404, f"cannot read original record: {exc}") from None
+
     @app.post("/api/messages/read")
-    def read_message(request: Request, body: dict) -> dict:
+    def read_message(request: Request, body: dict) -> Any:
         """Read the full original record for a locator from /api/search results."""
         if not _valid_origin(request):
             raise HTTPException(403, "cross-origin request rejected")
@@ -774,6 +1156,9 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
             raise HTTPException(422, "body must include agent and locator")
         try:
             return reader.read_raw(agent, locator, cfg=cfg)
+        except ArchiveOfflineError as exc:
+            with idx_lock:
+                return _offline_response(exc, idx=idx)
         except (KeyError, OSError) as exc:
             raise HTTPException(404, f"cannot read original record: {exc}") from None
 

@@ -252,9 +252,16 @@ class SessionMeta:
     subagent: bool = False
     parent_session_id: str = ""
     sources: list[str] = field(default_factory=list)  # all files feeding this session
+    storage: str = "live"
+    archive_mount: str = ""
+    archive_relpath: str = ""
+    archived_at: int = 0
+    source_host: str = ""
+    root_session_id: str = ""
+    content_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        out = {
+        out: dict[str, Any] = {
             "agent": self.agent,
             "session_id": self.session_id,
             "title": self.title,
@@ -267,4 +274,18 @@ class SessionMeta:
         }
         if self.parent_session_id:
             out["parent_session_id"] = self.parent_session_id
+        if self.storage and self.storage != "live":
+            out["storage"] = self.storage
+        if self.archive_mount:
+            out["archive_mount"] = self.archive_mount
+        if self.archive_relpath:
+            out["archive_relpath"] = self.archive_relpath
+        if self.archived_at:
+            out["archived_at"] = self.archived_at
+        if self.source_host:
+            out["source_host"] = self.source_host
+        if self.root_session_id:
+            out["root_session_id"] = self.root_session_id
+        if self.content_sha256:
+            out["content_sha256"] = self.content_sha256
         return out

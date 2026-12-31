@@ -64,6 +64,27 @@ def _decompress_lines(path: str) -> list[bytes]:
     return lines
 
 
+def _extract_dsh_text(content: Any) -> str:
+    """Extract plain text from dsh content strings or nested block arrays."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            text = item.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+            elif item.get("content") is not None:
+                nested = _extract_dsh_text(item.get("content"))
+                if nested:
+                    parts.append(nested)
+    return "\n".join(parts)
+
+
 def _parse_dsh_lines(
     lines: Iterator[tuple[int, bytes]],
     *,
@@ -90,11 +111,23 @@ def _parse_dsh_lines(
 
         if rtype == "session":
             session.cwd = str(rec.get("cwd") or session.cwd)
-            if rec.get("origin") == "subagent":
-                session.subagent = True
-            parent = rec.get("parentId") or rec.get("parentSessionId")
+            parent = (
+                rec.get("parentSession")
+                or rec.get("parentId")
+                or rec.get("parentSessionId")
+            )
             if isinstance(parent, str) and parent and not session.parent_session_id:
                 session.parent_session_id = parent
+            if rec.get("origin") == "subagent" or bool(session.parent_session_id):
+                session.subagent = True
+            continue
+        if rtype == "session/title":
+            t_data = rec.get("data")
+            title_val = t_data.get("title") if isinstance(t_data, dict) else None
+            if not title_val:
+                title_val = rec.get("title")
+            if isinstance(title_val, str) and title_val.strip():
+                session.title = title_val.strip()
             continue
         if rtype == "request/header":
             header = (rec.get("data") or {}).get("header") or {}
@@ -138,20 +171,53 @@ def _parse_dsh_lines(
             from .. import model
 
             msg = data.get("message") or {}
-            call = last_call.get(str(msg.get("toolCallId") or ""))
-            parts = [
-                block["text"]
-                for block in (msg.get("content") or [])
-                if isinstance(block, dict) and isinstance(block.get("text"), str)
-            ]
-            output = "\n".join(parts)
-            if for_index and model.TOOL_OUTPUT_CAP:
-                output = output[: model.TOOL_OUTPUT_CAP]
-            if call is not None:
-                call.output = output
-                call.result_preview = output[:500]
-                if msg.get("isError") or data.get("isError"):
-                    call.is_error = True
+            if not isinstance(msg, dict):
+                continue
+            source_obj = msg.get("source") if isinstance(msg.get("source"), dict) else {}
+            fallback_call_id = str(
+                msg.get("toolCallId")
+                or data.get("toolCallId")
+                or data.get("callId")
+                or source_obj.get("callId")
+                or ""
+            )
+            msg_content = msg.get("content")
+            nested_results = (
+                [
+                    block
+                    for block in msg_content
+                    if isinstance(block, dict) and block.get("type") == "tool-result"
+                ]
+                if isinstance(msg_content, list)
+                else []
+            )
+            if nested_results:
+                for block in nested_results:
+                    cid = str(
+                        block.get("toolCallId")
+                        or block.get("callId")
+                        or fallback_call_id
+                    )
+                    call = last_call.get(cid)
+                    if call is None:
+                        continue
+                    output = _extract_dsh_text(block.get("content"))
+                    if for_index and model.TOOL_OUTPUT_CAP:
+                        output = output[: model.TOOL_OUTPUT_CAP]
+                    call.output = output
+                    call.result_preview = output[:500]
+                    if block.get("isError") or msg.get("isError") or data.get("isError"):
+                        call.is_error = True
+            else:
+                call = last_call.get(fallback_call_id)
+                if call is not None:
+                    output = _extract_dsh_text(msg_content)
+                    if for_index and model.TOOL_OUTPUT_CAP:
+                        output = output[: model.TOOL_OUTPUT_CAP]
+                    call.output = output
+                    call.result_preview = output[:500]
+                    if msg.get("isError") or data.get("isError"):
+                        call.is_error = True
             continue
         else:
             continue
@@ -232,7 +298,11 @@ class DshProvider(Provider):
                 if not session_dir.is_dir():
                     continue
                 source = None
-                for name in ("session.v4.jsonl.zstd", "session.jsonl.zstd"):
+                for name in (
+                    "session.v4.jsonl.zstd",
+                    "session.v3.jsonl.zstd",
+                    "session.jsonl.zstd",
+                ):
                     candidate = session_dir / name
                     if candidate.is_file():
                         source = candidate

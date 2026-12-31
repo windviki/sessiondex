@@ -23,9 +23,12 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .archive.mounts import ArchiveMount
 
 APP_NAME = "sessiondex"
 
@@ -231,6 +234,84 @@ CONFIG_SCHEMA: tuple[ConfigKeySpec, ...] = (
         description="Copilot CLI / VS Code Copilot storage root (~/.copilot)",
         restart_required=True,
     ),
+    ConfigKeySpec(
+        key="archive.dir",
+        section="archive",
+        field="dir",
+        kind="path",
+        env="SESSIONDEX_ARCHIVE_DIR",
+        description="Primary directory for lossless .sdx session archives",
+        restart_required=True,
+    ),
+    ConfigKeySpec(
+        key="archive.compression_level",
+        section="archive",
+        field="compression_level",
+        kind="int",
+        env="SESSIONDEX_ARCHIVE_COMPRESSION_LEVEL",
+        description="Zstd compression level for .sdx archive bundles (1-22)",
+        min_value=1,
+        max_value=22,
+        restart_required=False,
+    ),
+    ConfigKeySpec(
+        key="archive.frame_target_kb",
+        section="archive",
+        field="frame_target_kb",
+        kind="int",
+        env="SESSIONDEX_ARCHIVE_FRAME_TARGET_KB",
+        description="Target uncompressed Zstd frame size in KiB for O(1) random reads (64-16384)",
+        min_value=64,
+        max_value=16384,
+        restart_required=False,
+    ),
+    ConfigKeySpec(
+        key="archive.include_antigravity_db",
+        section="archive",
+        field="include_antigravity_db",
+        kind="bool",
+        env="SESSIONDEX_ARCHIVE_INCLUDE_ANTIGRAVITY_DB",
+        description="Include Antigravity native SQLite .db files in .sdx archives (needed only for native agy -r restore)",
+        restart_required=False,
+    ),
+    ConfigKeySpec(
+        key="archive.include_opencode_events",
+        section="archive",
+        field="include_opencode_events",
+        kind="bool",
+        env="SESSIONDEX_ARCHIVE_INCLUDE_OPENCODE_EVENTS",
+        description="Include OpenCode streaming replay event/event_sequence tables in .sdx archives",
+        restart_required=False,
+    ),
+    ConfigKeySpec(
+        key="archive.include_kimi_server_events",
+        section="archive",
+        field="include_kimi_server_events",
+        kind="bool",
+        env="SESSIONDEX_ARCHIVE_INCLUDE_KIMI_SERVER_EVENTS",
+        description="Include Kimi server/events SSE replay logs in .sdx archives",
+        restart_required=False,
+    ),
+    ConfigKeySpec(
+        key="archive.index_tool_output_cap",
+        section="archive",
+        field="index_tool_output_cap",
+        kind="int",
+        env="SESSIONDEX_ARCHIVE_INDEX_TOOL_OUTPUT_CAP",
+        description="Max chars of archived tool output indexed into FTS5 (0 inherits TOOL_OUTPUT_CAP)",
+        min_value=0,
+        restart_required=False,
+    ),
+    ConfigKeySpec(
+        key="archive.store_excerpt_cap",
+        section="archive",
+        field="store_excerpt_cap",
+        kind="int",
+        env="SESSIONDEX_ARCHIVE_STORE_EXCERPT_CAP",
+        description="Max chars of archived message text stored as index excerpt (0 inherits TEXT_CAP)",
+        min_value=0,
+        restart_required=False,
+    ),
 )
 
 CONFIG_SCHEMA_MAP: dict[str, ConfigKeySpec] = {spec.key: spec for spec in CONFIG_SCHEMA}
@@ -255,9 +336,106 @@ class Config:
     config_path: Path | None = None
     cache_miss_threshold: int = 20000
     autostart: bool = True
+    archive_dir: Path | None = None
+    archive_mounts: dict[str, Path] = field(default_factory=dict)
+    archive_compression_level: int = 6
+    archive_frame_target_kb: int = 1024
+    archive_include_antigravity_db: bool = False
+    archive_include_opencode_events: bool = False
+    archive_include_kimi_server_events: bool = False
+    archive_index_tool_output_cap: int = 0
+    archive_store_excerpt_cap: int = 0
 
     def provider_path(self, agent: str) -> Path | None:
         return self.providers.get(agent)
+
+    def effective_archive_dir(self) -> Path:
+        """Return the primary archive root directory (explicit or platform default)."""
+        if self.archive_dir is not None:
+            return Path(self.archive_dir).expanduser()
+        env_dir = os.environ.get("SESSIONDEX_ARCHIVE_DIR")
+        if env_dir and env_dir.strip():
+            return _expand_path(env_dir.strip())
+        return _default_archive_dir(_home())
+
+    def all_archive_roots(self) -> list[Path]:
+        """Return all configured archive root paths, deduplicated by resolved path."""
+        candidates: list[Path] = []
+        if self.archive_dir is not None:
+            candidates.append(Path(self.archive_dir).expanduser())
+        else:
+            env_dir = os.environ.get("SESSIONDEX_ARCHIVE_DIR")
+            if env_dir and env_dir.strip():
+                candidates.append(_expand_path(env_dir.strip()))
+        for p in self.archive_mounts.values():
+            candidates.append(Path(p).expanduser())
+
+        seen: set[Path] = set()
+        out: list[Path] = []
+        for path in candidates:
+            norm = path.resolve(strict=False)
+            if norm in seen:
+                continue
+            seen.add(norm)
+            out.append(path)
+        return out
+
+    def resolved_archive_mounts(self) -> list[ArchiveMount]:
+        """Probe the primary archive dir and all configured extra mounts.
+
+        Primary dir is probed with ``primary=True, removable=False``; extra
+        mounts in ``archive_mounts`` are probed with ``removable=True``.
+        Deduplicates by resolved path and (for online mounts) by ``mount_id``.
+        """
+        from .archive.mounts import probe_mount
+
+        seen_paths: set[Path] = set()
+        seen_online_ids: set[str] = set()
+        out: list[ArchiveMount] = []
+
+        primary_path: Path | None = None
+        if self.archive_dir is not None:
+            primary_path = Path(self.archive_dir).expanduser()
+        else:
+            env_dir = os.environ.get("SESSIONDEX_ARCHIVE_DIR")
+            if env_dir and env_dir.strip():
+                primary_path = _expand_path(env_dir.strip())
+
+        if primary_path is not None:
+            norm_p = primary_path.resolve(strict=False)
+            seen_paths.add(norm_p)
+            m = probe_mount(
+                primary_path,
+                fallback_id="primary",
+                label="",
+                removable=False,
+                primary=True,
+            )
+            if m.online:
+                seen_online_ids.add(m.mount_id)
+            out.append(m)
+
+        for name, raw_path in self.archive_mounts.items():
+            mount_path = Path(raw_path).expanduser()
+            norm_p = mount_path.resolve(strict=False)
+            if norm_p in seen_paths:
+                continue
+            m = probe_mount(
+                mount_path,
+                fallback_id=str(name),
+                label="",
+                removable=True,
+                primary=False,
+            )
+            if m.online and m.mount_id in seen_online_ids:
+                seen_paths.add(norm_p)
+                continue
+            seen_paths.add(norm_p)
+            if m.online:
+                seen_online_ids.add(m.mount_id)
+            out.append(m)
+
+        return out
 
 
 def _env(name: str, default: str) -> str:
@@ -281,12 +459,133 @@ def _parse_bool(value: Any, default: bool) -> bool:
     raise ValueError(f"invalid boolean value: {value!r}")
 
 
+def _strip_toml_comment(text: str) -> str:
+    """Strip a trailing ``#`` comment outside single/double quotes."""
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(text):
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_quote == '"':
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+            elif ch == "#":
+                return text[:idx].rstrip()
+    return text.rstrip()
+
+
+def _bracket_balance(text: str) -> int:
+    """Return net ``[`` minus ``]`` count outside quotes."""
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    for ch in text:
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_quote == '"':
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+    return depth
+
+
+def _parse_toml_array(raw: str) -> list[Any]:
+    """Parse a TOML basic/string array literal (including multi-line & trailing commas)."""
+    cleaned = raw.strip()
+    try:
+        val = ast.literal_eval(cleaned)
+        if isinstance(val, list):
+            return val
+    except (SyntaxError, ValueError):
+        pass
+    if not (cleaned.startswith("[") and cleaned.endswith("]")):
+        raise ValueError(f"invalid TOML array: {raw!r}")
+    inner = cleaned[1:-1].strip()
+    if not inner:
+        return []
+    items: list[Any] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    escaped = False
+    for ch in inner:
+        if in_quote is not None:
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_quote == '"':
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+                buf.append(ch)
+            elif ch == ",":
+                tok = "".join(buf).strip()
+                buf = []
+                if tok:
+                    items.append(_parse_toml_scalar(tok))
+            else:
+                buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(_parse_toml_scalar(tail))
+    return items
+
+
+def _parse_toml_scalar(val: str) -> Any:
+    val = val.strip()
+    if val and val[0] in ('"', "'"):
+        q = val[0]
+        end = -1
+        escaped = False
+        for idx in range(1, len(val)):
+            ch = val[idx]
+            if escaped:
+                escaped = False
+            elif ch == "\\" and q == '"':
+                escaped = True
+            elif ch == q:
+                end = idx
+                break
+        raw_val = val[: end + 1] if end != -1 else val
+        try:
+            return ast.literal_eval(raw_val)
+        except (SyntaxError, ValueError):
+            return raw_val.strip(q)
+    raw_val = _strip_toml_comment(val).strip()
+    low = raw_val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if re.fullmatch(r"[+-]?\d+", raw_val):
+        return int(raw_val)
+    return raw_val
+
+
 def _parse_toml_fallback(text: str) -> dict[str, Any]:
     """Minimal TOML subset parser for Python 3.10 without tomllib/tomli."""
     data: dict[str, Any] = {}
     current: dict[str, Any] = data
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
         if not line or line.startswith("#"):
             continue
         if line.startswith("[") and "]" in line:
@@ -308,37 +607,20 @@ def _parse_toml_fallback(text: str) -> dict[str, Any]:
         key, val = line.split("=", 1)
         key = key.strip().strip('"').strip("'")
         val = val.strip()
-        # Strip trailing comment outside quotes
-        if val and val[0] in ('"', "'"):
-            q = val[0]
-            end = -1
-            escaped = False
-            for idx in range(1, len(val)):
-                ch = val[idx]
-                if escaped:
-                    escaped = False
-                elif ch == "\\" and q == '"':
-                    escaped = True
-                elif ch == q:
-                    end = idx
-                    break
-            raw_val = val[: end + 1] if end != -1 else val
-            try:
-                parsed: Any = ast.literal_eval(raw_val)
-            except (SyntaxError, ValueError):
-                parsed = raw_val.strip(q)
+        if val.startswith("["):
+            parts = [_strip_toml_comment(val)]
+            depth = _bracket_balance(parts[0])
+            while depth > 0 and i < len(lines):
+                nxt_line = _strip_toml_comment(lines[i].strip())
+                i += 1
+                if nxt_line:
+                    parts.append(nxt_line)
+                    depth += _bracket_balance(nxt_line)
+            if depth != 0:
+                raise ValueError(f"unterminated TOML array for key {key!r}")
+            current[key] = _parse_toml_array(" ".join(parts))
         else:
-            raw_val = val.split("#", 1)[0].strip()
-            low = raw_val.lower()
-            if low == "true":
-                parsed = True
-            elif low == "false":
-                parsed = False
-            elif re.fullmatch(r"[+-]?\d+", raw_val):
-                parsed = int(raw_val)
-            else:
-                parsed = raw_val
-        current[key] = parsed
+            current[key] = _parse_toml_scalar(val)
     return data
 
 
@@ -471,6 +753,112 @@ def _default_cache_dir(home: Path, platform: str | None = None) -> Path:
     return base / APP_NAME
 
 
+def _default_archive_dir(home: Path, platform: str | None = None) -> Path:
+    platform = sys.platform if platform is None else platform
+    isolated = bool(os.environ.get("SESSIONDEX_FAKE_HOME"))
+    if platform.startswith("win"):
+        configured = None if isolated else os.environ.get("LOCALAPPDATA")
+        base = Path(configured).expanduser() if configured else home / "AppData" / "Local"
+    else:
+        configured = None if isolated else os.environ.get("XDG_DATA_HOME")
+        base = Path(configured).expanduser() if configured else home / ".local" / "share"
+    return base / APP_NAME / "archive"
+
+
+def default_archive_dir() -> Path:
+    """Platform default primary archive root directory."""
+    return _default_archive_dir(_home())
+
+
+def _unique_mount_name(base: str, existing: dict[str, Path]) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", base).strip("_") or "mount"
+    if cleaned not in existing:
+        return cleaned
+    idx = 2
+    while f"{cleaned}_{idx}" in existing:
+        idx += 1
+    return f"{cleaned}_{idx}"
+
+
+def _split_posix_colons(chunk: str) -> list[str]:
+    """Split *chunk* on ``:`` while preserving Windows drive prefixes (``C:/`` or ``name=C:\\``)."""
+    parts: list[str] = []
+    start = 0
+    for idx, ch in enumerate(chunk):
+        if ch != ":":
+            continue
+        rel = idx - start
+        is_drive = (
+            rel >= 1
+            and chunk[idx - 1].isalpha()
+            and (rel == 1 or chunk[idx - 2] in ("=", " ", "\t"))
+            and idx + 1 < len(chunk)
+            and chunk[idx + 1] in ("/", "\\")
+        )
+        if is_drive:
+            continue
+        parts.append(chunk[start:idx])
+        start = idx + 1
+    parts.append(chunk[start:])
+    return parts
+
+
+def _parse_archive_mounts_env(raw: str) -> dict[str, Path]:
+    """Parse ``SESSIONDEX_ARCHIVE_MOUNTS`` (``os.pathsep`` or comma-separated ``name=path`` / ``path``)."""
+    mounts: dict[str, Path] = {}
+    if not raw or not raw.strip():
+        return mounts
+    tokens: list[str] = []
+    for comma_chunk in raw.split(","):
+        if os.pathsep == ":":
+            tokens.extend(_split_posix_colons(comma_chunk))
+        else:
+            tokens.extend(comma_chunk.split(os.pathsep))
+    for tok in tokens:
+        item = tok.strip()
+        if not item:
+            continue
+        if "=" in item:
+            name_part, path_part = item.split("=", 1)
+            name = name_part.strip()
+            path_str = path_part.strip()
+            if not path_str:
+                continue
+            p = _expand_path(path_str)
+            eff_name = name or _unique_mount_name(p.name or "mount", mounts)
+            mounts[eff_name] = p
+        else:
+            p = _expand_path(item)
+            eff_name = _unique_mount_name(p.name or "mount", mounts)
+            mounts[eff_name] = p
+    return mounts
+
+
+def _parse_archive_mounts_file(archive_sec: dict[str, Any]) -> dict[str, Path]:
+    """Extract extra archive mounts from ``[archive.mounts]`` table or ``[archive] mounts = [...]``."""
+    mounts: dict[str, Path] = {}
+    raw_mounts = archive_sec.get("mounts")
+    if isinstance(raw_mounts, dict):
+        for k, v in raw_mounts.items():
+            if isinstance(v, str) and v.strip():
+                name = str(k).strip() or _unique_mount_name(Path(v.strip()).name or "mount", mounts)
+                mounts[name] = _expand_path(v.strip())
+    elif isinstance(raw_mounts, list):
+        for entry in raw_mounts:
+            if isinstance(entry, str) and entry.strip():
+                s = entry.strip()
+                if "=" in s and not s.startswith(("/", "\\", "~")):
+                    name_part, path_part = s.split("=", 1)
+                    p = _expand_path(path_part.strip())
+                    name = name_part.strip() or _unique_mount_name(p.name or "mount", mounts)
+                    mounts[name] = p
+                else:
+                    p = _expand_path(s)
+                    name = _unique_mount_name(p.name or "mount", mounts)
+                    mounts[name] = p
+    return mounts
+
+
 def render_default_config(
     *,
     web_enabled: bool = True,
@@ -510,7 +898,19 @@ def render_default_config(
         '# qoder = "~/.qoder-cn"\n'
         '# opencode = "~/.local/share/opencode/opencode.db"\n'
         '# antigravity = "~/.gemini/antigravity-cli"\n'
-        '# copilot = "~/.copilot"\n'
+        '# copilot = "~/.copilot"\n\n'
+        "[archive]\n"
+        '# dir = "~/.local/share/sessiondex/archive"\n'
+        "# compression_level = 6\n"
+        "# frame_target_kb = 1024\n"
+        "# include_antigravity_db = false\n"
+        "# include_opencode_events = false\n"
+        "# include_kimi_server_events = false\n"
+        "# index_tool_output_cap = 0  # 0 inherits TOOL_OUTPUT_CAP\n"
+        "# store_excerpt_cap = 0      # 0 inherits TEXT_CAP\n\n"
+        "[archive.mounts]\n"
+        "# Extra or removable cold archive mounts (identified by .sessiondex-archive.json)\n"
+        '# cold_hdd = "/Volumes/ColdDrive/sessiondex-archive"\n'
     )
 
 
@@ -567,6 +967,9 @@ def load_config(config_path: Path | str | None = None) -> Config:
     index_sec = file_cfg.get("index") if isinstance(file_cfg.get("index"), dict) else {}
     providers_sec = (
         file_cfg.get("providers") if isinstance(file_cfg.get("providers"), dict) else {}
+    )
+    archive_sec = (
+        file_cfg.get("archive") if isinstance(file_cfg.get("archive"), dict) else {}
     )
 
     cfg_cache_raw = index_sec.get("cache_dir")
@@ -627,6 +1030,75 @@ def load_config(config_path: Path | str | None = None) -> Config:
     )
     cache_miss_threshold = int(_env("SESSIONDEX_CACHE_MISS_THRESHOLD", default_cm_thr))
 
+    # [archive] settings
+    cfg_arch_dir_raw = archive_sec.get("dir")
+    default_arch_dir = (
+        _expand_path(cfg_arch_dir_raw.strip())
+        if isinstance(cfg_arch_dir_raw, str) and cfg_arch_dir_raw.strip()
+        else _default_archive_dir(_home())
+    )
+    archive_dir = Path(_env("SESSIONDEX_ARCHIVE_DIR", str(default_arch_dir))).expanduser()
+
+    env_arch_mounts = os.environ.get("SESSIONDEX_ARCHIVE_MOUNTS")
+    if env_arch_mounts and env_arch_mounts.strip():
+        archive_mounts = _parse_archive_mounts_env(env_arch_mounts)
+    else:
+        archive_mounts = _parse_archive_mounts_file(archive_sec)
+
+    cfg_comp = archive_sec.get("compression_level")
+    default_comp = (
+        str(cfg_comp)
+        if isinstance(cfg_comp, int) and not isinstance(cfg_comp, bool)
+        else "6"
+    )
+    archive_compression_level = int(_env("SESSIONDEX_ARCHIVE_COMPRESSION_LEVEL", default_comp))
+
+    cfg_frame = archive_sec.get("frame_target_kb")
+    default_frame = (
+        str(cfg_frame)
+        if isinstance(cfg_frame, int) and not isinstance(cfg_frame, bool)
+        else "1024"
+    )
+    archive_frame_target_kb = int(_env("SESSIONDEX_ARCHIVE_FRAME_TARGET_KB", default_frame))
+
+    ag_db_file = _parse_bool(archive_sec.get("include_antigravity_db"), False)
+    env_ag_db = os.environ.get("SESSIONDEX_ARCHIVE_INCLUDE_ANTIGRAVITY_DB")
+    archive_include_antigravity_db = (
+        _parse_bool(env_ag_db, ag_db_file) if env_ag_db else ag_db_file
+    )
+
+    oc_ev_file = _parse_bool(archive_sec.get("include_opencode_events"), False)
+    env_oc_ev = os.environ.get("SESSIONDEX_ARCHIVE_INCLUDE_OPENCODE_EVENTS")
+    archive_include_opencode_events = (
+        _parse_bool(env_oc_ev, oc_ev_file) if env_oc_ev else oc_ev_file
+    )
+
+    kimi_ev_file = _parse_bool(archive_sec.get("include_kimi_server_events"), False)
+    env_kimi_ev = os.environ.get("SESSIONDEX_ARCHIVE_INCLUDE_KIMI_SERVER_EVENTS")
+    archive_include_kimi_server_events = (
+        _parse_bool(env_kimi_ev, kimi_ev_file) if env_kimi_ev else kimi_ev_file
+    )
+
+    cfg_tool_cap = archive_sec.get("index_tool_output_cap")
+    default_tool_cap = (
+        str(cfg_tool_cap)
+        if isinstance(cfg_tool_cap, int) and not isinstance(cfg_tool_cap, bool)
+        else "0"
+    )
+    archive_index_tool_output_cap = max(
+        0, int(_env("SESSIONDEX_ARCHIVE_INDEX_TOOL_OUTPUT_CAP", default_tool_cap))
+    )
+
+    cfg_excerpt_cap = archive_sec.get("store_excerpt_cap")
+    default_excerpt_cap = (
+        str(cfg_excerpt_cap)
+        if isinstance(cfg_excerpt_cap, int) and not isinstance(cfg_excerpt_cap, bool)
+        else "0"
+    )
+    archive_store_excerpt_cap = max(
+        0, int(_env("SESSIONDEX_ARCHIVE_STORE_EXCERPT_CAP", default_excerpt_cap))
+    )
+
     return Config(
         index_path=index_path,
         cache_dir=cache_dir,
@@ -639,6 +1111,15 @@ def load_config(config_path: Path | str | None = None) -> Config:
         config_path=cfg_path if cfg_path.is_file() else None,
         cache_miss_threshold=cache_miss_threshold,
         autostart=autostart,
+        archive_dir=archive_dir,
+        archive_mounts=archive_mounts,
+        archive_compression_level=archive_compression_level,
+        archive_frame_target_kb=archive_frame_target_kb,
+        archive_include_antigravity_db=archive_include_antigravity_db,
+        archive_include_opencode_events=archive_include_opencode_events,
+        archive_include_kimi_server_events=archive_include_kimi_server_events,
+        archive_index_tool_output_cap=archive_index_tool_output_cap,
+        archive_store_excerpt_cap=archive_store_excerpt_cap,
     )
 
 
@@ -861,10 +1342,14 @@ def inspect_config(
     providers_sec = (
         file_cfg.get("providers") if isinstance(file_cfg.get("providers"), dict) else {}
     )
+    archive_sec = (
+        file_cfg.get("archive") if isinstance(file_cfg.get("archive"), dict) else {}
+    )
 
     file_origin = f"file:{cfg_path}"
     default_cache = _default_cache_dir(_home())
     default_index = cfg.cache_dir / "index.sqlite"
+    default_archive = _default_archive_dir(_home())
     base_providers = _base_provider_paths()
     override_dir = os.environ.get("SESSIONDEX_PROVIDERS_DIR")
     isolated = bool(os.environ.get("SESSIONDEX_FAKE_HOME"))
@@ -976,6 +1461,47 @@ def inspect_config(
             _entry(key, str(cfg.providers[agent]), str(base_providers[agent]), f_p, src)
         )
 
+    # archive.*
+    raw_adir = archive_sec.get("dir")
+    f_adir = raw_adir.strip() if isinstance(raw_adir, str) and raw_adir.strip() else None
+    s_adir = "env:SESSIONDEX_ARCHIVE_DIR" if os.environ.get("SESSIONDEX_ARCHIVE_DIR") else (file_origin if f_adir is not None else "default")
+    entries.append(_entry("archive.dir", str(cfg.effective_archive_dir()), str(default_archive), f_adir, s_adir))
+
+    raw_comp = archive_sec.get("compression_level")
+    f_comp = raw_comp if isinstance(raw_comp, int) and not isinstance(raw_comp, bool) else None
+    s_comp = "env:SESSIONDEX_ARCHIVE_COMPRESSION_LEVEL" if os.environ.get("SESSIONDEX_ARCHIVE_COMPRESSION_LEVEL") else (file_origin if f_comp is not None else "default")
+    entries.append(_entry("archive.compression_level", cfg.archive_compression_level, 6, f_comp, s_comp))
+
+    raw_frame = archive_sec.get("frame_target_kb")
+    f_frame = raw_frame if isinstance(raw_frame, int) and not isinstance(raw_frame, bool) else None
+    s_frame = "env:SESSIONDEX_ARCHIVE_FRAME_TARGET_KB" if os.environ.get("SESSIONDEX_ARCHIVE_FRAME_TARGET_KB") else (file_origin if f_frame is not None else "default")
+    entries.append(_entry("archive.frame_target_kb", cfg.archive_frame_target_kb, 1024, f_frame, s_frame))
+
+    has_f_agdb = "include_antigravity_db" in archive_sec
+    f_agdb = _parse_bool(archive_sec.get("include_antigravity_db"), False) if has_f_agdb else None
+    s_agdb = "env:SESSIONDEX_ARCHIVE_INCLUDE_ANTIGRAVITY_DB" if os.environ.get("SESSIONDEX_ARCHIVE_INCLUDE_ANTIGRAVITY_DB") else (file_origin if has_f_agdb else "default")
+    entries.append(_entry("archive.include_antigravity_db", cfg.archive_include_antigravity_db, False, f_agdb, s_agdb))
+
+    has_f_ocev = "include_opencode_events" in archive_sec
+    f_ocev = _parse_bool(archive_sec.get("include_opencode_events"), False) if has_f_ocev else None
+    s_ocev = "env:SESSIONDEX_ARCHIVE_INCLUDE_OPENCODE_EVENTS" if os.environ.get("SESSIONDEX_ARCHIVE_INCLUDE_OPENCODE_EVENTS") else (file_origin if has_f_ocev else "default")
+    entries.append(_entry("archive.include_opencode_events", cfg.archive_include_opencode_events, False, f_ocev, s_ocev))
+
+    has_f_kimiev = "include_kimi_server_events" in archive_sec
+    f_kimiev = _parse_bool(archive_sec.get("include_kimi_server_events"), False) if has_f_kimiev else None
+    s_kimiev = "env:SESSIONDEX_ARCHIVE_INCLUDE_KIMI_SERVER_EVENTS" if os.environ.get("SESSIONDEX_ARCHIVE_INCLUDE_KIMI_SERVER_EVENTS") else (file_origin if has_f_kimiev else "default")
+    entries.append(_entry("archive.include_kimi_server_events", cfg.archive_include_kimi_server_events, False, f_kimiev, s_kimiev))
+
+    raw_tcap = archive_sec.get("index_tool_output_cap")
+    f_tcap = raw_tcap if isinstance(raw_tcap, int) and not isinstance(raw_tcap, bool) else None
+    s_tcap = "env:SESSIONDEX_ARCHIVE_INDEX_TOOL_OUTPUT_CAP" if os.environ.get("SESSIONDEX_ARCHIVE_INDEX_TOOL_OUTPUT_CAP") else (file_origin if f_tcap is not None else "default")
+    entries.append(_entry("archive.index_tool_output_cap", cfg.archive_index_tool_output_cap, 0, f_tcap, s_tcap))
+
+    raw_ecap = archive_sec.get("store_excerpt_cap")
+    f_ecap = raw_ecap if isinstance(raw_ecap, int) and not isinstance(raw_ecap, bool) else None
+    s_ecap = "env:SESSIONDEX_ARCHIVE_STORE_EXCERPT_CAP" if os.environ.get("SESSIONDEX_ARCHIVE_STORE_EXCERPT_CAP") else (file_origin if f_ecap is not None else "default")
+    entries.append(_entry("archive.store_excerpt_cap", cfg.archive_store_excerpt_cap, 0, f_ecap, s_ecap))
+
     return {
         "config_path": str(cfg_path),
         "config_exists": exists,
@@ -999,6 +1525,17 @@ def inspect_config(
             "path": str(cfg.index_path),
         },
         "providers": {k: str(v) for k, v in cfg.providers.items()},
+        "archive": {
+            "dir": str(cfg.effective_archive_dir()),
+            "mounts": {k: str(v) for k, v in cfg.archive_mounts.items()},
+            "compression_level": cfg.archive_compression_level,
+            "frame_target_kb": cfg.archive_frame_target_kb,
+            "include_antigravity_db": cfg.archive_include_antigravity_db,
+            "include_opencode_events": cfg.archive_include_opencode_events,
+            "include_kimi_server_events": cfg.archive_include_kimi_server_events,
+            "index_tool_output_cap": cfg.archive_index_tool_output_cap,
+            "store_excerpt_cap": cfg.archive_store_excerpt_cap,
+        },
         "entries": entries,
     }
 
@@ -1142,4 +1679,64 @@ def unset_config_value(
         "config_path": res["config_path"],
         "restart_required": spec.restart_required,
         "autostart_touched": spec.key == "service.autostart",
+    }
+
+
+_MOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def set_archive_mount(
+    name: str,
+    path: str | Path,
+    *,
+    config_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Add or update an entry under ``[archive.mounts]`` in ``config.toml``."""
+    mount_name = str(name or "").strip()
+    if not _MOUNT_NAME_RE.fullmatch(mount_name):
+        raise ValueError(
+            f"invalid archive mount name {name!r}; expected [A-Za-z0-9][A-Za-z0-9_-]{{0,63}}"
+        )
+    raw_path = str(path or "").strip()
+    if not raw_path:
+        raise ValueError("archive mount path cannot be empty")
+    target = resolve_config_path(config_path)
+    text = target.read_text(encoding="utf-8-sig") if target.is_file() else ""
+    if text:
+        _read_config_file(target)
+    fmt_val = _format_toml_value(raw_path, "path")
+    new_text, _ = _edit_toml_key(text, "archive.mounts", mount_name, fmt_val)
+    _write_toml_atomic(target, new_text)
+    cfg = load_config(target)
+    return {
+        "name": mount_name,
+        "path": str(cfg.archive_mounts.get(mount_name, _expand_path(raw_path))),
+        "config_path": str(target),
+        "mounts": {k: str(v) for k, v in cfg.archive_mounts.items()},
+    }
+
+
+def unset_archive_mount(
+    name: str,
+    *,
+    config_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Remove an entry from ``[archive.mounts]`` in ``config.toml``."""
+    mount_name = str(name or "").strip()
+    if not mount_name:
+        raise ValueError("archive mount name cannot be empty")
+    target = resolve_config_path(config_path)
+    text = target.read_text(encoding="utf-8-sig") if target.is_file() else ""
+    existed = False
+    if text:
+        _read_config_file(target)
+        new_text, existed = _edit_toml_key(text, "archive.mounts", mount_name, None)
+        if existed:
+            _write_toml_atomic(target, new_text)
+    cfg = load_config(target)
+    return {
+        "name": mount_name,
+        "existed": existed,
+        "config_path": str(target),
+        "mounts": {k: str(v) for k, v in cfg.archive_mounts.items()},
     }

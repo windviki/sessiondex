@@ -34,6 +34,13 @@ export PATH="$HOME/.local/bin:$PATH"
 The index defaults to `~/.cache/sessiondex/index.sqlite` (or
 `$XDG_CACHE_HOME/sessiondex/index.sqlite` when `XDG_CACHE_HOME` is set).
 `SESSIONDEX_CACHE_DIR` and `SESSIONDEX_INDEX` override these locations.
+Lossless `.sdx` archives default to `~/.local/share/sessiondex/archive` (or
+`$XDG_DATA_HOME/sessiondex/archive`; override via `SESSIONDEX_ARCHIVE_DIR` or
+`[archive] dir` in `config.toml`). External drives such as
+`/Volumes/ColdDrive/sessiondex-archive` can be added under `[archive.mounts]`
+(`sessiondex archive mounts add cold_hdd /Volumes/ColdDrive/sessiondex-archive`);
+unmounting the drive is offline-safe (`scan --prune` never drops its indexed
+rows, and re-mounting at a new path works without rebuilding `index.sqlite`).
 Running `sessiondex scan --full` rebuilds the index and runs `VACUUM` + WAL
 checkpointing so freed pages are reclaimed on disk.
 
@@ -63,8 +70,8 @@ CLI flags > `SESSIONDEX_*` environment variables > `config.toml` > defaults.
 | Claude Code | `~/.claude/projects` (main, flat subagents, and nested workflow subagents) | `SESSIONDEX_CLAUDE_DIR`; Claude's own `CLAUDE_CONFIG_DIR` is also honored |
 | ZCode | `~/.zcode/cli/db/db.sqlite` | `SESSIONDEX_ZCODE_DB` |
 | Kimi Code | `~/.kimi-code/sessions` (`state.json` `cwd` or `workDir` + `wire.jsonl`) | `SESSIONDEX_KIMI_DIR` points to `.kimi-code` |
-| dsh (DeepSeek) | `~/.dsh/sessions` | `SESSIONDEX_DSH_DIR` points to `.dsh` |
-| Qoder | `~/.qoder-cn/projects` | `SESSIONDEX_QODER_DIR` points to `.qoder-cn` |
+| dsh (DeepSeek) | `~/.dsh/sessions` (`v4`, `v3`, and `v0` + `parentSession` subagents) | `SESSIONDEX_DSH_DIR` points to `.dsh` |
+| Qoder | `~/.qoder-cn/projects` (main + cross-worktree subagents) | `SESSIONDEX_QODER_DIR` points to `.qoder-cn` |
 | OpenCode | `~/.local/share/opencode/opencode.db` | `SESSIONDEX_OPENCODE_DB`; `OPENCODE_DB` and `XDG_DATA_HOME` are also honored |
 | Antigravity (`agy` / Desktop) | `~/.gemini/antigravity-cli` and `~/.gemini/antigravity` | `SESSIONDEX_ANTIGRAVITY_DIR` |
 | Copilot CLI | `~/.copilot/session-state` | `SESSIONDEX_COPILOT_DIR`; Copilot's own `COPILOT_HOME` is also honored |

@@ -213,6 +213,8 @@ class ClaudeStyleProvider(Provider):
 
     def discover(self) -> list[SessionMeta]:
         projects = self._projects_dir()
+        if not projects.is_dir():
+            return []
         sessions: dict[str, SessionMeta] = {}
         seen_sources: dict[str, set[str]] = {}
         for pattern, is_sub in self.file_globs:
@@ -229,10 +231,13 @@ class ClaudeStyleProvider(Provider):
                         agent=self.name,
                         session_id=session_id,
                         file_path=str(path),
-                        subagent=False,
+                        subagent=is_sub,
                     )
                     sessions[session_id] = meta
                     seen_sources[session_id] = set()
+                elif not is_sub and meta.subagent:
+                    meta.file_path = str(path)
+                    meta.subagent = False
                 src = str(path)
                 if src not in seen_sources[session_id]:
                     seen_sources[session_id].add(src)
@@ -247,10 +252,12 @@ class ClaudeStyleProvider(Provider):
         except ValueError:
             check_parts = p.parts
         if "subagents" in check_parts:
+            parent_id = _subagent_session_id(p, projects)
             session = SessionMeta(
                 agent=self.name,
-                session_id=_subagent_session_id(p, projects),
+                session_id=parent_id,
                 subagent=True,
+                parent_session_id=parent_id,
             )
         else:
             session = SessionMeta(agent=self.name, session_id=p.stem)

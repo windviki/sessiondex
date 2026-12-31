@@ -42,9 +42,13 @@ from .base import Provider, file_uri_path, parse_iso_ms, parse_usage_dict, summa
 
 _PROMPT_TOKENS_RE = re.compile(rb'"promptTokens"\s*:\s*(\d+)')
 _OUTPUT_TOKENS_RE = re.compile(rb'"outputTokens"\s*:\s*(\d+)')
+_COMPLETION_TOKENS_RE = re.compile(rb'"completionTokens"\s*:\s*(\d+)')
 _CACHE_READ_RE = re.compile(rb'"cacheReadTokens"\s*:\s*(\d+)')
 _CACHE_WRITE_RE = re.compile(rb'"cacheWriteTokens"\s*:\s*(\d+)')
 _COST_RE = re.compile(rb'"cost"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
+_DETAILS_RE = re.compile(rb'"details"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_MODEL_DETAILS_SEP_RE = re.compile(r"\s*[•·|]\s*")
+_MAX_RESULT_PARSE_BYTES = 8 * 1024 * 1024
 
 _HEADER_BYTES = 262144
 _TAIL_BYTES = 65536
@@ -63,13 +67,19 @@ def _vscode_user_dirs(home: Path) -> list[Path]:
     """Default VS Code (and compatible forks) User data directories."""
     isolated = bool(os.environ.get("SESSIONDEX_FAKE_HOME"))
     xdg_config = None if isolated else os.environ.get("XDG_CONFIG_HOME")
+    xdg_data = None if isolated else os.environ.get("XDG_DATA_HOME")
     appdata_env = None if isolated else os.environ.get("APPDATA")
     config_home = Path(xdg_config).expanduser() if xdg_config else home / ".config"
+    data_home = Path(xdg_data).expanduser() if xdg_data else home / ".local" / "share"
     appdata = Path(appdata_env).expanduser() if appdata_env else home / "AppData" / "Roaming"
     dirs: list[Path] = []
     for base in (home / "Library" / "Application Support", config_home, appdata):
         for edition in ("Code", "Code - Insiders", "Code - Exploration", "VSCodium"):
             dirs.append(base / edition / "User")
+    # Linux code-server and VS Code Remote Server user data directories
+    dirs.append(data_home / "code-server" / "User")
+    dirs.append(home / ".vscode-server" / "data" / "User")
+    dirs.append(home / ".vscode-server-insiders" / "data" / "User")
     portable = None if isolated else os.environ.get("VSCODE_PORTABLE")
     if portable:
         dirs.append(Path(portable).expanduser() / "user-data" / "User")
@@ -94,28 +104,45 @@ def _normalize_vscode_path(value: Any) -> str:
 
 
 def _workspace_cwd(chat_file: Path) -> str:
-    """cwd from the workspaceStorage/<hash>/workspace.json next to chatSessions/."""
+    """cwd from workspaceStorage/<hash>/workspace.json (or meta.json fallback)
+    next to chatSessions/."""
     if chat_file.parent.name == "emptyWindowChatSessions":
         return ""
     ws_dir = chat_file.parent.parent
     try:
         obj = json.loads((ws_dir / "workspace.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
+        obj = None
+    if isinstance(obj, dict):
+        for key in ("folder", "workspace"):
+            val = obj.get(key)
+            cwd = _uri_path(val)
+            if not cwd and isinstance(val, str) and val.lower().startswith("vscode-remote://"):
+                try:
+                    cwd = _normalize_vscode_path(unquote(urlsplit(val).path))
+                    if cwd and not cwd.isascii():
+                        cwd = unicodedata.normalize("NFC", cwd)
+                except (TypeError, ValueError):
+                    cwd = ""
+            if cwd:
+                return cwd
+    # Fallback for code-server workspaceStorage/<hash>/meta.json
+    try:
+        meta = json.loads((ws_dir / "meta.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
         return ""
-    if not isinstance(obj, dict):
-        return ""
-    for key in ("folder", "workspace"):
-        val = obj.get(key)
-        cwd = _uri_path(val)
-        if not cwd and isinstance(val, str) and val.lower().startswith("vscode-remote://"):
-            try:
-                cwd = _normalize_vscode_path(unquote(urlsplit(val).path))
-                if cwd and not cwd.isascii():
-                    cwd = unicodedata.normalize("NFC", cwd)
-            except (TypeError, ValueError):
-                cwd = ""
-        if cwd:
-            return cwd
+    if isinstance(meta, dict):
+        for key in ("folder", "workspace"):
+            val = meta.get(key)
+            cwd = _uri_path(val)
+            if cwd:
+                return cwd
+            if isinstance(val, str) and val.strip():
+                return _normalize_vscode_path(val.strip())
+        for key in ("name", "id"):
+            val = meta.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
     return ""
 
 
@@ -440,9 +467,261 @@ def _should_skip_large_kind1(raw: bytes) -> bool:
     return True
 
 
+def _flatten_prompt_element(obj: Any, *, max_nodes: int = 200_000) -> str:
+    """Flatten VS Code ``toolCallResults`` (nested ``PromptElement`` AST nodes,
+    strings, arrays, or wrapper envelopes) into plain text iteratively."""
+    if obj is None:
+        return ""
+    if isinstance(obj, str):
+        return obj
+    parts: list[str] = []
+    stack: list[tuple[Any, bool]] = [(obj, False)]
+    visited = 0
+    while stack and visited < max_nodes:
+        node, break_before = stack.pop()
+        visited += 1
+        if node is None:
+            continue
+        if isinstance(node, str):
+            if node:
+                if break_before and parts and not parts[-1].endswith("\n"):
+                    parts.append("\n")
+                parts.append(node)
+            continue
+        if isinstance(node, list):
+            for i in range(len(node) - 1, -1, -1):
+                item = node[i]
+                sep = break_before if i == 0 else (
+                    isinstance(item, str)
+                    or (isinstance(item, dict) and "$mid" in item)
+                )
+                stack.append((item, sep))
+            continue
+        if not isinstance(node, dict):
+            continue
+        lbb = break_before or bool(node.get("lineBreakBefore"))
+        text = node.get("text")
+        children = node.get("children")
+        if isinstance(text, str) and text:
+            if lbb and parts and not parts[-1].endswith("\n"):
+                parts.append("\n")
+            parts.append(text)
+            lbb = False
+        if isinstance(children, list) and children:
+            for i in range(len(children) - 1, -1, -1):
+                stack.append((children[i], lbb if i == 0 else False))
+            continue
+        if isinstance(text, str):
+            continue
+        if "node" in node and node["node"] is not None:
+            stack.append((node["node"], lbb))
+        elif "value" in node and node["value"] is not None:
+            stack.append((node["value"], lbb))
+        elif "content" in node and node["content"] is not None:
+            stack.append((node["content"], lbb))
+    return "".join(parts)
+
+
+def _resolve_model_from_details(details: Any) -> str:
+    """Extract resolved model name from VS Code ``result.details`` strings like
+    ``"Grok Code Fast 1 • 1x"`` -> ``"Grok Code Fast 1"``."""
+    if not isinstance(details, str):
+        return ""
+    text = details.strip()
+    if not text:
+        return ""
+    head = _MODEL_DETAILS_SEP_RE.split(text, maxsplit=1)[0].strip()
+    return head
+
+
+def _tcr_is_error(entry: Any) -> bool:
+    return isinstance(entry, dict) and bool(entry.get("isError") or entry.get("is_error"))
+
+
+def _slim_result_obj(val: Any) -> dict[str, Any]:
+    """Keep only lightweight usage, resolved-model details, compact toolCallRounds,
+    and pre-flattened toolCallResults from a VS Code ``request.result`` dict so
+    multi-hundred-KB prompt/AST payloads are not retained in memory."""
+    if not isinstance(val, dict):
+        return {}
+    out: dict[str, Any] = {}
+    details = val.get("details")
+    if isinstance(details, str) and details.strip():
+        out["details"] = details
+    usage = val.get("usage")
+    if isinstance(usage, dict):
+        slim_u = {k: v for k, v in usage.items() if k != "promptTokenDetails"}
+        if slim_u:
+            out["usage"] = slim_u
+    if isinstance(val.get("cost"), (int, float)) and not isinstance(val.get("cost"), bool):
+        out["cost"] = val["cost"]
+
+    md = val.get("metadata")
+    if isinstance(md, dict):
+        slim_md: dict[str, Any] = {}
+        for key in (
+            "usage",
+            "resolvedModel",
+            "details",
+            "promptTokens",
+            "outputTokens",
+            "completionTokens",
+            "cacheReadTokens",
+            "cacheWriteTokens",
+            "cost",
+        ):
+            if key in md and md[key] is not None:
+                slim_md[key] = md[key]
+        rounds = md.get("toolCallRounds")
+        if isinstance(rounds, list):
+            slim_rounds: list[dict[str, Any]] = []
+            for rnd in rounds:
+                if not isinstance(rnd, dict):
+                    continue
+                tcs = rnd.get("toolCalls")
+                if isinstance(tcs, list) and tcs:
+                    slim_tcs = [
+                        {
+                            "id": tc.get("id"),
+                            "name": tc.get("name"),
+                        }
+                        for tc in tcs
+                        if isinstance(tc, dict) and tc.get("id")
+                    ]
+                    if slim_tcs:
+                        slim_rounds.append({"toolCalls": slim_tcs})
+            if slim_rounds:
+                slim_md["toolCallRounds"] = slim_rounds
+        tcr = md.get("toolCallResults")
+        if isinstance(tcr, dict) and tcr:
+            flat_tcr: dict[str, dict[str, Any]] = {}
+            for cid, entry in tcr.items():
+                if not isinstance(cid, str) or not cid:
+                    continue
+                flat_text = _flatten_prompt_element(entry)
+                is_err = _tcr_is_error(entry)
+                if flat_text or is_err:
+                    flat_tcr[cid] = {"text": flat_text, "isError": is_err}
+            if flat_tcr:
+                slim_md["toolCallResults"] = flat_tcr
+        if slim_md:
+            out["metadata"] = slim_md
+    return out
+
+
+def _norm_tool_token(name: str) -> str:
+    s = name.lower()
+    for prefix in ("copilot_", "vscode_", "run_in_"):
+        if s.startswith(prefix):
+            s = s[len(prefix) :]
+    return re.sub(r"[^a-z0-9]", "", s)
+
+
+def _tools_compatible(inv_name: str, round_name: str) -> bool:
+    a, b = _norm_tool_token(inv_name), _norm_tool_token(round_name)
+    if not a or not b:
+        return True
+    if a == b or a in b or b in a:
+        return True
+    # Common VS Code internal toolId -> LLM tool name aliases
+    aliases = {
+        "listdirectory": "listdir",
+        "listdir": "listdirectory",
+        "findfiles": "filesearch",
+        "findtextinfiles": "grepsearch",
+    }
+    return aliases.get(a) == b
+
+
+def _attach_tool_call_results(
+    tools: list[ToolCall], md: dict[str, Any], *, for_index: bool
+) -> None:
+    """Attach outputs from ``request.result.metadata.toolCallResults`` to the
+    corresponding :class:`ToolCall` entries on the assistant message."""
+    tcr = md.get("toolCallResults")
+    if not isinstance(tcr, dict) or not tcr or not tools:
+        return
+
+    def _apply(call: ToolCall, entry: Any) -> None:
+        text = _flatten_prompt_element(entry)
+        is_err = _tcr_is_error(entry)
+        if text and not call.output:
+            out = (
+                text[: model.TOOL_OUTPUT_CAP]
+                if for_index and model.TOOL_OUTPUT_CAP and len(text) > model.TOOL_OUTPUT_CAP
+                else text
+            )
+            call.output = out
+            call.result_preview = out[:500]
+        if is_err:
+            call.is_error = True
+
+    attached: set[int] = set()
+    used_keys: set[str] = set()
+
+    # Pass 1: direct match by toolCallId
+    for idx, call in enumerate(tools):
+        if call.call_id and call.call_id in tcr:
+            _apply(call, tcr[call.call_id])
+            attached.add(idx)
+            used_keys.add(call.call_id)
+
+    # Pass 2: real VS Code Copilot Chat uses UI UUIDs on toolInvocationSerialized
+    # while toolCallResults is keyed by toolCallRounds[].toolCalls[].id in execution order.
+    rounds = md.get("toolCallRounds")
+    if not isinstance(rounds, list) or len(attached) == len(tools):
+        return
+    round_calls: list[dict[str, Any]] = []
+    for rnd in rounds:
+        if not isinstance(rnd, dict):
+            continue
+        tcs = rnd.get("toolCalls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                if isinstance(tc, dict) and isinstance(tc.get("id"), str) and tc["id"]:
+                    round_calls.append(tc)
+    if not round_calls:
+        return
+
+    if len(tools) == len(round_calls):
+        for idx, (call, rc) in enumerate(zip(tools, round_calls)):
+            if idx in attached:
+                continue
+            rc_id = rc["id"]
+            if rc_id in tcr and rc_id not in used_keys:
+                _apply(call, tcr[rc_id])
+                attached.add(idx)
+                used_keys.add(rc_id)
+        return
+
+    unmatched_tools = [(idx, call) for idx, call in enumerate(tools) if idx not in attached]
+    unmatched_rcs = [
+        rc for rc in round_calls if rc["id"] in tcr and rc["id"] not in used_keys
+    ]
+    if len(unmatched_tools) == len(unmatched_rcs):
+        for (idx, call), rc in zip(unmatched_tools, unmatched_rcs):
+            _apply(call, tcr[rc["id"]])
+            attached.add(idx)
+            used_keys.add(rc["id"])
+        return
+
+    rc_cursor = 0
+    for idx, call in unmatched_tools:
+        while rc_cursor < len(unmatched_rcs):
+            rc = unmatched_rcs[rc_cursor]
+            rc_name = str(rc.get("name") or "")
+            if _tools_compatible(call.name, rc_name):
+                _apply(call, tcr[rc["id"]])
+                attached.add(idx)
+                used_keys.add(rc["id"])
+                rc_cursor += 1
+                break
+            rc_cursor += 1
+
+
 def _extract_skipped_result_meta(raw: bytes) -> tuple[int, dict[str, Any]] | None:
-    """Pull lightweight token/cost metadata out of oversized kind=1 result lines
-    without full JSON decoding."""
+    """Pull lightweight token/cost/model metadata out of oversized or unparseable
+    kind=1 result lines without full JSON decoding."""
     match = _KIND1_KEY_RE.match(raw[:240])
     if not match:
         return None
@@ -458,21 +737,71 @@ def _extract_skipped_result_meta(raw: bytes) -> tuple[int, dict[str, Any]] | Non
         or keys[2] != "result"
     ):
         return None
+    # Prefer the tail of the line where VS Code writes `details` and `usage`
+    # after `metadata.toolCallResults`, avoiding false matches inside file text.
+    tail = raw[-16384:] if len(raw) > 16384 else raw
     md: dict[str, Any] = {}
     for rx, name, cast in (
         (_PROMPT_TOKENS_RE, "promptTokens", int),
         (_OUTPUT_TOKENS_RE, "outputTokens", int),
+        (_COMPLETION_TOKENS_RE, "completionTokens", int),
         (_CACHE_READ_RE, "cacheReadTokens", int),
         (_CACHE_WRITE_RE, "cacheWriteTokens", int),
         (_COST_RE, "cost", float),
     ):
-        m = rx.search(raw)
+        m = rx.search(tail) or rx.search(raw)
         if m:
             try:
                 md[name] = cast(m.group(1))
             except ValueError:
                 pass
-    return (keys[1], {"metadata": md}) if md else None
+    details_str = ""
+    dm_list = list(_DETAILS_RE.finditer(tail)) or list(_DETAILS_RE.finditer(raw))
+    if dm_list:
+        try:
+            parsed = orjson.loads(b'"' + dm_list[-1].group(1) + b'"')
+            if isinstance(parsed, str) and parsed.strip():
+                details_str = parsed
+        except orjson.JSONDecodeError:
+            pass
+    res_stub: dict[str, Any] = {}
+    if md:
+        res_stub["metadata"] = md
+    if details_str:
+        res_stub["details"] = details_str
+    return (keys[1], res_stub) if res_stub else None
+
+
+def _extract_large_result_patch(raw: bytes) -> tuple[int, dict[str, Any]] | None:
+    """For oversized kind=1 ``["requests", idx, "result"]`` lines, decode and
+    retain only compact usage/details/toolCallResults (bounded by
+    ``_MAX_RESULT_PARSE_BYTES``), falling back to regex extraction for truly
+    huge or unparseable lines."""
+    match = _KIND1_KEY_RE.match(raw[:240])
+    if not match:
+        return None
+    try:
+        keys = orjson.loads(match.group(1))
+    except orjson.JSONDecodeError:
+        return None
+    if (
+        not isinstance(keys, list)
+        or len(keys) != 3
+        or keys[0] != "requests"
+        or not isinstance(keys[1], int)
+        or keys[2] != "result"
+    ):
+        return None
+    if len(raw) <= _MAX_RESULT_PARSE_BYTES:
+        try:
+            op = orjson.loads(raw)
+        except orjson.JSONDecodeError:
+            return _extract_skipped_result_meta(raw)
+        if isinstance(op, dict):
+            slim = _slim_result_obj(op.get("v"))
+            return (keys[1], slim) if slim else None
+        return None
+    return _extract_skipped_result_meta(raw)
 
 
 def _parse_patch_chat_file(path: str | Path) -> tuple[dict[str, Any], list[dict]]:
@@ -484,9 +813,10 @@ def _parse_patch_chat_file(path: str | Path) -> tuple[dict[str, Any], list[dict]
                 raw = raw.removeprefix(b"\xef\xbb\xbf")
             if not raw.strip():
                 continue
-            # huge unrelated patch lines (request result / outputBuffer / ...)
+            # huge unrelated patch lines (outputBuffer / inputState / ...);
+            # for request result lines extract compact usage, details & toolCallResults
             if _should_skip_large_kind1(raw):
-                extracted = _extract_skipped_result_meta(raw)
+                extracted = _extract_large_result_patch(raw)
                 if extracted is not None:
                     req_idx, res_stub = extracted
                     reqs = session.get("requests")
@@ -628,10 +958,30 @@ def _chat_records(
         result_obj = request.get("result")
         if isinstance(result_obj, dict):
             md = result_obj.get("metadata") if isinstance(result_obj.get("metadata"), dict) else {}
+            _attach_tool_call_results(tools, md, for_index=for_index)
             u_src = result_obj.get("usage") or md.get("usage") or md
-            req_usage = parse_usage_dict(u_src, input_includes_cache=True)
-            if not model and isinstance(md.get("resolvedModel"), str) and md["resolvedModel"]:
-                model = md["resolvedModel"]
+            fallback_cost = result_obj.get("cost")
+            if fallback_cost is None:
+                fallback_cost = md.get("cost")
+            cost_val = (
+                float(fallback_cost)
+                if isinstance(fallback_cost, (int, float))
+                and not isinstance(fallback_cost, bool)
+                and fallback_cost > 0
+                else None
+            )
+            req_usage = parse_usage_dict(
+                u_src, cost_usd=cost_val, input_includes_cache=True
+            )
+            resolved = ""
+            if isinstance(md.get("resolvedModel"), str) and md["resolvedModel"].strip():
+                resolved = md["resolvedModel"].strip()
+            if not resolved:
+                resolved = _resolve_model_from_details(
+                    result_obj.get("details") or md.get("details")
+                )
+            if resolved and (not model or model.lower() in ("copilot/auto", "auto")):
+                model = resolved
         records.append(
             MessageRecord(
                 agent="copilot",

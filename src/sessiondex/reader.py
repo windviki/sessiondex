@@ -2,7 +2,7 @@
 
 The index only keeps truncated text; anything richer (full message, raw
 record, surrounding conversation context) is read from the agent's own
-files/databases via locators.
+files/databases — or immutable `.sdx` archive bundles — via locators.
 """
 from __future__ import annotations
 
@@ -12,10 +12,10 @@ from typing import Any
 from .config import Config
 from .index import Index, message_key, usage_summary_dict
 from .model import MessageRecord, SessionMeta
-from .provider import provider_for
+from .provider import provider_for_locator, provider_for_session
 
 
-def _meta_from_row(row: dict) -> SessionMeta:
+def _meta_from_row(row: dict[str, Any]) -> SessionMeta:
     import orjson
 
     return SessionMeta(
@@ -24,9 +24,73 @@ def _meta_from_row(row: dict) -> SessionMeta:
         title=row.get("title") or "",
         cwd=row.get("cwd") or "",
         file_path=row.get("file_path") or "",
+        first_ts=int(row.get("first_ts") or 0),
+        last_ts=int(row.get("last_ts") or 0),
         subagent=bool(row.get("subagent")),
+        parent_session_id=row.get("parent_session_id") or "",
         sources=orjson.loads(row.get("sources") or "[]"),
+        storage=str(row.get("storage") or "live"),
+        archive_mount=str(row.get("archive_mount") or ""),
+        archive_relpath=str(row.get("archive_relpath") or ""),
+        archived_at=int(row.get("archived_at") or 0),
+        source_host=str(row.get("source_host") or ""),
+        root_session_id=str(row.get("root_session_id") or ""),
+        content_sha256=str(row.get("content_sha256") or ""),
     )
+
+
+def _archive_session_meta(
+    idx: Index, row: dict[str, Any], *, online_hint: bool | None = None
+) -> dict[str, Any]:
+    """Build standard archive metadata fields for a session payload."""
+    storage = str(row.get("storage") or "live")
+    archive_mount = str(row.get("archive_mount") or "")
+    if storage != "archive":
+        archive_online = True
+    elif online_hint is not None:
+        archive_online = bool(online_hint)
+    else:
+        mount_row = idx.get_archive_mount(archive_mount) if archive_mount else None
+        archive_online = bool(mount_row["online"]) if mount_row is not None else False
+    return {
+        "storage": storage,
+        "archived_at": int(row.get("archived_at") or 0),
+        "source_host": str(row.get("source_host") or ""),
+        "archive_mount": archive_mount,
+        "archive_online": archive_online,
+    }
+
+
+def check_relocated_session(
+    cfg: Config | None, agent: str | None, session_id: str
+) -> dict[str, Any] | None:
+    """Check archive ledgers for a ``moved_off_host`` stub when a session is not indexed.
+
+    Returns an enriched ledger stub dict (including a formatted ``message``
+    such as ``"Session ... was losslessly moved off-host to '...' on YYYY-MM-DD."``)
+    or ``None`` if no matching stub exists.
+    """
+    from .archive.errors import ArchiveRelocatedError
+    from .archive.mounts import lookup_relocated
+    from .config import load_config
+
+    eff_cfg = cfg if cfg is not None else load_config()
+    roots = eff_cfg.all_archive_roots()
+    if not roots:
+        return None
+    stub = lookup_relocated(roots, agent, session_id)
+    if stub is None:
+        return None
+    err = ArchiveRelocatedError(
+        agent=str(stub.get("agent") or agent or ""),
+        session_id=str(stub.get("session_id") or session_id or ""),
+        dest_label=str(stub.get("dest_label") or ""),
+        moved_at=int(stub.get("moved_at") or 0),
+        mount_id=str(stub.get("mount_id") or ""),
+    )
+    out = dict(stub)
+    out["message"] = str(err)
+    return out
 
 
 def get_session(idx: Index, agent: str | None, session_id: str) -> dict | None:
@@ -97,7 +161,7 @@ def session_messages(
         return None
     resolved_agent = str(row["agent"])
     resolved_sid = str(row["session_id"])
-    provider = provider_for(resolved_agent, cfg=cfg)
+    provider = provider_for_session(row, cfg=cfg)
     meta = _meta_from_row(row)
 
     target_key: str | None = None
@@ -128,7 +192,7 @@ def session_messages(
             (
                 i
                 for i, (_pos, _mid, rec, _raw) in enumerate(candidates)
-                if _rec_key(rec, resolved_agent) == target_key
+                if message_key(rec) == target_key
             ),
             None,
         )
@@ -228,6 +292,7 @@ def session_messages(
             "subagent": bool(row.get("subagent")),
             "parent_session_id": row.get("parent_session_id") or "",
             "msg_count": row.get("msg_count"),
+            **_archive_session_meta(idx, row, online_hint=True),
             "usage": usage_summary_dict(
                 input_tokens=row.get("input_tokens") or 0,
                 fresh_input_tokens=row.get("fresh_input_tokens") or 0,
@@ -247,24 +312,21 @@ def session_messages(
 
 
 def _rec_key(rec: MessageRecord, agent: str) -> str:
-    loc = rec.locator
-    if loc.get("kind") == "sqlite":
-        return f"{agent}:{loc.get('message_id')}"
-    return f"{loc.get('path')}:{loc.get('line')}"
+    return message_key(rec)
 
 
 def read_raw(
     agent: str, locator: dict[str, Any], *, cfg: Config | None = None
 ) -> dict[str, Any]:
     """Read the complete original record addressed by a search-result locator."""
-    provider = provider_for(agent, cfg=cfg)
+    provider = provider_for_locator(agent, locator, cfg=cfg)
     return provider.read_raw(locator)
 
 
 _SKIP_KEYS = {"signature", "uuid", "parentUuid", "sessionId", "tool_use_id"}
 
 
-def _walk_strings(obj: Any, out: list[str], budget: int) -> None:
+def _walk_strings(obj: Any, out: list[str], budget: list[int]) -> None:
     if budget[0] <= 0:
         return
     if isinstance(obj, str):
@@ -282,13 +344,25 @@ def _walk_strings(obj: Any, out: list[str], budget: int) -> None:
 
 
 def context_text(
-    agent: str, locator: dict[str, Any], *, max_chars: int = 200_000
+    agent: str,
+    locator: dict[str, Any],
+    *,
+    max_chars: int = 200_000,
+    cfg: Config | None = None,
 ) -> str:
     """Best-effort full searchable text of the original record addressed by
     *locator* (the hit message plus, for JSONL agents, the records right
     after it — where tool outputs live). Used to regenerate snippets for
     hits that fall outside the stored excerpts."""
     kind = locator.get("kind")
+    if kind == "sdx":
+        from .archive.errors import ArchiveOfflineError
+
+        try:
+            provider = provider_for_locator(agent, locator, cfg=cfg)
+            return provider.read_context_text(locator, max_chars=max_chars)  # type: ignore[attr-defined]
+        except (ArchiveOfflineError, FileNotFoundError):
+            return ""
     out: list[str] = []
     budget = [max_chars]
     if kind in ("jsonl", "jsonl_zst", "copilot_events"):
@@ -321,5 +395,5 @@ def context_text(
                 except orjson.JSONDecodeError:
                     continue
     else:
-        _walk_strings(read_raw(agent, locator), out, budget)
+        _walk_strings(read_raw(agent, locator, cfg=cfg), out, budget)
     return "\n".join(out)

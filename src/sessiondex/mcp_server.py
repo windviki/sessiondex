@@ -22,11 +22,13 @@ from typing import Any, Iterator, Literal, Optional
 import httpx
 
 from . import __version__, daemon, exporter, search as search_mod, service
+from .archive import ArchiveOfflineError
 from .config import Config, load_config
 from .index import Index
 from .scanner import resolve_or_refresh, scan
 
 Role = Literal["user", "assistant"]
+StorageFilter = Literal["all", "live", "archived", "archive"]
 SearchOrder = Literal["bm25", "ts"]
 SessionOrder = Literal["bm25", "ts", "tokens", "misses", "cost"]
 Order = SessionOrder
@@ -204,6 +206,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
         cwd: Optional[str] = None,
         session_id: Optional[str] = None,
         subagent: Optional[bool] = None,
+        storage: Optional[StorageFilter] = None,
         order: Optional[SearchOrder] = None,
         prefer: Optional[Role] = None,
         limit: int = 20,
@@ -227,6 +230,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
         cwd: session working directory glob/prefix.
         session_id: restrict to one session; with order="ts" this is a compact chronological read.
         subagent: true = subagent messages only, false = main only.
+        storage: "all" (default), "live", or "archived".
         order: "bm25" (relevance, default with q) or "ts" (newest first).
         Each hit carries id (for around_message_id), agent, session_id, title, role, ts and a
         snippet; verbose=true adds the full text, tool calls, locator and usage.
@@ -253,6 +257,8 @@ def build_mcp(cfg: Config | None = None) -> Any:
                     compact=not verbose,
                     fallback=not strict,
                     exclude_injected=not include_injected,
+                    storage=storage,
+                    cfg=cfg,
                 )
                 result["index"] = search_mod.index_envelope(
                     idx,
@@ -276,6 +282,7 @@ def build_mcp(cfg: Config | None = None) -> Any:
         model: Optional[str] = None,
         fields: Optional[str] = None,
         subagent: Optional[bool] = None,
+        storage: Optional[StorageFilter] = None,
         order: Optional[SessionOrder] = None,
         prefer: Optional[Role] = None,
         limit: int = 20,
@@ -287,9 +294,10 @@ def build_mcp(cfg: Config | None = None) -> Any:
         """List sessions (one row per conversation) matching filters; q matches any message full-text.
 
         Filters combine freely (see search_sessions): agent, role, tool, model, fields, cwd,
-        date_from/date_to, subagent, prefer. order: "bm25" (default with q) | "ts" | "tokens" |
-        "misses" | "cost". q supports the same relaxed retry / term_hits diagnostics as
-        search_sessions; harness-injected rows are excluded unless include_injected=true.
+        date_from/date_to, subagent, storage ("all" | "live" | "archived"), prefer.
+        order: "bm25" (default with q) | "ts" | "tokens" | "misses" | "cost".
+        q supports the same relaxed retry / term_hits diagnostics as search_sessions;
+        harness-injected rows are excluded unless include_injected=true.
         Each row: agent, session_id, title, cwd, first_ts/last_ts, msg_count, models, and for a
         full-text query matched_messages, best_message_id and best_snippet; verbose=true adds
         token/cache/cost telemetry. Results carry `index.age_s` (+ `hint` when the index is stale).
@@ -313,6 +321,8 @@ def build_mcp(cfg: Config | None = None) -> Any:
                     compact=not verbose,
                     fallback=not strict,
                     exclude_injected=not include_injected,
+                    storage=storage,
+                    cfg=cfg,
                 )
                 result["index"] = search_mod.index_envelope(
                     idx,
@@ -378,27 +388,57 @@ def build_mcp(cfg: Config | None = None) -> Any:
             with _open_idx() as idx:
                 row, scanned = resolve_or_refresh(idx, agent, session_id, cfg=cfg)
                 if row is None:
-                    return _dumps(search_mod.not_found_payload(idx, agent, session_id, scanned))
-                res = exporter.export_session(
-                    idx, str(row["agent"]), str(row["session_id"]),
-                    fmt=format,
-                    parts=parts,
-                    output_path=output_path,
-                    role=role, subagent=subagent, tools=_csv(tool), grep=grep,
-                    ts_from=ts_from, ts_to=ts_to,
-                    around_message_id=around_message_id,
-                    context=eff_ctx,
-                    start=start, end=end,
-                    tail=max(1, tail) if tail is not None else None,
-                    offset=max(0, offset),
-                    limit=max(1, limit) if limit is not None else None,
-                    max_text_chars=max_text_chars,
-                    max_thinking_chars=max_thinking_chars,
-                    max_tool_output_chars=max_tool_output_chars,
-                    strip_reminders=strip_reminders,
-                    include_usage=include_usage,
-                    cfg=cfg,
-                )
+                    return _dumps(
+                        search_mod.not_found_payload(
+                            idx, agent, session_id, scanned, cfg=cfg
+                        )
+                    )
+                try:
+                    res = exporter.export_session(
+                        idx, str(row["agent"]), str(row["session_id"]),
+                        fmt=format,
+                        parts=parts,
+                        output_path=output_path,
+                        role=role, subagent=subagent, tools=_csv(tool), grep=grep,
+                        ts_from=ts_from, ts_to=ts_to,
+                        around_message_id=around_message_id,
+                        context=eff_ctx,
+                        start=start, end=end,
+                        tail=max(1, tail) if tail is not None else None,
+                        offset=max(0, offset),
+                        limit=max(1, limit) if limit is not None else None,
+                        max_text_chars=max_text_chars,
+                        max_thinking_chars=max_thinking_chars,
+                        max_tool_output_chars=max_tool_output_chars,
+                        strip_reminders=strip_reminders,
+                        include_usage=include_usage,
+                        cfg=cfg,
+                    )
+                except ArchiveOfflineError as exc:
+                    mount_id = exc.mount_id
+                    label = exc.label
+                    root_path = exc.root_path
+                    if mount_id and (not root_path or not label or label == mount_id):
+                        mrow = idx.get_archive_mount(mount_id)
+                        if mrow:
+                            if not root_path and mrow.get("root_path"):
+                                root_path = str(mrow["root_path"])
+                            if (not label or label == mount_id) and mrow.get("label"):
+                                label = str(mrow["label"])
+                    mount_desc = label or mount_id or "unknown"
+                    loc = f" at {root_path}" if root_path else ""
+                    return _dumps({
+                        "error": "archive_offline",
+                        "message": str(exc),
+                        "mount_id": mount_id,
+                        "label": label or mount_id,
+                        "root_path": root_path,
+                        "relpath": exc.relpath,
+                        "hint": (
+                            f"Archive mount '{mount_desc}' (mount_id={mount_id or 'unknown'}){loc} "
+                            "is offline. Reconnect/mount the archive volume and retry read_session."
+                        ),
+                    })
         except (ValueError, KeyError, OSError, sqlite3.Error) as exc:
             return json.dumps({"error": str(exc)})
         if res is None:
@@ -445,21 +485,24 @@ def build_mcp(cfg: Config | None = None) -> Any:
         return content
 
     @tool
-    def list_agents() -> str:
+    def list_agents(storage: Optional[StorageFilter] = None) -> str:
         """List agents present in the index with session/message counts."""
         try:
             with _open_idx() as idx:
-                return _dumps(search_mod.list_agents(idx))
-        except sqlite3.Error as exc:
+                return _dumps(search_mod.list_agents(idx, storage=storage))
+        except (ValueError, sqlite3.Error) as exc:
             return json.dumps({"error": str(exc)})
 
     @tool
-    def list_tools(agent: Optional[str] = None) -> str:
+    def list_tools(
+        agent: Optional[str] = None,
+        storage: Optional[StorageFilter] = None,
+    ) -> str:
         """List tool names (Bash/Read/Edit/...) appearing in the index."""
         try:
             with _open_idx() as idx:
-                return _dumps(search_mod.list_tools(idx, agent))
-        except sqlite3.Error as exc:
+                return _dumps(search_mod.list_tools(idx, agent, storage=storage))
+        except (ValueError, sqlite3.Error) as exc:
             return json.dumps({"error": str(exc)})
 
     @tool
@@ -468,13 +511,19 @@ def build_mcp(cfg: Config | None = None) -> Any:
         cwd: Optional[str] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        storage: Optional[StorageFilter] = None,
     ) -> str:
         """List distinct models recorded in the index with message/session counts and time span."""
         try:
             ts_from, ts_to = _dates(date_from, date_to)
             with _open_idx() as idx:
                 rows = search_mod.list_models(
-                    idx, agents=_csv(agent), cwd=cwd, ts_from=ts_from, ts_to=ts_to,
+                    idx,
+                    agents=_csv(agent),
+                    cwd=cwd,
+                    ts_from=ts_from,
+                    ts_to=ts_to,
+                    storage=storage,
                 )
         except (ValueError, sqlite3.Error) as exc:
             return json.dumps({"error": str(exc)})

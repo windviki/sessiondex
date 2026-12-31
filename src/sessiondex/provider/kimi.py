@@ -71,7 +71,18 @@ def _parse_events(
     current_model: dict[str, str] = dict(initial_models or {})
     open_steps: dict[tuple[str, str, str], MessageRecord] = {}
     step_offsets: dict[tuple[str, str, str], tuple[int, int]] = {}
+    step_end_usage: dict[int, tuple[int, int, int, int, int, int]] = {}
     sub_id = Path(path).parent.name if subagent else ""
+
+    def _usage_sig(u: UsageStats) -> tuple[int, int, int, int, int, int]:
+        return (
+            u.input_tokens,
+            u.fresh_input_tokens,
+            u.cache_read_tokens,
+            u.cache_write_tokens,
+            u.output_tokens,
+            u.reasoning_tokens,
+        )
 
     def _attach_usage(target: MessageRecord | None, usage: UsageStats | None) -> None:
         if target is None or usage is None:
@@ -177,11 +188,32 @@ def _parse_events(
                             open_rec.model = alias
             if rtype == "usage.record":
                 u_obj = rec.get("usage") if isinstance(rec.get("usage"), dict) else rec
-                u = parse_usage_dict(u_obj)
+                raw_cost = rec.get("costUSD")
+                if raw_cost is None:
+                    raw_cost = rec.get("cost_usd")
+                if raw_cost is None:
+                    raw_cost = rec.get("cost")
+                cost_val = (
+                    float(raw_cost)
+                    if isinstance(raw_cost, (int, float))
+                    and not isinstance(raw_cost, bool)
+                    and raw_cost > 0
+                    else None
+                )
+                u = parse_usage_dict(u_obj, cost_usd=cost_val)
                 if u is not None:
                     open_for_agent = [v for k, v in open_steps.items() if k[0] == agent_id]
-                    target = open_for_agent[-1] if open_for_agent else last_assistant.get(agent_id)
-                    _attach_usage(target, u)
+                    if open_for_agent:
+                        _attach_usage(open_for_agent[-1], u)
+                    else:
+                        target = last_assistant.get(agent_id)
+                        if target is not None:
+                            # Kimi emits identical usage on both `step.end` and the
+                            # immediately following `usage.record` (usageScope=turn);
+                            # skip the duplicate instead of double-counting it.
+                            prev_sig = step_end_usage.pop(id(target), None)
+                            if prev_sig is None or prev_sig != _usage_sig(u):
+                                _attach_usage(target, u)
             continue
 
         if rtype in ("agent.message.appended", "context.append_message"):
@@ -312,7 +344,10 @@ def _parse_events(
                     if record is not None:
                         record.model = model_name
                 if record is not None and record.usage is None and event.get("usage"):
-                    _attach_usage(record, parse_usage_dict(event.get("usage")))
+                    step_u = parse_usage_dict(event.get("usage"))
+                    if step_u is not None:
+                        _attach_usage(record, step_u)
+                        step_end_usage[id(record)] = _usage_sig(step_u)
                 if record is not None:
                     if record.text or record.reasoning or record.tools:
                         pending.append(record)
