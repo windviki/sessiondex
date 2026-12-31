@@ -6,6 +6,6 @@ It also supports opt-in dual-layer lossless ``.sdx`` archiving for old sessions,
 preserving unified search/read/export and verified Cloud-to-PC cold backup.
 """
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 AGENTS = ("claude", "zcode", "kimi", "dsh", "qoder", "opencode", "antigravity", "copilot")
