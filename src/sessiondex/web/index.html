@@ -202,6 +202,10 @@ button { cursor: pointer; }
 }
 .btn:hover { border-color: var(--line2); color: var(--fg); background: var(--panel3); }
 .btn.on, .btn.primary { border-color: rgba(90,162,255,.45); background: var(--acc-bg); color: var(--acc); }
+.btn.warn-soft { border-color: color-mix(in srgb, var(--warn) 48%, transparent); background: var(--warn-bg); color: var(--warn); }
+.btn.warn-soft:hover:not(:disabled) { filter: brightness(1.08); }
+.btn.danger { border-color: color-mix(in srgb, var(--err) 55%, transparent); background: color-mix(in srgb, var(--err) 15%, transparent); color: var(--err); font-weight: 600; }
+.btn.danger:hover:not(:disabled) { filter: brightness(1.1); }
 .btn.icon-only { width: 32px; padding: 0; justify-content: center; }
 .btn svg { width: 14px; height: 14px; flex-shrink: 0; }
 .btn .badge-num {
@@ -961,6 +965,22 @@ button { cursor: pointer; }
 .archive-notice-hint {
   margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line);
   font-size: 11.5px; color: var(--dim2);
+}
+.arch-opt-box {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 12px 13px; border-radius: 9px; background: var(--bg2);
+  border: 1px solid var(--line); margin-bottom: 12px;
+}
+.arch-chk-row {
+  display: flex; align-items: flex-start; gap: 9px; font-size: 12.5px;
+  color: var(--fg); cursor: pointer; line-height: 1.45;
+}
+.arch-chk-row input[type="checkbox"] { margin-top: 2px; accent-color: var(--acc); cursor: pointer; }
+.arch-chk-row.danger-chk input[type="checkbox"] { accent-color: var(--err); }
+.arch-chk-sub { display: block; font-size: 11.5px; color: var(--dim2); margin-top: 2px; }
+.arch-modal-foot {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line);
 }
 
 .art-toolbar {
@@ -2267,6 +2287,218 @@ button { cursor: pointer; }
     );
   }
 
+  // ---- Single-Session Archive & Optional Source Purge Modal ----
+  async function openArchiveSessionModal(agent, sid) {
+    openModal(
+      "Archive Session",
+      `<div class="center-msg" style="margin:24px auto"><span class="spinner"></span><p>Inspecting session tree &amp; active locks...</p></div>`,
+      { wide: true }
+    );
+    try {
+      const plan = await apiJson(
+        `./api/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(sid)}/archive-plan`
+      );
+      renderArchiveSessionModal(agent, sid, plan);
+    } catch (err) {
+      openModal(
+        "Archive Session",
+        `<div class="cfg-banner err">${esc(archiveErrorMessage(err))}</div>` +
+        `<div class="arch-modal-foot"><button class="btn" id="btnArcClose">Close</button></div>`
+      );
+      const closeBtn = $("btnArcClose");
+      if (closeBtn) closeBtn.addEventListener("click", closeModal);
+    }
+  }
+
+  function renderArchiveSessionModal(agent, sid, plan) {
+    if (plan.already_archived) {
+      openModal(
+        "Archive Session",
+        `<div class="cfg-banner ok">This session is already archived in <code>${esc(plan.archive_dir || "")}</code>.</div>` +
+        `<div class="arch-modal-foot">` +
+          `<button class="btn primary" id="btnArcReload">Refresh View</button>` +
+          `<button class="btn" id="btnArcClose">Close</button>` +
+        `</div>`
+      );
+      const relBtn = $("btnArcReload");
+      if (relBtn) relBtn.addEventListener("click", async () => { closeModal(); await openSession(agent, sid, { fromSearch: S.cameFromSearch }); });
+      const closeBtn = $("btnArcClose");
+      if (closeBtn) closeBtn.addEventListener("click", closeModal);
+      return;
+    }
+
+    const item = plan.item || {};
+    const defs = plan.defaults || {};
+    const treeCount = Number(item.tree_count || (item.session_ids && item.session_ids.length) || 1);
+    const subCount = Math.max(0, treeCount - 1);
+    const treeDesc = subCount > 0
+      ? `${treeCount} sessions (1 root + ${subCount} child/subagent${subCount === 1 ? "" : "s"})`
+      : "1 session";
+    const blocked = !plan.eligible && Boolean(plan.active_reason);
+
+    let extraOptsHtml = "";
+    if (agent === "antigravity") {
+      extraOptsHtml +=
+        `<label class="arch-chk-row">` +
+          `<input type="checkbox" id="arcOptAgyDb"${defs.include_antigravity_db ? " checked" : ""}>` +
+          `<span>Include Antigravity native SQLite <code>.db</code>` +
+            `<span class="arch-chk-sub">Larger bundle; only needed if you plan to restore back into <code>agy -r</code> later.</span>` +
+          `</span>` +
+        `</label>`;
+    } else if (agent === "opencode") {
+      extraOptsHtml +=
+        `<label class="arch-chk-row">` +
+          `<input type="checkbox" id="arcOptOcEvents"${defs.include_opencode_events ? " checked" : ""}>` +
+          `<span>Include OpenCode streaming <code>event</code> log` +
+            `<span class="arch-chk-sub">Adds intermediate streaming deltas (~67% of DB); final state is already 100% preserved without it.</span>` +
+          `</span>` +
+        `</label>`;
+    } else if (agent === "kimi") {
+      extraOptsHtml +=
+        `<label class="arch-chk-row">` +
+          `<input type="checkbox" id="arcOptKimiEvents"${defs.include_kimi_server_events ? " checked" : ""}>` +
+          `<span>Include Kimi <code>server/events</code> SSE replay log` +
+            `<span class="arch-chk-sub">Optional server replay journal; <code>wire.jsonl</code> already contains full session history.</span>` +
+          `</span>` +
+        `</label>`;
+    }
+
+    const sqliteWarnHtml = plan.is_sqlite_agent && plan.sqlite_note
+      ? `<div class="cfg-banner warn" id="arcSqliteNote" style="margin-bottom:10px">${esc(plan.sqlite_note)}</div>` +
+        `<div id="arcOnlineSqlWrap" class="hidden">` +
+          `<label class="arch-chk-row">` +
+            `<input type="checkbox" id="arcOptForceOnlineSqlite">` +
+            `<span>Allow online row delete without <code>VACUUM INTO</code> swap (<code>force_online_sqlite</code>)` +
+              `<span class="arch-chk-sub">Use only if the agent daemon is still running; disk space is reclaimed on the next offline VACUUM.</span>` +
+            `</span>` +
+          `</label>` +
+        `</div>`
+      : "";
+
+    const bodyHtml =
+      `<div id="arcStatusBanner">${
+        blocked
+          ? `<div class="cfg-banner warn" style="margin-bottom:12px"><b>Session currently active / locked:</b> ${esc(plan.active_reason)}</div>`
+          : ""
+      }</div>` +
+      `<div class="archive-kv">` +
+        `<div class="archive-kv-k">Agent</div><div class="archive-kv-v">${esc(agent)}</div>` +
+        `<div class="archive-kv-k">Title</div><div class="archive-kv-v" style="font-family:var(--sans)">${esc(item.title || item.root_session_id || sid)}</div>` +
+        `<div class="archive-kv-k">Root Session</div><div class="archive-kv-v">${esc(item.root_session_id || sid)}${item.is_child_lookup ? ' <span class="sub-tag">matched via child</span>' : ""}</div>` +
+        `<div class="archive-kv-k">Session Tree</div><div class="archive-kv-v" style="font-family:var(--sans)">${esc(treeDesc)}</div>` +
+        `<div class="archive-kv-k">Est. Source Size</div><div class="archive-kv-v">${esc(fmtBytes(item.estimated_bytes || 0))}</div>` +
+        `<div class="archive-kv-k">Archive Target</div><div class="archive-kv-v">${esc(plan.archive_dir || "")}</div>` +
+      `</div>` +
+      `<div class="arch-opt-box">` +
+        `<label class="arch-chk-row danger-chk">` +
+          `<input type="checkbox" id="arcPurgeChk"${blocked ? " disabled" : ""}>` +
+          `<span><b>Permanently delete source data from <code>${esc(agent)}</code> after SHA-256 verification</b>` +
+            `<span class="arch-chk-sub">Unchecked by default (archive only). When checked, live files / DB rows for this session tree are removed only after the <code>.sdx</code> bundle passes independent deep verification.</span>` +
+          `</span>` +
+        `</label>` +
+        `<div class="cfg-banner err hidden" id="arcPurgeWarn">` +
+          `Source data for <b>${esc(treeDesc)}</b> will be removed from <code>${esc(agent)}</code> after verification. The lossless <code>.sdx</code> archive remains searchable, viewable, and exportable in sessiondex.` +
+        `</div>` +
+        `${sqliteWarnHtml}` +
+        `${extraOptsHtml}` +
+      `</div>` +
+      `<div class="arch-modal-foot">` +
+        `<button class="btn" id="btnArcCancel">Cancel</button>` +
+        `${blocked ? `<button class="btn" id="btnArcRetry">Re-check Lock</button>` : ""}` +
+        `<button class="btn primary" id="btnArcConfirm"${blocked ? " disabled" : ""}>Archive Only (Keep Source)</button>` +
+      `</div>`;
+
+    openModal("Archive Session", bodyHtml, { wide: true });
+
+    const purgeChk = $("arcPurgeChk");
+    const purgeWarn = $("arcPurgeWarn");
+    const onlineSqlWrap = $("arcOnlineSqlWrap");
+    const confirmBtn = $("btnArcConfirm");
+    const cancelBtn = $("btnArcCancel");
+    const retryBtn = $("btnArcRetry");
+    const statusBanner = $("arcStatusBanner");
+
+    const syncPurgeUi = () => {
+      const on = Boolean(purgeChk && purgeChk.checked);
+      if (purgeWarn) purgeWarn.classList.toggle("hidden", !on);
+      if (onlineSqlWrap) onlineSqlWrap.classList.toggle("hidden", !on);
+      if (confirmBtn) {
+        confirmBtn.classList.toggle("danger", on);
+        confirmBtn.classList.toggle("primary", !on);
+        confirmBtn.textContent = on ? "Archive & Purge Source" : "Archive Only (Keep Source)";
+      }
+    };
+    if (purgeChk) purgeChk.addEventListener("change", syncPurgeUi);
+    if (cancelBtn) cancelBtn.addEventListener("click", closeModal);
+    if (retryBtn) retryBtn.addEventListener("click", () => openArchiveSessionModal(agent, sid));
+
+    if (confirmBtn && !blocked) {
+      confirmBtn.addEventListener("click", async () => {
+        const doPurge = Boolean(purgeChk && purgeChk.checked);
+        const reqBody = {
+          purge_source: doPurge,
+          force_online_sqlite: Boolean($("arcOptForceOnlineSqlite") && $("arcOptForceOnlineSqlite").checked),
+        };
+        if ($("arcOptAgyDb")) reqBody.include_antigravity_db = Boolean($("arcOptAgyDb").checked);
+        if ($("arcOptOcEvents")) reqBody.include_opencode_events = Boolean($("arcOptOcEvents").checked);
+        if ($("arcOptKimiEvents")) reqBody.include_kimi_server_events = Boolean($("arcOptKimiEvents").checked);
+
+        confirmBtn.disabled = true;
+        if (cancelBtn) cancelBtn.disabled = true;
+        if (purgeChk) purgeChk.disabled = true;
+        confirmBtn.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px"></span> ${doPurge ? "Archiving & purging..." : "Archiving..."}`;
+        if (statusBanner) statusBanner.innerHTML = "";
+
+        try {
+          const res = await apiJson(
+            `./api/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(sid)}/archive`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(reqBody),
+            }
+          );
+          const ratioStr = res.source_bytes > 0
+            ? `${fmtBytes(res.source_bytes)} -> ${fmtBytes(res.bundle_bytes)} (${res.saved_pct}% saved)`
+            : fmtBytes(res.bundle_bytes);
+          const skipped = Array.isArray(res.purge_skipped) ? res.purge_skipped : [];
+
+          closeModal();
+          try {
+            S.health = await apiJson("./api/health");
+            renderAgentChips();
+          } catch {}
+          await loadSidebar();
+          await openSession(agent, sid, { fromSearch: S.cameFromSearch });
+
+          if (doPurge && res.purged_count > 0) {
+            toast(`Archived & purged source: ${ratioStr}`, "ok");
+          } else if (doPurge && skipped.length > 0) {
+            const reason = skipped.map((s) => s.reason || JSON.stringify(s)).join("; ");
+            openModal(
+              "Archived (Source Purge Skipped)",
+              `<div class="cfg-banner warn" style="margin-bottom:12px">The lossless <code>.sdx</code> bundle was created and verified (${esc(ratioStr)}), but deleting the live source was skipped for safety:</div>` +
+              `<pre class="td-pre" style="margin-bottom:12px">${esc(reason)}</pre>` +
+              `<div class="arch-modal-foot"><button class="btn primary" id="btnArcSkipOk">OK</button></div>`
+            );
+            const okBtn = $("btnArcSkipOk");
+            if (okBtn) okBtn.addEventListener("click", closeModal);
+          } else {
+            toast(`Archived to .sdx: ${ratioStr} (live source kept)`, "ok");
+          }
+        } catch (err) {
+          confirmBtn.disabled = false;
+          if (cancelBtn) cancelBtn.disabled = false;
+          if (purgeChk) purgeChk.disabled = false;
+          syncPurgeUi();
+          if (statusBanner) {
+            statusBanner.innerHTML = `<div class="cfg-banner err" style="margin-bottom:12px">${esc(archiveErrorMessage(err))}</div>`;
+          }
+        }
+      });
+    }
+  }
+
   // ---- Archived Session Artifacts / Media Drawer ----
   async function openArtifactsDrawer(agent, sid) {
     openModal(
@@ -3226,6 +3458,7 @@ button { cursor: pointer; }
         `<span class="sess-id-code" title="${esc(data.session_id)}">${esc(data.session_id)}</span>` +
         `<button class="btn" id="btnCopySid" style="height:26px;font-size:11.5px">Copy ID</button>` +
         `<button class="btn" id="btnCopyCli" style="height:26px;font-size:11.5px" title="${esc(primaryCli)}">Copy ${primaryCliLbl} CLI</button>` +
+        `${!isArchived ? `<button class="btn warn-soft" id="btnArchiveSession" style="height:26px;font-size:11.5px" title="Archive this session tree into .sdx (optionally purge live source)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>Archive</button>` : ""}` +
         `${isArchived ? `<button class="btn" id="btnCopyRestoreCli" style="height:26px;font-size:11.5px" title="${esc(restoreCli)}">Copy Restore CLI</button>` : ""}` +
         `${isArchived && isArchiveOnline ? `<button class="btn primary" id="btnOpenArtifacts" style="height:26px;font-size:11.5px" title="Browse archived raw artifacts, media &amp; sidecars"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>Artifacts</button>` : ""}` +
       `</div>` +
@@ -3893,6 +4126,10 @@ button { cursor: pointer; }
       if (el.id === "btnCopyRestoreCli" && S.session) {
         const cmd = restoreCommandFor(S.session.agent, S.session.session_id);
         copyText(cmd, `Copied: ${cmd}`);
+        return;
+      }
+      if (el.closest("#btnArchiveSession") && S.session) {
+        await openArchiveSessionModal(S.session.agent, S.session.session_id);
         return;
       }
       if (el.closest("#btnOpenArtifacts") && S.session) {

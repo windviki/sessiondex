@@ -316,6 +316,10 @@ def test_web_ui_served_over_http_contains_archive_views(web_client: TestClient):
     assert "archive_offline" in html
     assert "session_relocated" in html
     assert "btnOpenArtifacts" in html
+    assert "btnArchiveSession" in html
+    assert "openArchiveSessionModal" in html
+    assert "/archive-plan" in html
+    assert "arcPurgeChk" in html
 
 
 def test_docs_reflect_schema_v6_archive_and_provider_fixes():

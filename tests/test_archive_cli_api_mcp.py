@@ -1125,3 +1125,173 @@ def test_rest_api_special_char_artifact_keys_and_live_archive_config(cfg, tmp_pa
     assert r_after.json()["config"]["include_antigravity_db"] is True
     assert r_after.json()["config"]["compression_level"] == 9
 
+
+def test_single_session_archive_api_and_cli_prefix(
+    cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """End-to-end single-session archive-plan, POST /archive (CSRF, archive-only,
+    purge-source, active-lock 409, already-archived 409), and CLI --session prefix."""
+    import orjson
+
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    cfg_file = tmp_path / "config.toml"
+    arch_dir = tmp_path / "archive"
+    test_cfg = dataclasses.replace(
+        cfg,
+        config_path=cfg_file,
+        archive_dir=arch_dir,
+    )
+    env_map = _env_for(test_cfg, fake_home=fake_home, config_file=cfg_file, archive_dir=arch_dir)
+    _apply_env(monkeypatch, env_map)
+
+    sid_keep = "1111aaaa-2222-3333-4444-555566667777"
+    sid_purge = "2222bbbb-3333-4444-5555-666677778888"
+    sid_cli = "3333cccc-4444-5555-6666-777788889999"
+    sid_active = "4444dddd-5555-6666-7777-888899990000"
+    old_mtime = time.time() - 7200
+
+    proj_dir = test_cfg.providers["claude"] / "projects" / "-work-demo"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    def _write_claude(sid: str, text: str, *, set_old: bool = True) -> Path:
+        p = proj_dir / f"{sid}.jsonl"
+        lines = [
+            orjson.dumps(
+                {
+                    "type": "user",
+                    "sessionId": sid,
+                    "cwd": "/work/demo",
+                    "timestamp": "2026-10-01T10:00:00Z",
+                    "message": {"role": "user", "content": f"Prompt for {text}"},
+                }
+            ),
+            orjson.dumps(
+                {
+                    "type": "assistant",
+                    "sessionId": sid,
+                    "cwd": "/work/demo",
+                    "timestamp": "2026-10-01T10:01:00Z",
+                    "message": {
+                        "role": "assistant",
+                        "model": "claude-sonnet-4",
+                        "content": [{"type": "text", "text": f"Answer for {text}"}],
+                    },
+                }
+            ),
+        ]
+        p.write_bytes(b"\n".join(lines) + b"\n")
+        if set_old:
+            os.utime(p, (old_mtime, old_mtime))
+        return p
+
+    f_keep = _write_claude(sid_keep, "keep-source-token")
+    f_purge = _write_claude(sid_purge, "purge-source-token")
+    f_cli = _write_claude(sid_cli, "cli-prefix-token")
+    f_active = _write_claude(sid_active, "active-recent-token", set_old=False)
+
+    idx = Index(test_cfg.index_path)
+    scan(idx, cfg=test_cfg)
+    idx.close()
+
+    client = TestClient(create_app(test_cfg))
+
+    # 1. GET archive-plan on eligible live session (accepts short prefix)
+    r_plan = client.get(f"/api/sessions/claude/{sid_keep[:8]}/archive-plan")
+    assert r_plan.status_code == 200, r_plan.text
+    plan_data = r_plan.json()
+    assert plan_data["agent"] == "claude"
+    assert plan_data["session_id"] == sid_keep
+    assert plan_data["already_archived"] is False
+    assert plan_data["eligible"] is True
+    assert plan_data["active_reason"] == ""
+    assert plan_data["item"]["root_session_id"] == sid_keep
+    assert plan_data["item"]["tree_count"] == 1
+    assert plan_data["is_sqlite_agent"] is False
+
+    # 2. Cross-origin POST /archive is rejected with 403
+    r_csrf = client.post(
+        f"/api/sessions/claude/{sid_keep}/archive",
+        headers={"Origin": "https://evil.example"},
+        json={"purge_source": False},
+    )
+    assert r_csrf.status_code == 403
+
+    # 3. Active/recent session returns eligible=False in plan and 409 session_active on POST
+    r_act_plan = client.get(f"/api/sessions/claude/{sid_active}/archive-plan")
+    assert r_act_plan.status_code == 200
+    assert r_act_plan.json()["eligible"] is False
+    assert r_act_plan.json()["active_reason"]
+    r_act_post = client.post(
+        f"/api/sessions/claude/{sid_active}/archive",
+        json={"purge_source": True},
+    )
+    assert r_act_post.status_code == 409
+    assert r_act_post.json()["error"] == "session_active"
+    assert f_active.is_file()
+
+    # 4. POST /archive with purge_source=False keeps live file & flips index to archived
+    r_keep = client.post(
+        f"/api/sessions/claude/{sid_keep}/archive",
+        json={"purge_source": False},
+    )
+    assert r_keep.status_code == 200, r_keep.text
+    keep_res = r_keep.json()
+    assert keep_res["ok"] is True
+    assert keep_res["purge_source"] is False
+    assert keep_res["purged_count"] == 0
+    assert keep_res["storage"] == "archive"
+    assert f_keep.is_file()
+
+    # Re-plan reports already_archived=True; re-POST returns 409 already_archived
+    r_keep_plan2 = client.get(f"/api/sessions/claude/{sid_keep}/archive-plan")
+    assert r_keep_plan2.status_code == 200
+    assert r_keep_plan2.json()["already_archived"] is True
+    r_keep_dup = client.post(
+        f"/api/sessions/claude/{sid_keep}/archive",
+        json={"purge_source": True},
+    )
+    assert r_keep_dup.status_code == 409
+    assert r_keep_dup.json()["error"] == "already_archived"
+
+    # 5. POST /archive with purge_source=True deletes live file & keeps full messages/artifacts readable
+    r_purge = client.post(
+        f"/api/sessions/claude/{sid_purge[:8]}/archive",
+        json={"purge_source": True},
+    )
+    assert r_purge.status_code == 200, r_purge.text
+    purge_res = r_purge.json()
+    assert purge_res["ok"] is True
+    assert purge_res["purged_count"] == 1
+    assert not f_purge.exists()
+
+    r_msgs = client.get(f"/api/sessions/claude/{sid_purge}/messages")
+    assert r_msgs.status_code == 200
+    assert r_msgs.json()["session"]["storage"] == "archive"
+    assert any("purge-source-token" in (m.get("text") or "") for m in r_msgs.json()["messages"])
+
+    r_arts = client.get(f"/api/sessions/claude/{sid_purge}/artifacts")
+    assert r_arts.status_code == 200
+    assert r_arts.json()["storage"] == "archive"
+    assert len(r_arts.json()["artifacts"]) >= 1
+
+    # 6. CLI `archive plan` & `archive run` support short session-id prefix without --agent
+    res_plan = runner.invoke(
+        cli_app, ["archive", "plan", "--session", sid_cli[:8], "--json"]
+    )
+    assert res_plan.exit_code == 0, res_plan.output
+    cli_plan = json.loads(res_plan.output)
+    assert len(cli_plan["items"]) == 1
+    assert cli_plan["items"][0]["root_session_id"] == sid_cli
+
+    res_run = runner.invoke(
+        cli_app,
+        ["archive", "run", "--session", sid_cli[:8], "--purge-source", "--yes", "--json"],
+    )
+    assert res_run.exit_code == 0, res_run.output
+    cli_run = json.loads(res_run.output)
+    assert cli_run["archived_count"] == 1
+    assert cli_run["purged_count"] == 1
+    assert not f_cli.exists()
+
+

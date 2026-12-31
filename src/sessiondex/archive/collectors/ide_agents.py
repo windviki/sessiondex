@@ -258,7 +258,24 @@ class AntigravityArchiver(AgentArchiver):
                     pass
         return total
 
+    def discover_trees_for(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        session_ids: set[str] | None = None,
+    ) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=session_ids)
+
     def discover_trees(self, cfg: Config, options: ArchiveOptions) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=None)
+
+    def _discover_trees_impl(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        *,
+        session_ids: set[str] | None = None,
+    ) -> list[ArchivePlanItem]:
         roots = self._roots(cfg)
         if not roots:
             return []
@@ -383,47 +400,6 @@ class AntigravityArchiver(AgentArchiver):
             if any_summaries_db and not sl["db_files"] and sl["summary"] is None:
                 continue
 
-            # Extract timestamps from authoritative transcript if missing
-            auth_tr: Path | None = None
-            best_tr_mt = -1
-            for bdir in sl["brain_dirs"]:
-                logs = bdir / ".system_generated" / "logs"
-                for name in ("transcript_full.jsonl", "transcript.jsonl"):
-                    cand = logs / name
-                    if cand.is_file():
-                        try:
-                            mt = cand.stat().st_mtime_ns
-                        except OSError:
-                            mt = 0
-                        if mt > best_tr_mt:
-                            best_tr_mt = mt
-                            auth_tr = cand
-                        break
-            sl["auth_transcript"] = auth_tr
-            if auth_tr is not None:
-                try:
-                    with open(auth_tr, "rb") as fh:
-                        first_ln = fh.readline()
-                    if first_ln:
-                        rec0 = orjson.loads(first_ln.removeprefix(b"\xef\xbb\xbf"))
-                        if isinstance(rec0, dict):
-                            ts0 = parse_iso_ms(rec0.get("created_at"))
-                            if ts0:
-                                sl["first_ts"] = ts0
-                    mt_ms = int(auth_tr.stat().st_mtime * 1000)
-                    if not sl["first_ts"]:
-                        sl["first_ts"] = mt_ms
-                    if mt_ms > sl["last_ts"]:
-                        sl["last_ts"] = mt_ms
-                except (OSError, orjson.JSONDecodeError):
-                    pass
-            if not sl["last_ts"] and sl["db_files"]:
-                mt_ns = max_mtime_ns(sl["db_files"])
-                if mt_ns:
-                    sl["last_ts"] = mt_ns // 1_000_000
-                    sl["first_ts"] = sl["first_ts"] or sl["last_ts"]
-            if not sl["first_ts"]:
-                sl["first_ts"] = sl["last_ts"]
             live_convs[cid] = sl
 
         # Build parent -> children graph (BFS over parent_conversation_id)
@@ -436,8 +412,9 @@ class AntigravityArchiver(AgentArchiver):
                 child_set.add(cid)
 
         root_ids = [cid for cid in sorted(live_convs) if cid not in child_set]
-        items: list[ArchivePlanItem] = []
 
+        # Resolve tree membership first so single-session lookups skip I/O on unrelated trees
+        selected_trees: list[tuple[str, list[str]]] = []
         for root_id in root_ids:
             tree_ids: list[str] = []
             queue = [root_id]
@@ -451,6 +428,59 @@ class AntigravityArchiver(AgentArchiver):
                 for ch in sorted(children_map.get(cur, ())):
                     if ch not in seen:
                         queue.append(ch)
+            if session_ids is not None:
+                if root_id not in session_ids and not any(cid in session_ids for cid in tree_ids):
+                    continue
+            selected_trees.append((root_id, tree_ids))
+
+        # Populate transcript metadata only for conversations inside selected trees
+        for _root_id, tree_ids in selected_trees:
+            for cid in tree_ids:
+                sl = live_convs[cid]
+                auth_tr: Path | None = None
+                best_tr_mt = -1
+                for bdir in sl["brain_dirs"]:
+                    logs = bdir / ".system_generated" / "logs"
+                    for name in ("transcript_full.jsonl", "transcript.jsonl"):
+                        cand = logs / name
+                        if cand.is_file():
+                            try:
+                                mt = cand.stat().st_mtime_ns
+                            except OSError:
+                                mt = 0
+                            if mt > best_tr_mt:
+                                best_tr_mt = mt
+                                auth_tr = cand
+                            break
+                sl["auth_transcript"] = auth_tr
+                if auth_tr is not None:
+                    try:
+                        with open(auth_tr, "rb") as fh:
+                            first_ln = fh.readline()
+                        if first_ln:
+                            rec0 = orjson.loads(first_ln.removeprefix(b"\xef\xbb\xbf"))
+                            if isinstance(rec0, dict):
+                                ts0 = parse_iso_ms(rec0.get("created_at"))
+                                if ts0:
+                                    sl["first_ts"] = ts0
+                        mt_ms = int(auth_tr.stat().st_mtime * 1000)
+                        if not sl["first_ts"]:
+                            sl["first_ts"] = mt_ms
+                        if mt_ms > sl["last_ts"]:
+                            sl["last_ts"] = mt_ms
+                    except (OSError, orjson.JSONDecodeError):
+                        pass
+                if not sl["last_ts"] and sl["db_files"]:
+                    mt_ns = max_mtime_ns(sl["db_files"])
+                    if mt_ns:
+                        sl["last_ts"] = mt_ns // 1_000_000
+                        sl["first_ts"] = sl["first_ts"] or sl["last_ts"]
+                if not sl["first_ts"]:
+                    sl["first_ts"] = sl["last_ts"]
+
+        items: list[ArchivePlanItem] = []
+
+        for root_id, tree_ids in selected_trees:
 
             rsl = live_convs[root_id]
             orphan_sub = bool(rsl["parent_id"]) and rsl["parent_id"] not in live_convs
@@ -1393,7 +1423,24 @@ class CopilotArchiver(AgentArchiver):
                     return f"copilot CLI ide lock present: {lf.name}"
         return ""
 
+    def discover_trees_for(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        session_ids: set[str] | None = None,
+    ) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=session_ids)
+
     def discover_trees(self, cfg: Config, options: ArchiveOptions) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=None)
+
+    def _discover_trees_impl(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        *,
+        session_ids: set[str] | None = None,
+    ) -> list[ArchivePlanItem]:
         items: list[ArchivePlanItem] = []
         provider = CopilotProvider(cfg.provider_path("copilot"))
 

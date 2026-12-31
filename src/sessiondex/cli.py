@@ -1843,6 +1843,50 @@ def archive_status_cmd(
     )
 
 
+def _resolve_archive_session_filters(
+    cfg: Config,
+    agents: list[str] | None,
+    sessions: list[str] | None,
+) -> tuple[list[str] | None, list[str] | None]:
+    """Expand unambiguous short session-id prefixes via ``index.sqlite`` when available.
+
+    When ``--agent`` is omitted and every ``--session`` resolves cleanly in the
+    index, narrows ``agents`` to only those resolved agents so single-session
+    ``archive plan`` / ``archive run`` runs in milliseconds.
+    """
+    if not sessions:
+        return agents, sessions
+    if not cfg.index_path.exists():
+        return agents, sessions
+
+    idx: Index | None = None
+    try:
+        idx = Index(cfg.index_path)
+        hint_agent = agents[0] if (agents and len(agents) == 1) else None
+        resolved_ids: list[str] = []
+        resolved_agents: list[str] = []
+        all_resolved = True
+        for raw_sid in sessions:
+            row = idx.resolve_session(hint_agent, raw_sid)
+            if row is not None:
+                resolved_ids.append(str(row["session_id"]))
+                ag = str(row["agent"])
+                if ag not in resolved_agents:
+                    resolved_agents.append(ag)
+            else:
+                resolved_ids.append(raw_sid)
+                all_resolved = False
+        eff_agents = agents if agents else (resolved_agents if (all_resolved and resolved_agents) else None)
+        return eff_agents, resolved_ids
+    except ValueError:
+        raise
+    except Exception:  # noqa: BLE001 - fall back to raw IDs if index unreadable
+        return agents, sessions
+    finally:
+        if idx is not None:
+            idx.close()
+
+
 @archive_app.command("plan")
 def archive_plan_cmd(
     agent: Optional[list[str]] = typer.Option(
@@ -1897,13 +1941,16 @@ def archive_plan_cmd(
             include_kimi_server_events=include_kimi_server_events,
             active_grace_seconds=active_grace,
         )
+        eff_agents, eff_sessions = _resolve_archive_session_filters(
+            cfg, _split_csv(agent), _split_csv(session)
+        )
         plan = plan_archive(
             cfg,
-            agents=_split_csv(agent),
+            agents=eff_agents,
             older_than_days=older_days,
             before_ts=before_ts,
             cwd_glob=cwd,
-            session_ids=_split_csv(session),
+            session_ids=eff_sessions,
             native_archived_only=native_archived,
             min_bytes=min_bytes,
             options=opts,
@@ -2058,13 +2105,16 @@ def archive_run_cmd(
             active_grace_seconds=active_grace,
             force_online_sqlite=force_online_sqlite,
         )
+        eff_agents, eff_sessions = _resolve_archive_session_filters(
+            cfg, _split_csv(agent), _split_csv(session)
+        )
         plan = plan_archive(
             cfg,
-            agents=_split_csv(agent),
+            agents=eff_agents,
             older_than_days=older_days,
             before_ts=before_ts,
             cwd_glob=cwd,
-            session_ids=_split_csv(session),
+            session_ids=eff_sessions,
             native_archived_only=native_archived,
             min_bytes=min_bytes,
             options=opts,

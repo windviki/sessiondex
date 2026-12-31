@@ -378,7 +378,24 @@ class ZcodeArchiver(AgentArchiver):
             pass
         return archived
 
+    def discover_trees_for(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        session_ids: set[str] | None = None,
+    ) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=session_ids)
+
     def discover_trees(self, cfg: Config, options: ArchiveOptions) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=None)
+
+    def _discover_trees_impl(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        *,
+        session_ids: set[str] | None = None,
+    ) -> list[ArchivePlanItem]:
         db_path = self._db_path(cfg)
         if db_path is None:
             return []
@@ -463,47 +480,84 @@ class ZcodeArchiver(AgentArchiver):
                         children_map[p_id].add(c_id)
                         owned_child_set.add(c_id)
 
-            # Compute per-session DB payload size estimate
+            # Resolve owned trees first so single-session lookups avoid full-table size scans
+            roots = [sid for sid in sorted(sessions) if sid not in owned_child_set]
+            selected_trees: list[tuple[str, list[str]]] = []
+            target_sids: set[str] = set()
+            for root_id in roots:
+                tree_ids: list[str] = []
+                queue = [root_id]
+                seen: set[str] = set()
+                while queue:
+                    cur = queue.pop(0)
+                    if cur in seen:
+                        continue
+                    seen.add(cur)
+                    tree_ids.append(cur)
+                    for ch in sorted(children_map.get(cur, ())):
+                        if ch not in seen:
+                            queue.append(ch)
+                if session_ids is not None:
+                    if root_id not in session_ids and not any(sid in session_ids for sid in tree_ids):
+                        continue
+                selected_trees.append((root_id, tree_ids))
+                target_sids.update(tree_ids)
+
+            if not selected_trees:
+                return []
+
+            # Compute per-session DB payload size estimate (scoped to target_sids when filtered)
             db_bytes_by_sid: dict[str, int] = {}
-            if sqlite_table_exists(conn, "message"):
-                for mr in conn.execute(
-                    "SELECT session_id, COALESCE(SUM(LENGTH(data)), 0) FROM message GROUP BY session_id"
-                ).fetchall():
-                    if mr[0]:
-                        db_bytes_by_sid[str(mr[0])] = db_bytes_by_sid.get(str(mr[0]), 0) + int(mr[1] or 0)
-            if sqlite_table_exists(conn, "part"):
-                pcols = set(sqlite_table_columns(conn, "part"))
-                if "session_id" in pcols:
-                    q = "SELECT session_id, COALESCE(SUM(LENGTH(data)), 0) FROM part GROUP BY session_id"
-                else:
-                    q = (
-                        "SELECT m.session_id, COALESCE(SUM(LENGTH(p.data)), 0) "
-                        "FROM part p JOIN message m ON p.message_id = m.id GROUP BY m.session_id"
-                    )
-                for pr in conn.execute(q).fetchall():
-                    if pr[0]:
-                        db_bytes_by_sid[str(pr[0])] = db_bytes_by_sid.get(str(pr[0]), 0) + int(pr[1] or 0)
+            if session_ids is not None:
+                target_list = sorted(target_sids)
+                for i in range(0, len(target_list), 400):
+                    chunk = target_list[i : i + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    if sqlite_table_exists(conn, "message"):
+                        for mr in conn.execute(
+                            f"SELECT session_id, COALESCE(SUM(LENGTH(data)), 0) FROM message WHERE session_id IN ({ph}) GROUP BY session_id",
+                            chunk,
+                        ).fetchall():
+                            if mr[0]:
+                                db_bytes_by_sid[str(mr[0])] = db_bytes_by_sid.get(str(mr[0]), 0) + int(mr[1] or 0)
+                    if sqlite_table_exists(conn, "part"):
+                        pcols = set(sqlite_table_columns(conn, "part"))
+                        if "session_id" in pcols:
+                            q = f"SELECT session_id, COALESCE(SUM(LENGTH(data)), 0) FROM part WHERE session_id IN ({ph}) GROUP BY session_id"
+                        else:
+                            q = (
+                                "SELECT m.session_id, COALESCE(SUM(LENGTH(p.data)), 0) "
+                                f"FROM part p JOIN message m ON p.message_id = m.id WHERE m.session_id IN ({ph}) GROUP BY m.session_id"
+                            )
+                        for pr in conn.execute(q, chunk).fetchall():
+                            if pr[0]:
+                                db_bytes_by_sid[str(pr[0])] = db_bytes_by_sid.get(str(pr[0]), 0) + int(pr[1] or 0)
+            else:
+                if sqlite_table_exists(conn, "message"):
+                    for mr in conn.execute(
+                        "SELECT session_id, COALESCE(SUM(LENGTH(data)), 0) FROM message GROUP BY session_id"
+                    ).fetchall():
+                        if mr[0]:
+                            db_bytes_by_sid[str(mr[0])] = db_bytes_by_sid.get(str(mr[0]), 0) + int(mr[1] or 0)
+                if sqlite_table_exists(conn, "part"):
+                    pcols = set(sqlite_table_columns(conn, "part"))
+                    if "session_id" in pcols:
+                        q = "SELECT session_id, COALESCE(SUM(LENGTH(data)), 0) FROM part GROUP BY session_id"
+                    else:
+                        q = (
+                            "SELECT m.session_id, COALESCE(SUM(LENGTH(p.data)), 0) "
+                            "FROM part p JOIN message m ON p.message_id = m.id GROUP BY m.session_id"
+                        )
+                    for pr in conn.execute(q).fetchall():
+                        if pr[0]:
+                            db_bytes_by_sid[str(pr[0])] = db_bytes_by_sid.get(str(pr[0]), 0) + int(pr[1] or 0)
         finally:
             conn.close()
 
         db_fps = _db_fingerprints_no_shm(db_path)
-        roots = [sid for sid in sorted(sessions) if sid not in owned_child_set]
         items: list[ArchivePlanItem] = []
 
-        for root_id in roots:
-            # BFS over owned descendants
-            tree_ids: list[str] = []
-            queue = [root_id]
-            seen: set[str] = set()
-            while queue:
-                cur = queue.pop(0)
-                if cur in seen:
-                    continue
-                seen.add(cur)
-                tree_ids.append(cur)
-                for ch in sorted(children_map.get(cur, ())):
-                    if ch not in seen:
-                        queue.append(ch)
+        for root_id, tree_ids in selected_trees:
 
             rinfo = sessions[root_id]
             orphan_sub = (
@@ -1429,7 +1483,24 @@ class OpencodeArchiver(AgentArchiver):
                     out.append(cand)
         return out
 
+    def discover_trees_for(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        session_ids: set[str] | None = None,
+    ) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=session_ids)
+
     def discover_trees(self, cfg: Config, options: ArchiveOptions) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=None)
+
+    def _discover_trees_impl(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        *,
+        session_ids: set[str] | None = None,
+    ) -> list[ArchivePlanItem]:
         db_path = self._db_path(cfg)
         if db_path is None:
             return []

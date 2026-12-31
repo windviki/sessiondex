@@ -331,6 +331,41 @@ HTML, SVG, or binary payloads as `attachment` to prevent script execution.
 Returns `503` (`archive_offline`), `410` (`session_relocated`), or `404` when
 the session or artifact key is missing.
 
+## GET /api/sessions/{agent}/{session_id}/archive-plan
+
+Read-only preview for archiving a single live session (and its owned subagent
+tree). Accepts exact IDs or unambiguous prefixes, plus optional query overrides
+`include_antigravity_db`, `include_opencode_events`,
+`include_kimi_server_events`, and `active_grace` (default `300` s).
+
+Returns `{agent, session_id, already_archived, eligible, active_reason, item{root_session_id, session_ids, tree_count, is_child_lookup, title, cwd, estimated_bytes, …}, archive_dir, defaults, is_sqlite_agent, sqlite_note}`.
+
+## POST /api/sessions/{agent}/{session_id}/archive
+
+Archive a single live session tree into `.sdx` (and optionally purge verified
+live sources). Protected by same-origin/loopback CSRF checks (`403` on
+cross-origin) and optional `Authorization: Bearer` token.
+
+Body (JSON, all fields optional):
+
+```json
+{
+  "purge_source": false,
+  "include_antigravity_db": false,
+  "include_opencode_events": false,
+  "include_kimi_server_events": false,
+  "force_online_sqlite": false,
+  "active_grace": 300
+}
+```
+
+Executes atomic `.sdx` write → independent deep SHA-256 verification →
+(when `purge_source: true`) active-lock re-check and source removal → immediate
+index refresh. Returns `{ok, agent, session_id, root_session_id, tree_count, batch_id, archive_id, relpath, source_bytes, bundle_bytes, saved_bytes, saved_pct, purge_source, purged_count, purge_skipped, storage: "archive"}`.
+Returns `409` with `error: "session_active"` if active/locked, `409` with
+`error: "already_archived"` if already archived, or `409` if a scan/archive job
+is already in flight.
+
 ## GET /api/messages/{msg_id}/raw
 
 Read the complete original record for an indexed message id directly from its

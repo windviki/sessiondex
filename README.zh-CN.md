@@ -230,10 +230,11 @@ sessiondex archive clean-caches --apply          # 显式清理 `plan` 提示的
 - **Web 检索页** —— `sessiondex web` / `sessiondex serve` 在 `http://127.0.0.1:8765/`
   托管内置单页应用（可在 `config.toml` 设置 `[web] enabled = false`、环境变量
   `SESSIONDEX_WEB=0` 或 `--no-web` 关闭）。覆盖全部 8 个 agent，支持项目分组、
-  `All`/`Live`/`Archived` 存储层级筛选、`ARCHIVED`/`OFFLINE` 徽标、归档产物与媒体
-  预览抽屉、离线挂载（503）与搬迁存根（410）友好提示、多条件检索、命中跳转高亮、
-  轮次大纲、Edit Diff、会话/子 agent 级 Token/缓存命中/Fresh/大额缓存失效/原生费用统计、
-  活跃热力图与高频词云、可视化设置弹窗（`,`，含实时 Archive Mounts 在线状态表）、一键导出。
+  `All`/`Live`/`Archived` 存储层级筛选、`ARCHIVED`/`OFFLINE` 徽标、活会话页一键
+  **Archive** 快捷归档（含会话树预览、活跃锁检测与可选“验签后删源”二次确认弹窗）、
+  归档产物与媒体预览抽屉、离线挂载（503）与搬迁存根（410）友好提示、多条件检索、
+  命中跳转高亮、轮次大纲、Edit Diff、会话/子 agent 级 Token/缓存命中/Fresh/大额缓存失效/
+  原生费用统计、活跃热力图与高频词云、可视化设置弹窗（`,`，含实时 Archive Mounts 在线状态表）、一键导出。
 - **CLI** —— `scan`（支持 `--prune`、`--archive-only` 与单 agent `--full --agent X`）/ `search` /
   `sessions`（支持 `--storage` 与 `--order tokens|misses|cost`）/ `stats`（会话级与子 agent 级 Token/缓存/失效/费用明细）/
   `models` / `show` / `export`（Markdown/Text/Outline/HTML/JSON 均含元信息统计）/ `status` / `agents` / `tools` /

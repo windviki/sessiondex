@@ -1039,6 +1039,15 @@ class AgentArchiver(abc.ABC):
     def discover_trees(self, cfg: Config, options: ArchiveOptions) -> list[ArchivePlanItem]:
         """Discover all root session trees for this agent on disk."""
 
+    def discover_trees_for(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        session_ids: set[str] | None = None,
+    ) -> list[ArchivePlanItem]:
+        """Discover root session trees, optionally narrowed to *session_ids* for speed."""
+        return self.discover_trees(cfg, options)
+
     @abc.abstractmethod
     def check_active(self, item: ArchivePlanItem, cfg: Config, options: ArchiveOptions) -> str:
         """Return a non-empty reason string if *item* is active/locked, else ``""``."""
@@ -1149,6 +1158,7 @@ def plan_archive(
     session_ids: Sequence[str] | None = None,
     native_archived_only: bool = False,
     min_bytes: int = 0,
+    include_caches: bool = True,
     options: ArchiveOptions | None = None,
 ) -> ArchivePlan:
     """Discover eligible session trees, filter, apply active-session guards, and scan caches."""
@@ -1169,7 +1179,7 @@ def plan_archive(
     advisories: list[CacheAdvisory] = []
 
     for archiver in archivers:
-        discovered = archiver.discover_trees(cfg, opts)
+        discovered = archiver.discover_trees_for(cfg, opts, wanted_ids)
         archiver.begin_plan_batch(cfg, opts)
         try:
             for item in discovered:
@@ -1200,7 +1210,8 @@ def plan_archive(
         finally:
             archiver.end_plan_batch()
 
-        advisories.extend(archiver.scan_caches(cfg))
+        if include_caches:
+            advisories.extend(archiver.scan_caches(cfg))
 
     return ArchivePlan(
         items=eligible,
@@ -1541,7 +1552,15 @@ def purge_sources_for_batch(
 
     for agent, agent_entries in by_agent.items():
         archiver = get_archiver(agent)
-        live_items = {it.root_session_id: it for it in archiver.discover_trees(cfg, opts)}
+        wanted_roots = {
+            str(e.get("root_session_id") or "")
+            for e in agent_entries
+            if e.get("root_session_id")
+        }
+        live_items = {
+            it.root_session_id: it
+            for it in archiver.discover_trees_for(cfg, opts, wanted_roots or None)
+        }
         ready_items: list[ArchivePlanItem] = []
         entry_by_root: dict[str, dict[str, Any]] = {}
 

@@ -247,10 +247,12 @@ during archiving. See the full specification and benchmark study in
   by `sessiondex web` or `sessiondex serve` (opt-out via `[web] enabled = false`
   in `config.toml`, `SESSIONDEX_WEB=0`, or `--no-web`). Supports all 8 agents,
   workspace grouping, `All`/`Live`/`Archived` storage filtering, `ARCHIVED` &
-  `OFFLINE` badges, archived raw artifacts/media preview drawer, graceful offline
-  (503) & relocated (410) notices, combinable filters, jump-to-match highlighting,
-  turn outline, edit diffs, raw record inspection, insights heatmap/keyword cloud,
-  Settings modal (`,`) with live Archive Mounts table, and direct export.
+  `OFFLINE` badges, one-click single-session **Archive** (with tree preview &
+  optional verified source-purge confirmation modal), archived raw
+  artifacts/media preview drawer, graceful offline (503) & relocated (410)
+  notices, combinable filters, jump-to-match highlighting, turn outline, edit
+  diffs, raw record inspection, insights heatmap/keyword cloud, Settings modal
+  (`,`) with live Archive Mounts table, and direct export.
 - **CLI** — `scan` (`--archive-only`) / `search` / `sessions` / `stats` /
   `models` / `show` / `export` / `status` / `agents` / `tools` (with `--storage`) /
   `archive` (`status`/`plan`/`run`/`verify`/`purge-source`/`pack-transfer`/

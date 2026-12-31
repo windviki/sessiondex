@@ -1,9 +1,10 @@
 """Local REST API & optional embedded Web UI over the sessiondex index.
 
-All endpoints are read-only against agent storage; POST /api/scan only
-updates the sessiondex index. Bind to 127.0.0.1 by default. Set
-SESSIONDEX_TOKEN (or ``[server] token`` in config.toml) to require
-``Authorization: Bearer <token>``.
+Most endpoints are read-only against agent storage; explicit opt-in write
+endpoints (``POST /api/sessions/{agent}/{session_id}/archive``, ``PUT /api/config``,
+``POST /api/scan``) are protected by same-origin/loopback CSRF checks and
+optional ``SESSIONDEX_TOKEN`` Bearer authentication. Bind to 127.0.0.1 by
+default.
 
 The embedded Web UI is served at ``/`` unless disabled via ``[web] enabled = false``
 in ``config.toml``, ``SESSIONDEX_WEB=0``, or ``sessiondex serve --no-web``.
@@ -25,6 +26,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from . import __version__, exporter, reader, search as search_mod, service
 from .archive import ArchiveError, ArchiveOfflineError, ArchiveProvider
+from .archive.collectors import ArchiveOptions, plan_archive, run_archive
 from .config import (
     Config,
     default_config_path,
@@ -1123,6 +1125,310 @@ def create_app(cfg: Config | None = None, start_background_scan: bool = False) -
             ),
         }
         return Response(content=data, media_type=mime, headers=headers)
+
+    def _build_api_archive_options(
+        *,
+        include_antigravity_db: Optional[bool] = None,
+        include_opencode_events: Optional[bool] = None,
+        include_kimi_server_events: Optional[bool] = None,
+        active_grace: int = 300,
+        force_online_sqlite: bool = False,
+    ) -> ArchiveOptions:
+        return ArchiveOptions(
+            include_antigravity_db=(
+                bool(include_antigravity_db)
+                if include_antigravity_db is not None
+                else bool(live["archive_include_antigravity_db"])
+            ),
+            include_opencode_events=(
+                bool(include_opencode_events)
+                if include_opencode_events is not None
+                else bool(live["archive_include_opencode_events"])
+            ),
+            include_kimi_server_events=(
+                bool(include_kimi_server_events)
+                if include_kimi_server_events is not None
+                else bool(live["archive_include_kimi_server_events"])
+            ),
+            compression_level=int(live["archive_compression_level"]),
+            frame_target_kb=int(live["archive_frame_target_kb"]),
+            active_grace_seconds=max(0, int(active_grace)),
+            force_online_sqlite=bool(force_online_sqlite),
+        )
+
+    @app.get("/api/sessions/{agent}/{session_id}/archive-plan")
+    def session_archive_plan(
+        agent: str,
+        session_id: str,
+        include_antigravity_db: Optional[bool] = Query(None),
+        include_opencode_events: Optional[bool] = Query(None),
+        include_kimi_server_events: Optional[bool] = Query(None),
+        active_grace: int = Query(300, ge=0),
+    ) -> Any:
+        """Read-only preview for archiving a single session (and its owned tree)."""
+        try:
+            with _dedicated_idx() as req_idx:
+                row = req_idx.resolve_session(agent, session_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if row is None:
+            return _not_found_or_relocated(cfg, agent, session_id)
+
+        resolved_agent = str(row["agent"])
+        resolved_sid = str(row["session_id"])
+        defaults = {
+            "include_antigravity_db": bool(live["archive_include_antigravity_db"]),
+            "include_opencode_events": bool(live["archive_include_opencode_events"]),
+            "include_kimi_server_events": bool(live["archive_include_kimi_server_events"]),
+            "compression_level": int(live["archive_compression_level"]),
+            "frame_target_kb": int(live["archive_frame_target_kb"]),
+        }
+        is_sqlite = resolved_agent in ("zcode", "opencode")
+        sqlite_note = (
+            "SQLite-backed agent: purging live rows requires the agent process to be stopped "
+            "for full disk reclamation (VACUUM INTO). If the agent is running, you can archive "
+            "without purging or opt in to online row delete (deferred compaction)."
+            if is_sqlite
+            else ""
+        )
+
+        if str(row.get("storage") or "live") == "archive":
+            return {
+                "agent": resolved_agent,
+                "session_id": resolved_sid,
+                "already_archived": True,
+                "eligible": False,
+                "active_reason": "",
+                "item": None,
+                "archive_dir": str(cfg.effective_archive_dir()),
+                "defaults": defaults,
+                "is_sqlite_agent": is_sqlite,
+                "sqlite_note": sqlite_note,
+            }
+
+        opts = _build_api_archive_options(
+            include_antigravity_db=include_antigravity_db,
+            include_opencode_events=include_opencode_events,
+            include_kimi_server_events=include_kimi_server_events,
+            active_grace=active_grace,
+        )
+        try:
+            plan = plan_archive(
+                cfg,
+                agents=[resolved_agent],
+                session_ids=[resolved_sid],
+                include_caches=False,
+                options=opts,
+            )
+        except (ValueError, KeyError, ArchiveError) as exc:
+            raise HTTPException(422, str(exc)) from None
+
+        if plan.skipped_active:
+            it = plan.skipped_active[0]
+            return {
+                "agent": resolved_agent,
+                "session_id": resolved_sid,
+                "already_archived": False,
+                "eligible": False,
+                "active_reason": it.active_reason,
+                "item": {
+                    **it.to_dict(),
+                    "tree_count": len(it.session_ids),
+                    "is_child_lookup": resolved_sid != it.root_session_id,
+                },
+                "archive_dir": str(cfg.effective_archive_dir()),
+                "defaults": defaults,
+                "is_sqlite_agent": is_sqlite,
+                "sqlite_note": sqlite_note,
+            }
+        if not plan.items:
+            raise HTTPException(
+                404,
+                f"live source files for {resolved_agent}/{resolved_sid} were not found on disk",
+            )
+        it = plan.items[0]
+        return {
+            "agent": resolved_agent,
+            "session_id": resolved_sid,
+            "already_archived": False,
+            "eligible": True,
+            "active_reason": "",
+            "item": {
+                **it.to_dict(),
+                "tree_count": len(it.session_ids),
+                "is_child_lookup": resolved_sid != it.root_session_id,
+            },
+            "archive_dir": str(cfg.effective_archive_dir()),
+            "defaults": defaults,
+            "is_sqlite_agent": is_sqlite,
+            "sqlite_note": sqlite_note,
+        }
+
+    @app.post("/api/sessions/{agent}/{session_id}/archive")
+    def archive_single_session(
+        request: Request,
+        agent: str,
+        session_id: str,
+        body: Optional[dict] = None,
+    ) -> Any:
+        """Archive a single live session tree into `.sdx`, optionally purging verified live sources."""
+        if not _valid_origin(request):
+            raise HTTPException(403, "cross-origin request rejected")
+        if body is not None and not isinstance(body, dict):
+            raise HTTPException(422, "body must be a JSON object")
+        payload = body or {}
+
+        purge_source = bool(payload.get("purge_source", False))
+        force_online_sqlite = bool(payload.get("force_online_sqlite", False))
+        raw_grace = payload.get("active_grace", 300)
+        try:
+            active_grace = max(0, int(raw_grace))
+        except (TypeError, ValueError):
+            raise HTTPException(422, "active_grace must be a non-negative integer") from None
+
+        def _opt_bool(key: str) -> Optional[bool]:
+            val = payload.get(key)
+            if val is None:
+                return None
+            if isinstance(val, bool):
+                return val
+            raise HTTPException(422, f"{key} must be a boolean")
+
+        opts = _build_api_archive_options(
+            include_antigravity_db=_opt_bool("include_antigravity_db"),
+            include_opencode_events=_opt_bool("include_opencode_events"),
+            include_kimi_server_events=_opt_bool("include_kimi_server_events"),
+            active_grace=active_grace,
+            force_online_sqlite=force_online_sqlite,
+        )
+
+        try:
+            with _dedicated_idx() as req_idx:
+                row = req_idx.resolve_session(agent, session_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if row is None:
+            return _not_found_or_relocated(cfg, agent, session_id)
+
+        resolved_agent = str(row["agent"])
+        resolved_sid = str(row["session_id"])
+        if str(row.get("storage") or "live") == "archive":
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": f"session {resolved_agent}/{resolved_sid} is already archived",
+                    "error": "already_archived",
+                    "agent": resolved_agent,
+                    "session_id": resolved_sid,
+                },
+            )
+
+        with idx_lock:
+            if state["scanning"]:
+                raise HTTPException(409, "a scan or archive job is already running; retry shortly")
+            state["scanning"] = True
+            state["last_scan_error"] = None
+
+        try:
+            plan = plan_archive(
+                cfg,
+                agents=[resolved_agent],
+                session_ids=[resolved_sid],
+                include_caches=False,
+                options=opts,
+            )
+            if plan.skipped_active:
+                it = plan.skipped_active[0]
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "detail": f"session is currently active or locked: {it.active_reason}",
+                        "error": "session_active",
+                        "active_reason": it.active_reason,
+                        "item": {**it.to_dict(), "tree_count": len(it.session_ids)},
+                    },
+                )
+            if not plan.items:
+                raise HTTPException(
+                    404,
+                    f"live source files for {resolved_agent}/{resolved_sid} were not found on disk",
+                )
+
+            dest_root = cfg.effective_archive_dir()
+            res = run_archive(
+                cfg,
+                plan,
+                archive_root=dest_root,
+                purge_source=purge_source,
+                options=opts,
+            )
+            if int(res.get("archived_count") or 0) <= 0:
+                if res.get("skipped_active"):
+                    sk = res["skipped_active"][0]
+                    reason = str(sk.get("reason") or "session became active")
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "detail": f"session is currently active or locked: {reason}",
+                            "error": "session_active",
+                            "active_reason": reason,
+                        },
+                    )
+                err_msg = (
+                    str((res.get("failed") or [{}])[0].get("error") or "archive failed")
+                )
+                raise HTTPException(500, f"archive failed: {err_msg}")
+
+            did_purge = bool(purge_source and int(res.get("purged_count") or 0) > 0)
+            with _dedicated_idx() as scan_idx:
+                scan(
+                    scan_idx,
+                    cfg=cfg,
+                    only=[resolved_agent],
+                    prune=did_purge,
+                    archive_only=not did_purge,
+                )
+                last_ms = int(scan_idx.get_meta("last_scan", "0") or 0) or None
+            with idx_lock:
+                state["last_scan"] = last_ms
+                state["last_scan_error"] = None
+        except HTTPException:
+            raise
+        except ArchiveError as exc:
+            raise HTTPException(500, str(exc)) from None
+        finally:
+            with idx_lock:
+                state["scanning"] = False
+
+        arc = (res.get("archived") or [{}])[0]
+        src_b = int(res.get("total_source_bytes") or 0)
+        bun_b = int(res.get("total_bundle_bytes") or 0)
+        saved_b = max(0, src_b - bun_b)
+        saved_pct = round((saved_b / src_b) * 100.0, 1) if src_b > 0 else 0.0
+
+        return {
+            "ok": True,
+            "agent": resolved_agent,
+            "session_id": resolved_sid,
+            "root_session_id": str(arc.get("root_session_id") or resolved_sid),
+            "session_ids": list(arc.get("session_ids") or [resolved_sid]),
+            "tree_count": len(arc.get("session_ids") or [resolved_sid]),
+            "batch_id": str(res.get("batch_id") or ""),
+            "archive_id": str(arc.get("archive_id") or ""),
+            "mount_id": str(res.get("mount_id") or ""),
+            "relpath": str(arc.get("relpath") or ""),
+            "archive_root": str(res.get("archive_root") or ""),
+            "source_bytes": src_b,
+            "bundle_bytes": bun_b,
+            "saved_bytes": saved_b,
+            "saved_pct": saved_pct,
+            "purge_source": purge_source,
+            "purged_count": int(res.get("purged_count") or 0),
+            "purge_skipped": list(res.get("purge_skipped") or []),
+            "purge_details": res.get("purge_details") or {},
+            "failed": list(res.get("failed") or []),
+            "storage": "archive",
+        }
 
     @app.get("/api/messages/{msg_id}/raw")
     def read_message_raw(msg_id: int) -> Any:
