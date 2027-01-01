@@ -760,7 +760,17 @@ func Extract(meta model.SessionMeta, messages []model.MessageRecord, opts Option
 	}
 
 	matchedCount := len(projected)
-	hasAround := opts.AroundMessageID != nil || strings.TrimSpace(opts.AroundMessageKey) != ""
+	hasAround := opts.AroundMessageID != nil
+	if !hasAround {
+		if targetKey := strings.TrimSpace(opts.AroundMessageKey); targetKey != "" {
+			for _, m := range messages {
+				if m.MessageKey() == targetKey {
+					hasAround = true
+					break
+				}
+			}
+		}
+	}
 
 	var sliced []ProjectedMessage
 	effectiveOffset := 0
@@ -1070,7 +1080,11 @@ func WriteToFile(outputPath, content string, returnedMessages int) (*FileManifes
 		return nil, fmt.Errorf("output path cannot be empty")
 	}
 	if dest == "~" || strings.HasPrefix(dest, "~/") || strings.HasPrefix(dest, `~\`) {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
+		home := strings.TrimSpace(os.Getenv("SESSIONDEX_FAKE_HOME"))
+		if home == "" {
+			home, _ = os.UserHomeDir()
+		}
+		if home != "" {
 			if len(dest) <= 2 {
 				dest = home
 			} else {

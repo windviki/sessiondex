@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -215,6 +216,19 @@ func recordMatchesGrep(rec model.MessageRecord, rx *regexp.Regexp) bool {
 	for _, t := range rec.Tools {
 		if rx.MatchString(t.Name) || rx.MatchString(t.InputSummary) || rx.MatchString(t.Output) || rx.MatchString(t.ResultPreview) {
 			return true
+		}
+		if t.Input != nil {
+			var rawIn string
+			if s, ok := t.Input.(string); ok {
+				rawIn = s
+			} else if b, err := json.Marshal(t.Input); err == nil {
+				rawIn = string(b)
+			} else {
+				rawIn = fmt.Sprint(t.Input)
+			}
+			if rx.MatchString(rawIn) {
+				return true
+			}
 		}
 	}
 	return false
@@ -515,7 +529,7 @@ func walkStrings(obj any, out *[]string, budget *int) {
 	case string:
 		if len(v) > 1 && !strings.HasPrefix(v, "data:") && !strings.HasPrefix(v, "base64:") {
 			*out = append(*out, v)
-			*budget -= len(v)
+			*budget -= utf8.RuneCountInString(v)
 		}
 	case map[string]any:
 		// Deterministic traversal order
@@ -533,6 +547,20 @@ func walkStrings(obj any, out *[]string, budget *int) {
 			}
 		}
 	case []any:
+		for _, item := range v {
+			walkStrings(item, out, budget)
+			if *budget <= 0 {
+				return
+			}
+		}
+	case []map[string]any:
+		for _, item := range v {
+			walkStrings(item, out, budget)
+			if *budget <= 0 {
+				return
+			}
+		}
+	case []string:
 		for _, item := range v {
 			walkStrings(item, out, budget)
 			if *budget <= 0 {

@@ -581,7 +581,13 @@ func scanProvider(
 		}
 
 		sessionKey := prov.Name() + ":" + item.meta.SessionID
+		var txMsgs int
+		var txBoundRows []int64
+		var promotedSIDs []string
 		err := idx.WithTx(ctx, func(tx *index.Tx) error {
+			txMsgs = 0
+			txBoundRows = txBoundRows[:0]
+			promotedSIDs = promotedSIDs[:0]
 			if !item.resume {
 				if _, err := tx.DeleteMessagesForSrc(item.src); err != nil {
 					return err
@@ -595,8 +601,8 @@ func scanProvider(
 				if _, err := tx.UpsertMessage(rec, target); err != nil {
 					return err
 				}
-				boundRows[target] = struct{}{}
-				stat.Messages++
+				txBoundRows = append(txBoundRows, target)
+				txMsgs++
 			}
 			for sid, recs := range bufferedForArchived {
 				arch, ok := archivedSnapshot[sid]
@@ -631,13 +637,10 @@ func scanProvider(
 						if _, err := tx.UpsertMessage(rec, arch.id); err != nil {
 							return err
 						}
-						stat.Messages++
+						txMsgs++
 					}
-					boundRows[arch.id] = struct{}{}
-					delete(archivedSnapshot, sid)
-					if sid == item.meta.SessionID {
-						isArchFlags[item.sessionIdx] = false
-					}
+					txBoundRows = append(txBoundRows, arch.id)
+					promotedSIDs = append(promotedSIDs, sid)
 				}
 			}
 			return tx.SetSource(item.src, prov.Name(), sessionKey, item.size, item.mtimeNS, res.newState, "live", "")
@@ -647,9 +650,19 @@ func scanProvider(
 			stat.Errors++
 			continue
 		}
+		stat.Messages += txMsgs
+		for _, rid := range txBoundRows {
+			boundRows[rid] = struct{}{}
+		}
+		for _, sid := range promotedSIDs {
+			delete(archivedSnapshot, sid)
+			if sid == item.meta.SessionID {
+				isArchFlags[item.sessionIdx] = false
+			}
+		}
 		stat.SourcesScanned++
 		touchedSessions[item.sessionIdx] = true
-		sessions[item.sessionIdx] = res.enrichedMeta
+		sessions[item.sessionIdx] = mergeEnrichedMeta(sessions[item.sessionIdx], res.enrichedMeta)
 	}
 
 	// Refresh session metadata/stats/titles in one batched transaction.
@@ -663,7 +676,7 @@ func scanProvider(
 				if _, err := tx.UpsertSession(meta, false); err != nil {
 					return err
 				}
-			} else if row, err := idx.GetSessionRow(srows[i]); err == nil && row != nil && row.MsgCount == 0 && row.LastTS == 0 && row.FirstTS == 0 {
+			} else if row, err := tx.GetSessionRow(srows[i]); err == nil && row != nil && row.MsgCount == 0 && row.LastTS == 0 && row.FirstTS == 0 {
 				_, _ = tx.UpsertSession(meta, false)
 			}
 			if err := tx.RefreshSessionStats(srows[i], thrArgs...); err != nil {
@@ -711,6 +724,28 @@ func scanProvider(
 	}
 
 	return stat
+}
+
+func mergeEnrichedMeta(base, enriched model.SessionMeta) model.SessionMeta {
+	if enriched.Title != "" {
+		base.Title = enriched.Title
+	}
+	if enriched.Cwd != "" {
+		base.Cwd = enriched.Cwd
+	}
+	if enriched.ParentSessionID != "" {
+		base.ParentSessionID = enriched.ParentSessionID
+	}
+	if enriched.Subagent {
+		base.Subagent = true
+	}
+	if enriched.FirstTS > 0 && (base.FirstTS == 0 || enriched.FirstTS < base.FirstTS) {
+		base.FirstTS = enriched.FirstTS
+	}
+	if enriched.LastTS > base.LastTS {
+		base.LastTS = enriched.LastTS
+	}
+	return base
 }
 
 func parseOneSource(prov provider.Provider, item sourceWorkItem) sourceParseResult {
@@ -978,7 +1013,9 @@ func scanArchives(
 			continue
 		}
 
+		var txMsgs int
 		err := idx.WithTx(ctx, func(tx *index.Tx) error {
+			txMsgs = 0
 			srowByKey := make(map[sessKey]int64, len(sessMap))
 			for k, c := range sessMap {
 				srow, err := tx.UpsertSession(c.meta, true)
@@ -998,7 +1035,7 @@ func scanArchives(
 				if _, err := tx.UpsertMessage(rec, target, msgOpts); err != nil {
 					return err
 				}
-				stat.Messages++
+				txMsgs++
 			}
 			rootSID := firstCand.meta.RootSessionID
 			if rootSID == "" {
@@ -1022,6 +1059,7 @@ func scanArchives(
 			stat.Errors++
 			continue
 		}
+		stat.Messages += txMsgs
 		stat.SourcesScanned++
 		stat.Sessions += len(sessMap)
 	}

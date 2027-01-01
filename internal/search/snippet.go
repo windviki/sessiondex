@@ -19,13 +19,14 @@ type SnippetProvider interface {
 	ContextText(agent string, loc model.Locator) string
 }
 
-// HasCJK reports whether s contains a CJK character (matching search.py _CJK_CHAR).
+// HasCJK reports whether s contains a CJK character (including supplementary CJK Ext-B..F).
 func HasCJK(s string) bool {
 	for _, r := range s {
 		if (r >= 0x2E80 && r <= 0x9FFF) ||
 			(r >= 0xAC00 && r <= 0xD7AF) ||
 			(r >= 0xF900 && r <= 0xFAFF) ||
-			(r >= 0xFF00 && r <= 0xFFEF) {
+			(r >= 0xFF00 && r <= 0xFFEF) ||
+			(r >= 0x20000 && r <= 0x2EBE0) {
 			return true
 		}
 	}
