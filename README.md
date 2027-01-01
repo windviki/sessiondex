@@ -4,7 +4,8 @@
 
 **A local full-text index & search service over your AI coding-agent session
 histories** — Claude Code, ZCode, Kimi Code, dsh (DeepSeek), Qoder,
-OpenCode, Antigravity (`agy`) and VS Code Copilot, all in one queryable index.
+OpenCode, Antigravity (`agy`) and VS Code Copilot, all in one queryable index,
+distributed as a **single native Go binary** with zero runtime dependencies.
 
 ```bash
 # "find my zcode sessions from today that mention ch011"
@@ -23,15 +24,18 @@ formats (JSONL, patch streams, event streams, zstd-compressed JSONL, SQLite…).
 to find *that conversation from last Tuesday*, the only options are grepping
 hundreds of megabytes by hand or scrolling a picker UI. sessiondex builds a
 **compact, incremental, CJK-aware full-text index** over all of them and
-exposes it through a CLI, a REST API and MCP tools that any agent can call.
+exposes it through a CLI, an embedded Web UI, a REST API and MCP tools that any
+agent can call.
 
 ## Design principle: full-text search without storing your data
 
 sessiondex is an **index layer, not a data lake**:
 
-- The FTS5 index is **contentless** (`content=''`): it keeps only the
-  inverted index. Search covers **100 % of message text, reasoning and tool
-  outputs**, yet nothing reconstructable is written to disk.
+- The FTS5 index is **contentless with `contentless_delete=1`** (schema v7,
+  powered by bundled **SQLite 3.55.0**): it keeps only the inverted index.
+  Search covers **100 % of message text, reasoning and tool outputs**, yet
+  nothing reconstructable is written to disk — and deletions, updates, and
+  reparses remove stale postings cleanly with **zero orphan postings**.
 - Stored rows hold only capped excerpts for display: text 2 KB, reasoning
   1 KB, tool name + 200-char input summary + 1 KB output preview. When a
   hit falls outside the stored excerpt, its snippet is regenerated from the
@@ -65,25 +69,72 @@ index defaults to `%LOCALAPPDATA%\sessiondex\index.sqlite`. See the
 [macOS guide](docs/macos.md) and the
 [Windows installation and integration guide](docs/windows.md).
 
-## Quick start
+## Install & quick start
+
+sessiondex is a single compiled Go binary (`CGO_ENABLED=1`, `-tags sqlite_fts5`)
+with SQLite 3.55.0 (FTS5 + `contentless_delete=1`) and the Web UI compiled in —
+no Python, no virtualenv, and no host SQLite version constraints.
+
+**macOS / Linux (one-liner, installs to `~/.local/bin/sessiondex`):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/windviki/sessiondex/main/scripts/install.sh | bash
+```
+
+**macOS (Homebrew Cask):**
+
+```bash
+brew install --cask windviki/tap/sessiondex
+```
+
+**Windows PowerShell (one-liner, installs to `%LOCALAPPDATA%\sessiondex\bin\sessiondex.exe` and adds to User `PATH`):**
+
+```powershell
+irm https://raw.githubusercontent.com/windviki/sessiondex/main/scripts/install.ps1 | iex
+```
+
+**Windows (Scoop):**
+
+```powershell
+scoop bucket add windviki https://github.com/windviki/scoop-bucket
+scoop install sessiondex
+```
+
+**GitHub Releases prebuilt archives:** download `linux`, `darwin`, or `windows`
+(`amd64` / `arm64`) archives + `checksums.txt` from
+[GitHub Releases](https://github.com/windviki/sessiondex/releases). Each archive
+also bundles `integrations/skills/` and `integrations/antigravity/plugin/`.
+
+**Build from source** (requires Go 1.24+ and a C compiler for CGO SQLite):
 
 ```bash
 git clone https://github.com/windviki/sessiondex && cd sessiondex
-uv venv && uv pip install -e '.[dev]'   # or: python -m venv && .venv/bin/pip install -e '.[dev]'
+make build   # equivalent to: CGO_ENABLED=1 go build -tags sqlite_fts5 -o bin/sessiondex ./cmd/sessiondex
+```
 
+**Run your first scan and search:**
+
+```bash
 sessiondex scan       # incremental index of all discovered agents
 sessiondex search "ch011" --agent zcode --from today
 sessiondex web        # local Web UI + REST API + MCP at http://127.0.0.1:8765/
 sessiondex serve -d   # or run detached in the background (`sessiondex stop` to stop)
 ```
 
+> Upgrading from an earlier pre-1.0 Python index (`schema_version < 7`)?
+> sessiondex automatically detects the legacy schema on first open, compacts and
+> upgrades `index.sqlite` to schema v7 (`contentless_delete=1`), and repopulates
+> cleanly on `sessiondex scan`. Existing `.sdx` (`sdx/1`) archives are 100 %
+> compatible bit-for-bit.
+
 ### Local Web UI, git-style `config`, and cross-platform autostart service
 
-`sessiondex web` / `sessiondex serve` hosts a zero-build, offline-ready single-page
-Web UI at `http://127.0.0.1:8765/` (also compatible with code-server `/proxy/<port>/`)
-for fast human search, workspace/project browsing, turn-outline navigation, diff-highlighted
-tool inspection, activity heatmaps, keyword clouds, in-app Settings (`,`), and one-click
-session export across all 8 agents.
+`sessiondex web` / `sessiondex serve` hosts a zero-build, offline-ready
+single-page Web UI (`//go:embed`) at `http://127.0.0.1:8765/` (also compatible
+with code-server `/proxy/<port>/`) for fast human search, workspace/project
+browsing, turn-outline navigation, diff-highlighted tool inspection, activity
+heatmaps, keyword clouds, in-app Settings (`,`), and one-click session export
+across all 8 agents.
 
 Configuration lives in a TOML file
 (`~/.config/sessiondex/config.toml` on macOS/Linux, `%APPDATA%\sessiondex\config.toml` on
@@ -102,7 +153,8 @@ sessiondex config --init [--no-web] [--no-autostart]
 
 **Cross-platform login autostart & agent on-demand start:**
 - OS login autostart (`systemd --user` / XDG autostart on Linux, `launchd` LaunchAgent on
-  macOS, Registry `HKCU\...\Run` / Startup folder on Windows) is **enabled by default**
+  macOS, Registry `HKCU\...\Run` / Startup folder on Windows — all invoking
+  `sessiondex serve --log-to-file` directly) is **enabled by default**
   (`service.autostart = true`) and registered automatically by `sessiondex config --init`,
   `sessiondex service install/enable`, or `sessiondex serve -d` / `web -d`.
 - Turn autostart off anytime via `sessiondex config service.autostart false`,
@@ -122,19 +174,9 @@ sessiondex service start / stop / restart
 
 Precedence: CLI flags > `SESSIONDEX_*` environment variables > `config.toml` > defaults.
 
-Python ≥ 3.10 with a SQLite build that includes FTS5 (standard on 3.11+).
-SQLite 3.38 is supported; the index does not require `contentless_delete`.
-
-On native Windows PowerShell, install and run without activating the venv:
-
-```powershell
-python -m venv .venv
-& .\.venv\Scripts\python.exe -m pip install -e '.[dev]'
-& .\.venv\Scripts\sessiondex.exe scan
-```
-
-The [Windows guide](docs/windows.md) covers Git Bash, per-agent paths, MCP and
-skill registration, and verification.
+See [docs/macos.md](docs/macos.md) and [docs/windows.md](docs/windows.md) for
+platform-specific paths, shell tips, MCP and skill registration, and
+verification.
 
 ## Search filters (combinable)
 
@@ -249,21 +291,22 @@ during archiving. See the full specification and benchmark study in
 
 ## Interfaces
 
-- **Web UI** — embedded zero-dependency SPA hosted at `http://127.0.0.1:8765/`
-  by `sessiondex web` or `sessiondex serve` (opt-out via `[web] enabled = false`
-  in `config.toml`, `SESSIONDEX_WEB=0`, or `--no-web`). Supports all 8 agents,
-  workspace grouping, `All`/`Live`/`Archived` storage filtering, `ARCHIVED` &
-  `OFFLINE` badges, full session lifecycle controls (one-click **Archive** with
-  tree preview & optional verified source-purge, prominent red **Delete** with
-  irreversible warning, dual-resident scope choice & mandatory confirmation
-  checkbox, interactive archived **Verify** & **Restore**, multi-select **Batch
-  Archive / Delete**, and **Storage & Maintenance** center for FTS5 index
-  compaction, non-session cache cleanup, archive dedup & audit ledger),
-  archived raw artifacts/media preview drawer, graceful offline (503) &
-  relocated (410) notices, combinable filters, jump-to-match highlighting, turn
-  outline, edit diffs, raw record inspection, insights heatmap/keyword cloud,
-  Settings modal (`,`) with live Archive Mounts table, and direct export.
-- **CLI** — `scan` (`--archive-only`) / `search` / `sessions` / `stats` /
+- **Web UI** — zero-dependency SPA compiled into the binary (`//go:embed`) and
+  hosted at `http://127.0.0.1:8765/` by `sessiondex web` or `sessiondex serve`
+  (opt-out via `[web] enabled = false` in `config.toml`, `SESSIONDEX_WEB=0`, or
+  `--no-web`). Supports all 8 agents, workspace grouping, `All`/`Live`/`Archived`
+  storage filtering, `ARCHIVED` & `OFFLINE` badges, full session lifecycle
+  controls (one-click **Archive** with tree preview & optional verified
+  source-purge, prominent red **Delete** with irreversible warning, dual-resident
+  scope choice & mandatory confirmation checkbox, interactive archived **Verify**
+  & **Restore**, multi-select **Batch Archive / Delete**, and **Storage &
+  Maintenance** center for SQLite index compaction, non-session cache cleanup,
+  archive dedup & audit ledger), archived raw artifacts/media preview drawer,
+  graceful offline (503) & relocated (410) notices, combinable filters,
+  jump-to-match highlighting, turn outline, edit diffs, raw record inspection,
+  insights heatmap/keyword cloud, Settings modal (`,`) with live Archive Mounts
+  table, and direct export.
+- **CLI (Cobra)** — `version` / `scan` (`--archive-only`) / `search` / `sessions` / `stats` /
   `models` / `show` / `export` / `delete` (`--dry-run`, `--scope all|live|archive`,
   `--older-than`, `--yes`, `--compact-index`, prominent red warning) /
   `status` / `agents` / `tools` (with `--storage`) /
@@ -275,8 +318,8 @@ during archiving. See the full specification and benchmark study in
   (all list/search commands take `--json`; `show`/`export`/`stats`/`delete` accept unambiguous
   session-id prefixes and `auto` agent resolution; `sessions`/`models`/`stats`/`export`
   include token, fresh-input, cache-hit, large-cache-miss, subagent-breakdown, and native-cost telemetry).
-- **REST API** — FastAPI on `127.0.0.1:8765` (bind/token configurable), live
-  OpenAPI docs at `/docs`. Endpoints: `/api/search`, `/api/sessions`,
+- **REST API** — native Go `net/http` server on `127.0.0.1:8765` (bind/token
+  configurable). Endpoints: `/api/search`, `/api/sessions`,
   `/api/archives`, `/api/sessions/{agent}/{id}/{stats,messages,outline,export,artifacts,archive-plan,archive,delete-plan,delete,verify,restore-plan,restore}`
   (plus `DELETE /api/sessions/{agent}/{id}`), `/api/sessions/batch/{archive-plan,archive,delete-plan,delete}`,
   `/api/maintenance/{caches,caches/clean,dedup,ledger,compact-index}`,
@@ -284,7 +327,8 @@ during archiving. See the full specification and benchmark study in
   `/api/config` (`GET`/`PUT`), `/api/service/sync`, `/api/scan`, `/api/health`,
   `/api/messages/read` (with `?storage=all|live|archived` and HTTP `503` offline /
   `410` relocated responses). Details in [docs/api.md](docs/api.md).
-- **MCP server** — stdio (`sessiondex mcp`) or streamable-HTTP (`/mcp` while
+- **MCP server** — built on the official Go MCP SDK (`modelcontextprotocol/go-sdk`),
+  supporting stdio (`sessiondex mcp`) and Streamable HTTP (`/mcp` while
   serving). Tools: `ensure_service`, `search_sessions`, `list_sessions`, `read_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`. Search returns compact rows (one per line)
   with per-term `term_hits`, automatic relaxation and the index age on a
   zero; `read_session` merges the former `get_session_messages`/`export_session`
@@ -307,29 +351,39 @@ during archiving. See the full specification and benchmark study in
 - **Tokenizer** — ASCII words are lowercased and indexed as tokens; CJK runs
   are indexed as character bigrams, so queries like `启动` or `ch011 模块`
   behave like substring search. Index-time and query-time tokenization are
-  identical (FTS5 `unicode61` over pre-tokenized streams).
-- **Contentless FTS** — the inverted index covers complete text, reasoning
-  and tool outputs; no document text is stored. Ranking uses bm25 with
-  column weights (text > tool calls > reasoning > tool outputs).
-- **Incremental scanning** — JSONL sources resume from the last byte offset
-  (size + mtime watermarks); zstd sources reparse whole (small) files on
-  change; SQLite sources use rowid watermarks on `message`/`part` so new or
-  edited messages are re-upserted by stable message id. `--full` rebuilds
-  (and reclaims space left by contentless orphan postings).
+  identical (FTS5 `unicode61` over pre-tokenized NFC streams).
+- **Contentless FTS with `contentless_delete=1`** — bundled SQLite 3.55.0
+  indexes complete text, reasoning and tool outputs without storing document
+  copies, while cleanly deleting postings on updates, reparses, deletes, and
+  `--prune` (zero orphan postings). Ranking uses `bm25()` with column weights
+  (text > tool calls > reasoning > tool outputs).
+- **Concurrent incremental scanning** — multi-core parse workers feed a single
+  serialized WAL writer (while a concurrent read-only WAL pool serves queries in
+  parallel). JSONL sources resume from the last byte offset (size + mtime
+  watermarks); zstd sources reparse whole (small) files on change; SQLite
+  sources use rowid watermarks on `message`/`part` so new or edited messages are
+  re-upserted by stable message id. `--full` rebuilds from scratch and compacts
+  freed pages on disk via `VACUUM` + WAL checkpointing.
 - **No daemon required** — every command opens the SQLite index directly; a
-  background rescan thread is optional in `serve` mode.
+  background rescan goroutine is optional in `serve` mode.
 
 More depth in [docs/architecture.md](docs/architecture.md).
 
 ## Development
 
+Requires Go **1.24+** and a C compiler (`gcc` / `clang`) for CGO SQLite
+(`github.com/mattn/go-sqlite3`). The `Makefile` automatically exports
+`CGO_ENABLED=1` and `GOFLAGS=-tags=sqlite_fts5`:
+
 ```bash
-uv pip install -e '.[dev]'
-pytest               # 100+ tests, fully synthetic fixtures for all 8 formats
+make build       # compile bin/sessiondex
+make test        # run full Go test suite (synthetic fixtures for all 8 formats)
+make test-race   # run with -race detector
+make vet
 ```
 
-The test suite builds miniature fake session stores for every agent format —
-no real session data is ever needed or committed.
+The test suite builds miniature synthetic session stores for every agent format
+— no real session data is ever needed or committed.
 
 ## License
 

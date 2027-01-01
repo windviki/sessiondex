@@ -1,35 +1,48 @@
 # Antigravity (`agy`) integration
 
-This directory packages a native Antigravity plugin bundle (`plugin/`):
+This directory packages a native Antigravity plugin bundle (`plugin/`), also
+included inside every GitHub Releases archive:
 
 - `plugin.json` — native Antigravity plugin manifest
 - `mcp_config.json` — stdio MCP server exposing `sessiondex mcp` tools (`ensure_service`, `search_sessions`, `list_sessions`, `read_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`)
 - `skills/search-sessions/SKILL.md` — natural-language → parameter mapping skill
 
-From sessiondex 0.3.0 the index also covers Antigravity's own conversations
+sessiondex also indexes Antigravity's own conversations
 (`~/.gemini/antigravity-cli` and `~/.gemini/antigravity`), so the tools search
 `agy` sessions as `agent=antigravity` alongside the other agents; conversations
 spawned by `invoke_subagent` (judges) are indexed as subagent sessions.
 
 ## Prerequisites
 
-Make sure the `sessiondex` CLI is on `PATH` (for example via a symlink):
+Install the standalone `sessiondex` binary and ensure it is on `PATH`:
 
-```bash
-ln -sf /path/to/sessiondex/.venv/bin/sessiondex ~/.local/bin/sessiondex
-```
+- **macOS / Linux**:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/windviki/sessiondex/main/scripts/install.sh | bash
+  # or on macOS via Homebrew:
+  # brew install --cask windviki/tap/sessiondex
+  sessiondex version
+  ```
+  If `~/.local/bin` is not on your `PATH`, add `export PATH="$HOME/.local/bin:$PATH"`
+  to your shell profile (`~/.zshrc` or `~/.bashrc`).
 
-On Windows, start `agy` from a PowerShell session that contains the venv
-launchers:
+- **Windows (PowerShell)**:
+  ```powershell
+  irm https://raw.githubusercontent.com/windviki/sessiondex/main/scripts/install.ps1 | iex
+  # or via Scoop:
+  # scoop bucket add windviki https://github.com/windviki/scoop-bucket
+  # scoop install sessiondex
+  sessiondex version
+  ```
+  The installer places `sessiondex.exe` in `%LOCALAPPDATA%\sessiondex\bin` and
+  adds that directory to your User `PATH`.
 
-```powershell
-$env:Path = "C:\path\to\sessiondex\.venv\Scripts;$env:Path"
-sessiondex version
-```
-
-The absolute `.venv\Scripts\sessiondex.exe` path is recommended for direct MCP
-configuration. See [docs/windows.md](../../docs/windows.md) for storage paths
-and [integrations/mcp.md](../mcp.md) for the direct registration snippet.
+For direct MCP configuration (especially in GUI apps like Antigravity Desktop
+that may not inherit shell `PATH`), the absolute binary path
+(`~/.local/bin/sessiondex`, `/opt/homebrew/bin/sessiondex`, or
+`C:/Users/you/AppData/Local/sessiondex/bin/sessiondex.exe`) is recommended. See
+[docs/macos.md](../../docs/macos.md), [docs/windows.md](../../docs/windows.md),
+and [integrations/mcp.md](../mcp.md) for details.
 
 ## Validate & Install
 
