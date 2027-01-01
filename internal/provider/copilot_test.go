@@ -313,3 +313,46 @@ func TestCopilotCustomTitlePatchLargeKind1BOMAndDynamicCap(t *testing.T) {
 		t.Fatalf("WorkspaceCwd remote = %q", got)
 	}
 }
+
+// Python parity: tests/test_copilot.py::test_no_storage & test_incremental_rescan_after_chat_append
+func TestCopilotNoStorageAndIncrementalRescanAfterAppend(t *testing.T) {
+	// test_no_storage
+	nowhere := filepath.Join(t.TempDir(), "nowhere")
+	emptyCP := NewCopilotProvider(nowhere)
+	if metas, err := emptyCP.Discover(); err != nil || len(metas) != 0 {
+		t.Fatalf("expected empty discover for nonexistent dir, got %+v %v", metas, err)
+	}
+
+	// test_incremental_rescan_after_chat_append
+	fx := buildAllFixtures(t)
+	p := BuildProviders(fx.opts, "copilot")["copilot"]
+	meta := findMeta(t, p, fx.copilot["session_id"])
+	out1, _ := scanCollect(t, p, fx.copilot["chat"], &meta, nil)
+	if len(out1) != 4 {
+		t.Fatalf("initial len = %d, want 4", len(out1))
+	}
+	appendJSONL(t, fx.copilot["chat"], []map[string]any{
+		{
+			"kind": 2, "k": []any{"requests"},
+			"v": []any{map[string]any{
+				"requestId": "request_3", "timestamp": 1761100000000, "modelId": "copilot-test-model",
+				"message":  map[string]any{"text": "新增请求 INCREMENTALCOPILOT"},
+				"response": []any{map[string]any{"value": "新增回复"}},
+			}},
+		},
+	})
+	out2, _ := scanCollect(t, p, fx.copilot["chat"], &meta, nil)
+	if len(out2) != 6 || out2[4].Role != "user" || !strings.Contains(out2[4].Text, "INCREMENTALCOPILOT") || out2[5].Text != "新增回复" {
+		t.Fatalf("rescan after append: %+v", out2)
+	}
+	// Old content still present exactly once in user+assistant turns (indices 0 & 1).
+	markerCount := 0
+	for _, r := range out2 {
+		if strings.Contains(r.Text, "copilotmarker") {
+			markerCount++
+		}
+	}
+	if markerCount != 2 {
+		t.Fatalf("copilotmarker count = %d, want 2", markerCount)
+	}
+}

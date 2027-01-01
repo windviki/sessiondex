@@ -74,6 +74,16 @@ func TestClaudeUsageDedupAndInlineSubagentTelemetry(t *testing.T) {
 	if mainTot.InputTokens != 112000 || subTot.InputTokens != 25000 {
 		t.Fatalf("unexpected split: main=%+v sub=%+v", mainTot, subTot)
 	}
+	// Verify large cache miss detection matches Python test_telemetry.py expectations:
+	// Turn 1: 50k in, 5k fresh, 45k cache_read (90% hit) -> NOT a miss.
+	// Turn 2: 62k in, 60k fresh, 2k cache_read (3.2% hit) -> large cache miss!
+	// Subagent: 25k in, 25k fresh, 0 cache_read -> large cache miss!
+	if model.IsLargeCacheMiss(50000, 5000, 45000, 20000) {
+		t.Fatal("turn 1 warm cache must not be flagged as miss")
+	}
+	if !model.IsLargeCacheMiss(62000, 60000, 2000, 20000) || !model.IsLargeCacheMiss(25000, 25000, 0, 20000) {
+		t.Fatal("turn 2 and subagent must be flagged as large cache misses")
+	}
 }
 
 func TestOpenCodeStepFinishCopilotEventsAndDSHUsage(t *testing.T) {
@@ -264,6 +274,27 @@ func TestMacOSVSCodeEmptyWindowProfilesAndClaudeNestedSubagents(t *testing.T) {
 		t.Fatalf("Code/User direct discover = %d, want 2", len(uMetas))
 	}
 
+	// Code - Exploration is included in macOS VS Code User dirs.
+	wantExploration := filepath.Join(appSupport, "Code - Exploration", "User")
+	foundExp := false
+	for _, d := range VSCodeUserDirs(fakeHome, opts.EnvLookup) {
+		if d == wantExploration {
+			foundExp = true
+		}
+	}
+	if !foundExp {
+		t.Fatalf("expected %q in VSCodeUserDirs", wantExploration)
+	}
+
+	// Python parity: test_macos.py::test_copilot_has_storage_when_only_empty_window_exists
+	ewOnlyHome := filepath.Join(tmp, "ew-only-home")
+	_ = os.MkdirAll(filepath.Join(ewOnlyHome, "Library", "Application Support", "Code", "User", "globalStorage", "emptyWindowChatSessions"), 0o755)
+	ewEnv := map[string]string{"SESSIONDEX_FAKE_HOME": ewOnlyHome}
+	ewOpts := Options{EnvLookup: func(k string) (string, bool) { v, ok := ewEnv[k]; return v, ok }}
+	if _, ok := BuildProviders(ewOpts, "copilot")["copilot"]; !ok {
+		t.Fatal("expected copilot HasStorage=true when only emptyWindowChatSessions exists")
+	}
+
 	// Claude nested workflow subagents + title precedence + ancestor dir named "subagents".
 	claudeRoot := filepath.Join(tmp, "claude")
 	sid := "aaaaaaaa-1111-4222-8333-000000000001"
@@ -314,6 +345,19 @@ func TestMacOSVSCodeEmptyWindowProfilesAndClaudeNestedSubagents(t *testing.T) {
 	tOut, _ := scanCollect(t, trickyP, trickyMain, &tMetas[0], nil)
 	if len(tOut) != 1 || tOut[0].Subagent || tOut[0].SessionID != trickySID {
 		t.Fatalf("ancestor subagents dir misclassified: %+v", tOut)
+	}
+
+	// Session with only ai-title uses it (Python test_macos.py parity).
+	sid2 := "aaaaaaaa-1111-4222-8333-000000000002"
+	aiOnlyPath := filepath.Join(proj, sid2+".jsonl")
+	writeJSONL(t, aiOnlyPath, []map[string]any{
+		{"type": "user", "sessionId": sid2, "timestamp": "2026-10-20T11:00:00Z", "cwd": "/Users/alice/demo", "message": map[string]any{"role": "user", "content": "second prompt"}},
+		{"type": "ai-title", "sessionId": sid2, "aiTitle": "Only AI Title"},
+	})
+	aiMeta := findMeta(t, cp, sid2)
+	_, _ = scanCollect(t, cp, aiOnlyPath, &aiMeta, nil)
+	if aiMeta.Title != "Only AI Title" {
+		t.Fatalf("ai-only title = %q, want Only AI Title", aiMeta.Title)
 	}
 }
 
@@ -459,6 +503,12 @@ func TestWindowsPathsURIsSQLiteAndPortableVSCode(t *testing.T) {
 	if got := DefaultProviderPaths(winOpts)["copilot"]; got != customCP {
 		t.Fatalf("COPILOT_HOME = %q", got)
 	}
+	explicitCP := filepath.Join(tmp, "Explicit Copilot")
+	env["SESSIONDEX_COPILOT_DIR"] = explicitCP
+	if got := DefaultProviderPaths(winOpts)["copilot"]; got != explicitCP {
+		t.Fatalf("SESSIONDEX_COPILOT_DIR override = %q", got)
+	}
+	delete(env, "SESSIONDEX_COPILOT_DIR")
 
 	// FileURIPath Windows drive / UNC / POSIX / non-file cases.
 	uriCases := []struct {
@@ -600,5 +650,14 @@ func TestWindowsPathsURIsSQLiteAndPortableVSCode(t *testing.T) {
 	cpMetas, _ := cpProvs["copilot"].Discover()
 	if len(cpMetas) != 1 || cpMetas[0].SessionID != "vscode-only" {
 		t.Fatalf("unexpected win vscode-only metas: %+v", cpMetas)
+	}
+
+	// SESSIONDEX_PROVIDERS_DIR isolates copilot from AppData VS Code storage.
+	isoWinDir := filepath.Join(tmp, "isolated-win-providers")
+	_ = os.MkdirAll(filepath.Join(isoWinDir, "copilot"), 0o755)
+	winEnv["SESSIONDEX_PROVIDERS_DIR"] = isoWinDir
+	isoProvs := BuildProviders(winBuildOpts, "copilot")
+	if m, _ := isoProvs["copilot"].Discover(); len(m) != 0 {
+		t.Fatalf("expected 0 metas when isolated via SESSIONDEX_PROVIDERS_DIR, got %+v", m)
 	}
 }

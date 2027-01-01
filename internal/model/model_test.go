@@ -296,6 +296,9 @@ func TestTruncateClipAndEstimateTokens(t *testing.T) {
 	if got := Truncate("你好世界abc", 4); got != "你好世界" {
 		t.Fatalf("Truncate CJK = %q, want 你好世界", got)
 	}
+	if got := Truncate("你好", 10); got != "你好" {
+		t.Fatalf("Truncate short multi-byte = %q, want 你好", got)
+	}
 	if got := Truncate("hello", 0); got != "hello" {
 		t.Fatalf("Truncate(0) = %q, want hello", got)
 	}
@@ -303,7 +306,222 @@ func TestTruncateClipAndEstimateTokens(t *testing.T) {
 	if !did || clipped != "abc\n… [truncated 3 chars]" {
 		t.Fatalf("Clip = (%q, %v)", clipped, did)
 	}
-	if EstimateTokens("") != 0 || EstimateTokens("启动速度") < 4 || EstimateTokens("hello world") < 2 {
+	if s, did := Clip("", 3); did || s != "" {
+		t.Fatalf("Clip empty = (%q, %v)", s, did)
+	}
+	if s, did := Clip("abc", 3); did || s != "abc" {
+		t.Fatalf("Clip exact = (%q, %v)", s, did)
+	}
+	if EstimateTokens("") != 0 || EstimateTokens("启动速度") < 4 || EstimateTokens("hello world") < 2 || EstimateTokens("a") != 1 {
 		t.Fatalf("EstimateTokens sanity failed")
+	}
+	if RoundFloat(2.5, 0) != 2 || RoundFloat(3.5, 0) != 4 {
+		t.Fatalf("RoundFloat banker's rounding failed")
+	}
+}
+
+func TestModelFullCoverageHelpersMapsAndErrors(t *testing.T) {
+	// EffectiveToolOutputPreviewCap + ReloadCapsFromEnv
+	t.Setenv("SESSIONDEX_TOOL_OUTPUT_PREVIEW_CAP", "750")
+	if got := EffectiveToolOutputPreviewCap(); got != 750 {
+		t.Fatalf("EffectiveToolOutputPreviewCap = %d, want 750", got)
+	}
+	ReloadCapsFromEnv()
+	if ToolOutputPreviewCap != 750 {
+		t.Fatalf("ReloadCapsFromEnv ToolOutputPreviewCap = %d, want 750", ToolOutputPreviewCap)
+	}
+	t.Cleanup(func() {
+		ToolOutputPreviewCap = DefaultToolOutputPreviewCap
+	})
+
+	// UsageStats.Clone, ToMap, Add(nil), MergeUsage(nil, nil), NewUsageSummary
+	var nilUsage *UsageStats
+	if nilUsage.Clone() != nil {
+		t.Fatal("nil Clone should be nil")
+	}
+	nilUsage.Add(&UsageStats{InputTokens: 1}) // must not panic
+	if MergeUsage(nil, nil) != nil {
+		t.Fatal("MergeUsage(nil, nil) should be nil")
+	}
+	if MergeUsage(&UsageStats{}, &UsageStats{}) != nil {
+		t.Fatal("MergeUsage empty should be nil")
+	}
+
+	u := MakeUsage(UsageInput{
+		TotalInput:         500,
+		CacheRead:          1000,
+		CacheWrite:         200,
+		Output:             100,
+		Reasoning:          30,
+		CostUSD:            floatPtr(0.05),
+		InputIncludesCache: true,
+	})
+	if u == nil || u.InputTokens != 1200 || u.FreshInputTokens != 200 {
+		t.Fatalf("OpenAI total<cache clamp failed: %+v", u)
+	}
+	cl := u.Clone()
+	*cl.CostUSD = 99.0
+	if *u.CostUSD != 0.05 {
+		t.Fatal("Clone shared CostUSD pointer")
+	}
+	uMap := u.ToMap()
+	if uMap["total_tokens"] != 1300 || uMap["reasoning_tokens"] != 30 || uMap["cost_usd"] != 0.05 {
+		t.Fatalf("UsageStats.ToMap = %+v", uMap)
+	}
+	u.Add(nil)
+
+	sum := NewUsageSummary(10000, 2000, 8000, 500, 400, 50, floatPtr(0.1234567), 1, 25000)
+	if !sum.HasUsage || sum.TotalTokens != 10400 || sum.CacheHitRate == nil || *sum.CacheHitRate != 0.8 || sum.CostUSD == nil || *sum.CostUSD != 0.123457 {
+		t.Fatalf("NewUsageSummary = %+v", sum)
+	}
+	zeroSum := NewUsageSummary(0, 0, 0, 0, 0, 0, floatPtr(0), 0, 0)
+	if zeroSum.HasUsage || zeroSum.CacheHitRate != nil || zeroSum.CostUSD != nil {
+		t.Fatalf("zero NewUsageSummary = %+v", zeroSum)
+	}
+
+	// MessageRecord.MessageKey (sdx, sqlite, jsonl) & ToMap
+	sdxRec := MessageRecord{
+		Agent:      "claude",
+		SessionID:  "s-fallback",
+		TSMs:       1000,
+		Role:       "assistant",
+		Text:       "hi",
+		SubagentID: "sub-1",
+		Tools:      []ToolCall{{Name: "Read", InputSummary: "a.go", ResultPreview: "pkg"}},
+		Locator:    NewSDXLocator("m1", "claude/a.sdx", 0, "", 7, 1, 2),
+		Usage:      u,
+	}
+	if got := sdxRec.MessageKey(); got != "sdx:claude:s-fallback:7" {
+		t.Fatalf("SDX MessageKey = %q", got)
+	}
+	sqlRec := MessageRecord{Agent: "zcode", Locator: NewSQLiteLocator("zcode", "/db", "msg_1")}
+	if got := sqlRec.MessageKey(); got != "zcode:msg_1" {
+		t.Fatalf("SQLite MessageKey = %q", got)
+	}
+	mMap := sdxRec.ToMap()
+	if mMap["subagent_id"] != "sub-1" || mMap["usage"] == nil {
+		t.Fatalf("MessageRecord.ToMap = %+v", mMap)
+	}
+
+	// SessionMeta.EffectiveStorage & ToMap with all archive fields
+	sm := SessionMeta{
+		Agent:           "claude",
+		SessionID:       "s1",
+		ParentSessionID: "parent-1",
+		Storage:         "archive",
+		ArchiveMount:    "nas",
+		ArchiveRelpath:  "claude/s1.sdx",
+		ArchivedAt:      1700000000000,
+		SourceHost:      "macbook",
+		RootSessionID:   "root-1",
+		ContentSHA256:   "deadbeef",
+	}
+	if sm.EffectiveStorage() != "archive" {
+		t.Fatalf("EffectiveStorage = %q", sm.EffectiveStorage())
+	}
+	if (SessionMeta{}).EffectiveStorage() != "live" {
+		t.Fatal("empty EffectiveStorage should be live")
+	}
+	smMap := sm.ToMap()
+	for _, k := range []string{"parent_session_id", "storage", "archive_mount", "archive_relpath", "archived_at", "source_host", "root_session_id", "content_sha256"} {
+		if _, ok := smMap[k]; !ok {
+			t.Fatalf("SessionMeta.ToMap missing %q: %+v", k, smMap)
+		}
+	}
+
+	// Locator.IsEmpty, custom kind, Extra preservation, and anyToString/anyToInt branches
+	if !(Locator{}).IsEmpty() {
+		t.Fatal("empty Locator should report IsEmpty=true")
+	}
+	customLoc := Locator{
+		Kind:        "custom_kind",
+		Path:        "/p",
+		Line:        2,
+		Agent:       "a",
+		DB:          "/d",
+		MessageID:   "m",
+		RequestIndex: 3,
+		Role:        "user",
+		MountID:     "mt",
+		Relpath:     "r",
+		SessionIdx:  4,
+		SessionID:   "sid",
+		Seq:         5,
+		Frame:       6,
+		LineInFrame: 7,
+		Extra:       map[string]any{"custom_key": "custom_val"},
+	}
+	if customLoc.IsEmpty() {
+		t.Fatal("customLoc should not be empty")
+	}
+	cm := customLoc.ToMap()
+	if cm["custom_key"] != "custom_val" || cm["frame"] != 6 || cm["line_in_frame"] != 7 {
+		t.Fatalf("custom Locator.ToMap = %+v", cm)
+	}
+	var parsedLoc Locator
+	if err := json.Unmarshal([]byte(`{"kind":"jsonl","path":123,"line":"42","extra_flag":true}`), &parsedLoc); err != nil {
+		t.Fatalf("unmarshal locator with numeric/string coercion: %v", err)
+	}
+	if parsedLoc.Path != "123" || parsedLoc.Line != 42 || parsedLoc.Extra["extra_flag"] != true {
+		t.Fatalf("parsedLoc = %+v", parsedLoc)
+	}
+	if anyToString(nil) != "" || anyToString(1.5) != "1.5" || anyToString(int(7)) != "7" || anyToString(int64(8)) != "8" || anyToString(json.Number("9")) != "9" || anyToString(true) != "true" {
+		t.Fatal("anyToString branches failed")
+	}
+	if anyToInt(nil) != 0 || anyToInt(int(3)) != 3 || anyToInt(int64(4)) != 4 || anyToInt(json.Number("5")) != 5 || anyToInt("6") != 6 || anyToInt(true) != 0 {
+		t.Fatal("anyToInt branches failed")
+	}
+
+	// All Archive*Error constructors, Unwrap, Error defaults, Is, As
+	cause := errors.New("disk io error")
+	baseErr := NewArchiveError("", cause)
+	if baseErr.Error() != "disk io error" || !errors.Is(baseErr, cause) || !errors.Is(baseErr, ErrArchive) {
+		t.Fatalf("ArchiveError cause failed: %v", baseErr)
+	}
+	if NewArchiveError("").Error() != ErrArchive.Error() {
+		t.Fatal("empty ArchiveError should return ErrArchive.Error()")
+	}
+	if NewArchiveError("custom").Error() != "custom" {
+		t.Fatal("custom ArchiveError message mismatch")
+	}
+
+	offDefault := NewArchiveOfflineError("", "", "", "", "")
+	if !strings.Contains(offDefault.Error(), "unknown") {
+		t.Fatalf("offDefault = %q", offDefault.Error())
+	}
+	offCustom := NewArchiveOfflineError("m", "L", "/r", "x", "explicit offline")
+	offCustom.Cause = cause
+	if offCustom.Error() != "explicit offline" || !errors.Is(offCustom, cause) {
+		t.Fatalf("offCustom failed: %v", offCustom)
+	}
+
+	relocDefault := NewArchiveRelocatedError("", "s1", "", 0, "", "")
+	if !strings.Contains(relocDefault.Error(), "external archive") {
+		t.Fatalf("relocDefault = %q", relocDefault.Error())
+	}
+	relocCustom := NewArchiveRelocatedError("claude", "s1", "L", 0, "m", "explicit moved")
+	relocCustom.Cause = cause
+	if relocCustom.Error() != "explicit moved" || !errors.Is(relocCustom, cause) {
+		t.Fatalf("relocCustom failed: %v", relocCustom)
+	}
+	var asBase *ArchiveError
+	if !errors.As(relocCustom, &asBase) {
+		t.Fatal("errors.As(*ArchiveError) failed on ArchiveRelocatedError")
+	}
+
+	for _, e := range []error{
+		NewArchiveCorruptError("", cause),
+		NewArchiveCorruptError(""),
+		NewArchiveActiveSessionError("", cause),
+		NewArchiveActiveSessionError(""),
+		NewArchiveVerificationError("", cause),
+		NewArchiveVerificationError(""),
+	} {
+		if e.Error() == "" {
+			t.Fatalf("%T returned empty error", e)
+		}
+		if !errors.Is(e, ErrArchive) {
+			t.Fatalf("%T does not match ErrArchive", e)
+		}
 	}
 }

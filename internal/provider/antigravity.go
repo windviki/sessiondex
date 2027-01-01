@@ -39,10 +39,7 @@ func ResolveStepOutputFile(brainDir, content string) (string, bool) {
 	if !strings.Contains(content, "output.txt") {
 		return "", false
 	}
-	probe := content
-	if len(probe) > 2048 {
-		probe = probe[:2048]
-	}
+	probe := model.Truncate(content, 2048)
 	match := agyStepOutputPointerRe.FindStringSubmatch(probe)
 	if len(match) < 2 {
 		return "", false
@@ -81,7 +78,7 @@ func ResolveStepOutputFile(brainDir, content string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	return string(data), true
+	return strings.ToValidUTF8(string(data), "\uFFFD"), true
 }
 
 func agyUserText(content string) string {

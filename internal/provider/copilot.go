@@ -628,7 +628,7 @@ func cpExtractResponse(items any, forIndex bool) (string, string, []model.ToolCa
 				tools = append(tools, call)
 			}
 			tsVal := item["completedAt"]
-			if tsVal == nil {
+			if !isTruthy(tsVal) {
 				tsVal = item["startedAt"]
 			}
 			if ts := ParseISOMS(tsVal); ts > lastTS {
@@ -973,10 +973,21 @@ func normToolToken(name string) string {
 	for _, prefix := range []string{"copilot_", "vscode_", "run_in_"} {
 		if strings.HasPrefix(s, prefix) {
 			s = s[len(prefix):]
-			break
 		}
 	}
 	return cpNonAlnumRe.ReplaceAllString(s, "")
+}
+
+func unquoteJSONFragment(fragment []byte) (string, bool) {
+	quoted := make([]byte, 0, len(fragment)+2)
+	quoted = append(quoted, '"')
+	quoted = append(quoted, fragment...)
+	quoted = append(quoted, '"')
+	var parsed string
+	if err := json.Unmarshal(quoted, &parsed); err != nil {
+		return "", false
+	}
+	return parsed, true
 }
 
 func toolsCompatible(invName, roundName string) bool {
@@ -1170,8 +1181,7 @@ func ExtractSkippedResultMeta(raw []byte) (int, map[string]any, bool) {
 	}
 	if len(dmList) > 0 {
 		last := dmList[len(dmList)-1][1]
-		var parsed string
-		if json.Unmarshal(append([]byte{'"'}, append(last, '"')...), &parsed) == nil && strings.TrimSpace(parsed) != "" {
+		if parsed, ok := unquoteJSONFragment(last); ok && strings.TrimSpace(parsed) != "" {
 			detailsStr = parsed
 		}
 	}
@@ -2035,8 +2045,7 @@ func (p *CopilotProvider) chatMeta(path string) model.SessionMeta {
 			}
 			if len(titleMatches) > 0 {
 				last := titleMatches[len(titleMatches)-1][1]
-				var parsed string
-				if json.Unmarshal(append([]byte{'"'}, append(last, '"')...), &parsed) == nil {
+				if parsed, ok := unquoteJSONFragment(last); ok {
 					title = parsed
 				}
 			}
