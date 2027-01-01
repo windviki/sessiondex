@@ -126,11 +126,23 @@ func resolveArchiveSessionFilters(cfg *config.Config, agents, sessions []string)
 }
 
 func deletePlanToMap(plan *collectors.DeletePlanResult) map[string]any {
+	items := plan.Items
+	if items == nil {
+		items = []collectors.DeletePlanItem{}
+	}
+	skipped := plan.SkippedActive
+	if skipped == nil {
+		skipped = []collectors.DeletePlanItem{}
+	}
+	offline := plan.OfflineBlocked
+	if offline == nil {
+		offline = []collectors.DeletePlanItem{}
+	}
 	return map[string]any{
 		"scope":               plan.Scope,
-		"items":               plan.Items,
-		"skipped_active":      plan.SkippedActive,
-		"offline_blocked":     plan.OfflineBlocked,
+		"items":               items,
+		"skipped_active":      skipped,
+		"offline_blocked":     offline,
 		"total_live_bytes":    plan.TotalLiveBytes,
 		"total_archive_bytes": plan.TotalArchiveBytes,
 		"total_bytes":         plan.TotalBytes,
@@ -517,9 +529,29 @@ Examples:
 			}
 
 			if asJSON {
+				deleted := res.Deleted
+				if deleted == nil {
+					deleted = []collectors.DeletedRecord{}
+				}
+				skippedActive := res.SkippedActive
+				if skippedActive == nil {
+					skippedActive = []collectors.ArchiveSkipItem{}
+				}
+				offlineBlocked := res.OfflineBlocked
+				if offlineBlocked == nil {
+					offlineBlocked = []collectors.OfflineBlockedItem{}
+				}
+				errs := res.Errors
+				if errs == nil {
+					errs = []collectors.ArchiveFailureItem{}
+				}
+				liveDetails := res.LiveDetails
+				if liveDetails == nil {
+					liveDetails = map[string]*collectors.PurgeAgentResult{}
+				}
 				out := map[string]any{
 					"scope":                     res.Scope,
-					"deleted":                   res.Deleted,
+					"deleted":                   deleted,
 					"deleted_count":             res.DeletedCount,
 					"live_deleted_count":        res.LiveDeletedCount,
 					"archive_deleted_count":     res.ArchiveDeletedCount,
@@ -527,10 +559,10 @@ Examples:
 					"reclaimed_live_bytes":      res.ReclaimedLiveBytes,
 					"reclaimed_archive_bytes":   res.ReclaimedArchiveBytes,
 					"reclaimed_bytes":           res.ReclaimedBytes,
-					"skipped_active":            res.SkippedActive,
-					"offline_blocked":           res.OfflineBlocked,
-					"errors":                    res.Errors,
-					"live_details":              res.LiveDetails,
+					"skipped_active":            skippedActive,
+					"offline_blocked":           offlineBlocked,
+					"errors":                    errs,
+					"live_details":              liveDetails,
 					"compact_index_recommended": res.CompactIndexRecommended,
 					"compacted_index":           compacted,
 				}

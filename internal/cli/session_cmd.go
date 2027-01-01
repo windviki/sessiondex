@@ -81,21 +81,23 @@ func (a *App) handleSessionReadErr(err error, idx *index.Index) error {
 }
 
 func exportManifestMap(res *exporter.ExportResult) map[string]any {
+	parts := res.Parts
+	if parts == nil {
+		parts = []string{}
+	}
 	m := map[string]any{
 		"agent":      res.Agent,
 		"session_id": res.SessionID,
 		"title":      res.Title,
 		"format":     string(res.Format),
 		"mime_type":  res.MIMEType,
-		"parts":      res.Parts,
+		"parts":      parts,
 		"total":      res.Total,
 		"matched":    res.Matched,
 		"returned":   res.Returned,
+		"offset":     res.Offset,
 		"bytes":      res.Bytes,
 		"lines":      res.Lines,
-	}
-	if res.Offset > 0 {
-		m["offset"] = res.Offset
 	}
 	if res.Turns > 0 {
 		m["turns"] = res.Turns
@@ -205,28 +207,30 @@ func (a *App) newShowCmd() *cobra.Command {
 					effFmt = "auto"
 				}
 				incUsage := !noUsage
+				thresh := cfg.CacheMissThreshold
 				res, err := reader.ExportSession(idx, cfg, row.Agent, row.SessionID, exporter.Options{
-					Format:          effFmt,
-					Parts:           parts,
-					OutputPath:      output,
-					Role:            role,
-					Subagent:        subagent,
-					Tools:           splitCSV(tools),
-					TSFrom:          tsFrom,
-					TSTo:            tsTo,
-					Grep:            grep,
-					AroundMessageID: aroundPtr,
-					Context:         effCtx,
-					Start:           startPtr,
-					End:             endPtr,
-					Tail:            tailPtr,
-					Offset:          offset,
-					Limit:           effLimit,
-					MaxText:         maxText,
-					MaxThinking:     maxThinking,
-					MaxToolOutput:   maxToolOutput,
-					StripReminders:  stripReminders,
-					IncludeUsage:    &incUsage,
+					Format:             effFmt,
+					Parts:              parts,
+					OutputPath:         output,
+					Role:               role,
+					Subagent:           subagent,
+					Tools:              splitCSV(tools),
+					TSFrom:             tsFrom,
+					TSTo:               tsTo,
+					Grep:               grep,
+					AroundMessageID:    aroundPtr,
+					Context:            effCtx,
+					Start:              startPtr,
+					End:                endPtr,
+					Tail:               tailPtr,
+					Offset:             offset,
+					Limit:              effLimit,
+					MaxText:            maxText,
+					MaxThinking:        maxThinking,
+					MaxToolOutput:      maxToolOutput,
+					StripReminders:     stripReminders,
+					IncludeUsage:       &incUsage,
+					CacheMissThreshold: &thresh,
 				})
 				if err != nil {
 					return a.handleSessionReadErr(err, idx)
@@ -251,27 +255,29 @@ func (a *App) newShowCmd() *cobra.Command {
 			// When --parts is explicitly set without --format/--output, project via exporter.
 			if strings.TrimSpace(parts) != "" {
 				incUsage := !noUsage
+				thresh := cfg.CacheMissThreshold
 				res, err := reader.ExportSession(idx, cfg, row.Agent, row.SessionID, exporter.Options{
-					Format:          "json",
-					Parts:           parts,
-					Role:            role,
-					Subagent:        subagent,
-					Tools:           splitCSV(tools),
-					TSFrom:          tsFrom,
-					TSTo:            tsTo,
-					Grep:            grep,
-					AroundMessageID: aroundPtr,
-					Context:         effCtx,
-					Start:           startPtr,
-					End:             endPtr,
-					Tail:            tailPtr,
-					Offset:          offset,
-					Limit:           effLimit,
-					MaxText:         maxText,
-					MaxThinking:     maxThinking,
-					MaxToolOutput:   maxToolOutput,
-					StripReminders:  stripReminders,
-					IncludeUsage:    &incUsage,
+					Format:             "json",
+					Parts:              parts,
+					Role:               role,
+					Subagent:           subagent,
+					Tools:              splitCSV(tools),
+					TSFrom:             tsFrom,
+					TSTo:               tsTo,
+					Grep:               grep,
+					AroundMessageID:    aroundPtr,
+					Context:            effCtx,
+					Start:              startPtr,
+					End:                endPtr,
+					Tail:               tailPtr,
+					Offset:             offset,
+					Limit:              effLimit,
+					MaxText:            maxText,
+					MaxThinking:        maxThinking,
+					MaxToolOutput:      maxToolOutput,
+					StripReminders:     stripReminders,
+					IncludeUsage:       &incUsage,
+					CacheMissThreshold: &thresh,
 				})
 				if err != nil {
 					return a.handleSessionReadErr(err, idx)
@@ -581,29 +587,31 @@ func (a *App) newExportCmd() *cobra.Command {
 				return err
 			}
 
+			thresh := cfg.CacheMissThreshold
 			res, err := reader.ExportSession(idx, cfg, row.Agent, row.SessionID, exporter.Options{
-				Format:          effFmt,
-				Parts:           parts,
-				OutputPath:      output,
-				Role:            role,
-				Subagent:        subagent,
-				Tools:           splitCSV(tools),
-				TSFrom:          tsFrom,
-				TSTo:            tsTo,
-				Grep:            grep,
-				AroundMessageID: aroundPtr,
-				Context:         effCtx,
-				Start:           startPtr,
-				End:             endPtr,
-				Tail:            tailPtr,
-				Offset:          offset,
-				Limit:           limitPtr,
-				MaxText:         maxText,
-				MaxThinking:     maxThinking,
-				MaxToolOutput:   maxToolOutput,
-				StripReminders:  stripReminders,
-				SkipEmpty:       skipEmptyPtr,
-				IncludeUsage:    &incUsage,
+				Format:             effFmt,
+				Parts:              parts,
+				OutputPath:         output,
+				Role:               role,
+				Subagent:           subagent,
+				Tools:              splitCSV(tools),
+				TSFrom:             tsFrom,
+				TSTo:               tsTo,
+				Grep:               grep,
+				AroundMessageID:    aroundPtr,
+				Context:            effCtx,
+				Start:              startPtr,
+				End:                endPtr,
+				Tail:               tailPtr,
+				Offset:             offset,
+				Limit:              limitPtr,
+				MaxText:            maxText,
+				MaxThinking:        maxThinking,
+				MaxToolOutput:      maxToolOutput,
+				StripReminders:     stripReminders,
+				SkipEmpty:          skipEmptyPtr,
+				IncludeUsage:       &incUsage,
+				CacheMissThreshold: &thresh,
 			})
 			if err != nil {
 				return a.handleSessionReadErr(err, idx)
@@ -728,6 +736,22 @@ func (a *App) newStatsCmd() *cobra.Command {
 			}
 
 			if asJSON {
+				subagents := bd.Subagents
+				if subagents == nil {
+					subagents = []index.SubagentBreakdown{}
+				}
+				missEvents := bd.CacheMissEvents
+				if missEvents == nil {
+					missEvents = []index.CacheMissEvent{}
+				}
+				var archivedAt any
+				var archOnlineVal any
+				if rowStorage == "archive" {
+					if row.ArchivedAt > 0 {
+						archivedAt = row.ArchivedAt
+					}
+					archOnlineVal = archOnline
+				}
 				payload := map[string]any{
 					"agent":                row.Agent,
 					"session_id":           row.SessionID,
@@ -740,17 +764,17 @@ func (a *App) newStatsCmd() *cobra.Command {
 					"storage":              rowStorage,
 					"archive_mount":        row.ArchiveMount,
 					"archive_relpath":      row.ArchiveRelpath,
-					"archived_at":          row.ArchivedAt,
+					"archived_at":          archivedAt,
 					"source_host":          row.SourceHost,
-					"archive_online":       archOnline,
+					"archive_online":       archOnlineVal,
 					"cache_miss_threshold": bd.CacheMissThreshold,
 					"usage":                bd.Usage,
 					"usage_with_children":  bd.UsageWithChildren,
 					"main_usage":           bd.MainUsage,
 					"subagent_usage":       bd.SubagentUsage,
-					"subagents":            bd.Subagents,
+					"subagents":            subagents,
 					"parent_session":       bd.ParentSession,
-					"cache_miss_events":    bd.CacheMissEvents,
+					"cache_miss_events":    missEvents,
 				}
 				return a.writeJSON(payload)
 			}

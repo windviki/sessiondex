@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/windviki/sessiondex/internal/index"
 	"github.com/windviki/sessiondex/internal/reader"
 	"github.com/windviki/sessiondex/internal/scanner"
 	"github.com/windviki/sessiondex/internal/search"
@@ -570,6 +571,9 @@ func (a *App) newStatusCmd() *cobra.Command {
 				a.errf("%s\n", a.styleErr(err.Error()))
 				return exitErr(1)
 			}
+			if agentsList == nil {
+				agentsList = []index.AgentStats{}
+			}
 			mountsList := collectArchiveMountsSummary(cfg, idx)
 
 			var lastScanStr *string
@@ -734,6 +738,9 @@ func (a *App) newModelsCmd() *cobra.Command {
 				a.errf("%s\n", a.styleErr(err.Error()))
 				return exitErr(2)
 			}
+			if rows == nil {
+				rows = []index.ModelStat{}
+			}
 			if asJSON {
 				return a.writeJSON(map[string]any{"items": rows})
 			}
@@ -810,6 +817,9 @@ func (a *App) newAgentsCmd() *cobra.Command {
 				a.errf("%s\n", a.styleErr(err.Error()))
 				return exitErr(2)
 			}
+			if items == nil {
+				items = []index.AgentStats{}
+			}
 			if asJSON {
 				return a.writeJSON(items)
 			}
@@ -857,6 +867,9 @@ func (a *App) newToolsCmd() *cobra.Command {
 			if err != nil {
 				a.errf("%s\n", a.styleErr(err.Error()))
 				return exitErr(2)
+			}
+			if items == nil {
+				items = []index.ToolCount{}
 			}
 			if limit > 0 && len(items) > limit {
 				items = items[:limit]

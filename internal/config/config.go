@@ -239,7 +239,7 @@ func (c *Config) AllArchiveRoots() []string {
 func (c *Config) ResolvedArchiveMounts() []model.ArchiveMount {
 	seenPaths := make(map[string]bool)
 	seenOnlineIDs := make(map[string]bool)
-	var out []model.ArchiveMount
+	out := make([]model.ArchiveMount, 0)
 
 	primaryPath := ""
 	if c != nil && strings.TrimSpace(c.ArchiveDir) != "" {

@@ -628,6 +628,19 @@ func (s *Server) buildArchiveOptions(
 	}
 }
 
+func (s *Server) liveConfig() *config.Config {
+	c := s.cfg.Clone()
+	lv := s.snapshotLive()
+	c.CacheMissThreshold = lv.cacheMissThreshold
+	c.Autostart = lv.autostart
+	c.ArchiveIncludeAntigravityDB = lv.includeAntigravityDB
+	c.ArchiveIncludeOpenCodeEvents = lv.includeOpenCodeEvents
+	c.ArchiveIncludeKimiServerEvents = lv.includeKimiServerEvent
+	c.ArchiveCompressionLevel = lv.compressionLevel
+	c.ArchiveFrameTargetKB = lv.frameTargetKB
+	return c
+}
+
 func (s *Server) archiveDefaultsMap() map[string]any {
 	lv := s.snapshotLive()
 	return map[string]any{

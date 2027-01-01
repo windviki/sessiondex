@@ -18,6 +18,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/windviki/sessiondex/internal/cli"
+	"github.com/windviki/sessiondex/internal/config"
 	"github.com/windviki/sessiondex/internal/model"
 )
 
@@ -272,7 +274,7 @@ func TestMainBinaryServeHTTPWebAndMCP(t *testing.T) {
 	}
 	callRes, err := mcpSess.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "search_sessions",
-		Arguments: map[string]any{"query": "E2EBINARY"},
+		Arguments: map[string]any{"q": "E2EBINARY"},
 	})
 	if err != nil || callRes.IsError || len(callRes.Content) == 0 {
 		t.Fatalf("MCP HTTP search_sessions failed: err=%v res=%+v", err, callRes)
@@ -280,5 +282,87 @@ func TestMainBinaryServeHTTPWebAndMCP(t *testing.T) {
 	tc, ok := callRes.Content[0].(*mcp.TextContent)
 	if !ok || !strings.Contains(tc.Text, sid) {
 		t.Fatalf("MCP HTTP search_sessions missing %s: %+v", sid, callRes.Content)
+	}
+}
+
+func TestWireDefaultServeFunc(t *testing.T) {
+	orig := cli.DefaultServeFunc
+	t.Cleanup(func() { cli.DefaultServeFunc = orig })
+	cli.DefaultServeFunc = nil
+	wireDefaultServeFunc()
+	if cli.DefaultServeFunc == nil {
+		t.Fatal("wireDefaultServeFunc did not register cli.DefaultServeFunc")
+	}
+	dir := t.TempDir()
+	port := freeTCPPort(t)
+	cfg := &config.Config{
+		CacheDir:   filepath.Join(dir, "cache"),
+		IndexPath:  filepath.Join(dir, "cache", "index.sqlite"),
+		Host:       "127.0.0.1",
+		Port:       port,
+		WebEnabled: true,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- cli.DefaultServeFunc(ctx, cfg, cli.ServeOptions{
+			Host:       "127.0.0.1",
+			Port:       port,
+			WebEnabled: true,
+			NoScan:     true,
+		})
+	}()
+	// Wait briefly for server readiness then cancel gracefully
+	client := &http.Client{Timeout: 500 * time.Millisecond, Transport: &http.Transport{Proxy: nil}}
+	deadline := time.Now().Add(3 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/health", port))
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == 200 {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("DefaultServeFunc returned error: %v", err)
+	}
+	if !ready {
+		t.Fatal("wired server did not become healthy before timeout")
+	}
+}
+
+// Covers test_windows.py::test_cli_json_pipe_is_utf8_under_legacy_locale:
+// piped --json CLI stdout is always valid UTF-8 with CJK characters intact.
+func TestMainBinaryJSONPipeUTF8(t *testing.T) {
+	bin := buildTestBinary(t)
+	fakeHome := t.TempDir()
+	env := append(isolatedEnv(fakeHome), "LC_ALL=C", "LANG=C")
+
+	sid := "e2e00002-1111-2222-3333-444455556666"
+	writeSampleClaudeSession(t, filepath.Join(fakeHome, "providers", "claude"), sid, "中文管道UTF8测试")
+
+	scanCmd := exec.Command(bin, "scan", "--quiet")
+	scanCmd.Env = env
+	if out, err := scanCmd.CombinedOutput(); err != nil {
+		t.Fatalf("scan failed: %v\n%s", err, string(out))
+	}
+
+	srchCmd := exec.Command(bin, "search", "中文管道UTF8测试", "--agent", "claude", "--json")
+	srchCmd.Env = env
+	out, err := srchCmd.Output()
+	if err != nil {
+		t.Fatalf("piped search --json failed: %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(out, &body); err != nil {
+		t.Fatalf("piped JSON invalid UTF-8/JSON: %v\n%s", err, string(out))
+	}
+	if total, _ := body["total"].(float64); total < 1 {
+		t.Fatalf("expected >=1 hit for CJK UTF-8 query, got %#v", body)
 	}
 }

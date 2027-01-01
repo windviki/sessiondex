@@ -64,6 +64,7 @@ func parseBatchSessionRefs(body map[string]any) ([]batchSessionRef, error) {
 
 func enrichArchivePlanItem(it collectors.ArchivePlanItem, resolvedSID string) map[string]any {
 	m := structToMap(it)
+	ensureNonNilSliceField(m, "session_ids")
 	treeCount := len(it.SessionIDs)
 	if treeCount == 0 {
 		treeCount = 1
@@ -73,6 +74,21 @@ func enrichArchivePlanItem(it collectors.ArchivePlanItem, resolvedSID string) ma
 		m["is_child_lookup"] = resolvedSID != it.RootSessionID
 	}
 	return m
+}
+
+func normalizeDeletePlanItem(it collectors.DeletePlanItem) collectors.DeletePlanItem {
+	if it.SessionIDs == nil {
+		it.SessionIDs = []string{}
+	}
+	if it.ArchiveBundles == nil {
+		it.ArchiveBundles = []collectors.ArchivedBundleRef{}
+	}
+	for i := range it.ArchiveBundles {
+		if it.ArchiveBundles[i].SessionIDs == nil {
+			it.ArchiveBundles[i].SessionIDs = []string{}
+		}
+	}
+	return it
 }
 
 // -- Single-Session Archive Plan & Run ----------------------------------------
@@ -523,7 +539,7 @@ func (s *Server) handleSessionDeletePlan(w http.ResponseWriter, r *http.Request)
 	sqliteNote := sqliteNoteFor([]string{resolvedAgent}, "delete")
 
 	if len(dp.SkippedActive) > 0 {
-		it := dp.SkippedActive[0]
+		it := normalizeDeletePlanItem(dp.SkippedActive[0])
 		var offMount any
 		if it.ArchiveOffline {
 			offMount = map[string]any{
@@ -554,7 +570,7 @@ func (s *Server) handleSessionDeletePlan(w http.ResponseWriter, r *http.Request)
 	}
 
 	if len(dp.OfflineBlocked) > 0 {
-		it := dp.OfflineBlocked[0]
+		it := normalizeDeletePlanItem(dp.OfflineBlocked[0])
 		writeJSON(w, http.StatusOK, map[string]any{
 			"agent":           resolvedAgent,
 			"session_id":      resolvedSID,
@@ -585,7 +601,7 @@ func (s *Server) handleSessionDeletePlan(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	it := dp.Items[0]
+	it := normalizeDeletePlanItem(dp.Items[0])
 	writeJSON(w, http.StatusOK, map[string]any{
 		"agent":            resolvedAgent,
 		"session_id":       resolvedSID,
@@ -666,7 +682,7 @@ func (s *Server) executeSingleDelete(
 	}
 
 	if len(dp.SkippedActive) > 0 {
-		it := dp.SkippedActive[0]
+		it := normalizeDeletePlanItem(dp.SkippedActive[0])
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"detail":        fmt.Sprintf("session is currently active or locked: %s", it.ActiveReason),
 			"error":         "session_active",
@@ -676,7 +692,7 @@ func (s *Server) executeSingleDelete(
 		return
 	}
 	if len(dp.OfflineBlocked) > 0 {
-		it := dp.OfflineBlocked[0]
+		it := normalizeDeletePlanItem(dp.OfflineBlocked[0])
 		writeOfflineError(w, &model.ArchiveOfflineError{
 			MountID:  it.OfflineMountID,
 			Label:    it.OfflineMountLabel,
@@ -1180,6 +1196,7 @@ func (s *Server) handleSessionRestore(w http.ResponseWriter, r *http.Request) {
 	}
 
 	out := structToMap(res)
+	ensureNonNilSliceField(out, "restored_paths")
 	out["ok"] = true
 	out["agent"] = resolvedAgent
 	out["session_id"] = resolvedSID
@@ -1671,7 +1688,7 @@ func (s *Server) handleBatchDeletePlan(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			seenRoots[rk] = true
-			itemsOut = append(itemsOut, it)
+			itemsOut = append(itemsOut, normalizeDeletePlanItem(it))
 			if (effScope == "all" || effScope == "live") && it.HasLive {
 				totLive += it.LiveBytes
 			}
@@ -1685,7 +1702,7 @@ func (s *Server) handleBatchDeletePlan(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			seenRoots[rk] = true
-			skippedOut = append(skippedOut, it)
+			skippedOut = append(skippedOut, normalizeDeletePlanItem(it))
 			if effScope == "live" {
 				skippedB += it.LiveBytes
 			} else {
@@ -1698,7 +1715,7 @@ func (s *Server) handleBatchDeletePlan(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			seenRoots[rk] = true
-			offlineOut = append(offlineOut, it)
+			offlineOut = append(offlineOut, normalizeDeletePlanItem(it))
 		}
 	}
 
@@ -1942,6 +1959,11 @@ func (s *Server) handleBatchDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	out := structToMap(res)
+	ensureNonNilSliceField(out, "deleted")
+	ensureNonNilSliceField(out, "skipped_active")
+	ensureNonNilSliceField(out, "offline_blocked")
+	ensureNonNilSliceField(out, "errors")
+	ensureNonNilMapField(out, "live_details")
 	out["ok"] = true
 	out["not_found"] = notFound
 	out["compacted_index"] = compacted
@@ -2036,6 +2058,8 @@ func (s *Server) handleMaintenanceCleanCaches(w http.ResponseWriter, r *http.Req
 	}
 
 	out := structToMap(res)
+	ensureNonNilSliceField(out, "cleaned")
+	ensureNonNilSliceField(out, "skipped")
 	out["ok"] = true
 	writeJSON(w, http.StatusOK, out)
 }
@@ -2046,7 +2070,12 @@ func (s *Server) handleMaintenanceDedupPreview(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	out := structToMap(res)
+	ensureNonNilSliceField(out, "exact_duplicates")
+	ensureNonNilSliceField(out, "prefix_superseded")
+	ensureNonNilSliceField(out, "diverged_groups")
+	ensureNonNilSliceField(out, "removed_paths")
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleMaintenanceDedupApply(w http.ResponseWriter, r *http.Request) {
@@ -2068,6 +2097,10 @@ func (s *Server) handleMaintenanceDedupApply(w http.ResponseWriter, r *http.Requ
 	}
 
 	out := structToMap(res)
+	ensureNonNilSliceField(out, "exact_duplicates")
+	ensureNonNilSliceField(out, "prefix_superseded")
+	ensureNonNilSliceField(out, "diverged_groups")
+	ensureNonNilSliceField(out, "removed_paths")
 	if res.RemovedCount > 0 {
 		scanIdx, err := s.openIndex()
 		if err != nil {
