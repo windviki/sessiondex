@@ -967,7 +967,10 @@ func (a *AntigravityArchiver) CollectTree(item *ArchivePlanItem, opts ArchiveOpt
 
 		if cm.AuthTranscript != "" && isRegularFile(cm.AuthTranscript) {
 			trRel := fmt.Sprintf("brain/%s/.system_generated/logs/%s", cid, filepath.Base(cm.AuthTranscript))
-			parsed, _ := agyProv.IterMessages(smeta, true)
+			parsed, perr := agyProv.IterMessages(smeta, true)
+			if perr != nil {
+				return nil, fmt.Errorf("read antigravity transcript %s: %w", cm.AuthTranscript, perr)
+			}
 			for _, mwr := range parsed {
 				rec := mwr.Record
 				var hydratedFiles []string
@@ -1529,7 +1532,17 @@ func (a *CopilotArchiver) allVSCodeUserDirs() []string {
 		return nil
 	}
 	home := config.HomeDir()
-	dirs := config.VSCodeUserDirs(home)
+	dirs := append([]string{}, config.VSCodeUserDirs(home)...)
+	dataHome := filepath.Join(home, ".local", "share")
+	if os.Getenv("SESSIONDEX_FAKE_HOME") == "" {
+		if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+			dataHome = xdg
+		}
+	}
+	dirs = append(dirs,
+		filepath.Join(dataHome, "code-server", "User"),
+		filepath.Join(home, ".vscode-server", "data", "User"),
+	)
 	out := make([]string, 0, len(dirs))
 	seen := make(map[string]bool, len(dirs))
 	for _, d := range dirs {
@@ -2306,18 +2319,130 @@ func buildVSCodeRequestRecords(
 			if md == nil {
 				md = map[string]any{}
 			}
-			// 1. Hydrate tool outputs from request.result.metadata.toolCallResults.
-			if tcr, ok := md["toolCallResults"].(map[string]any); ok {
+			// 1. Hydrate tool outputs from request.result.metadata.toolCallResults
+			//    (Pass 1: direct toolCallId match; Pass 2: toolCallRounds[].toolCalls[].id correlation).
+			if tcr, ok := md["toolCallResults"].(map[string]any); ok && len(tcr) > 0 && len(tools) > 0 {
+				applyTCR := func(call *model.ToolCall, entry any) {
+					if call.Output == "" {
+						if flat := provider.FlattenPromptElement(entry); flat != "" {
+							call.Output = flat
+							call.ResultPreview = model.Truncate(flat, 500)
+						}
+					}
+					if em, ok := entry.(map[string]any); ok && (boolVal(em["isError"]) || boolVal(em["is_error"])) {
+						call.IsError = true
+					}
+				}
+				attached := make(map[int]bool, len(tools))
+				usedKeys := make(map[string]bool, len(tcr))
 				for i := range tools {
 					cid := tools[i].CallID
-					if cid != "" && tools[i].Output == "" {
+					if cid != "" {
 						if entry, exists := tcr[cid]; exists {
-							if flat := provider.FlattenPromptElement(entry); flat != "" {
-								tools[i].Output = flat
-								tools[i].ResultPreview = model.Truncate(flat, 500)
+							applyTCR(&tools[i], entry)
+							attached[i] = true
+							usedKeys[cid] = true
+						}
+					}
+				}
+				if len(attached) < len(tools) {
+					if rounds, ok := md["toolCallRounds"].([]any); ok {
+						var roundCalls []map[string]any
+						for _, rnd := range rounds {
+							rm, ok := rnd.(map[string]any)
+							if !ok {
+								continue
 							}
-							if em, ok := entry.(map[string]any); ok && (boolVal(em["isError"]) || boolVal(em["is_error"])) {
-								tools[i].IsError = true
+							tcs, ok := rm["toolCalls"].([]any)
+							if !ok {
+								continue
+							}
+							for _, tc := range tcs {
+								if tcm, ok := tc.(map[string]any); ok {
+									if id, ok := tcm["id"].(string); ok && id != "" {
+										roundCalls = append(roundCalls, tcm)
+									}
+								}
+							}
+						}
+						if len(roundCalls) == len(tools) {
+							for idx, rc := range roundCalls {
+								if attached[idx] {
+									continue
+								}
+								rcID, _ := rc["id"].(string)
+								if entry, exists := tcr[rcID]; exists && !usedKeys[rcID] {
+									applyTCR(&tools[idx], entry)
+									attached[idx] = true
+									usedKeys[rcID] = true
+								}
+							}
+						} else if len(roundCalls) > 0 {
+							var unmatchedTools []int
+							for idx := range tools {
+								if !attached[idx] {
+									unmatchedTools = append(unmatchedTools, idx)
+								}
+							}
+							var unmatchedRCs []map[string]any
+							for _, rc := range roundCalls {
+								rcID, _ := rc["id"].(string)
+								if _, exists := tcr[rcID]; exists && !usedKeys[rcID] {
+									unmatchedRCs = append(unmatchedRCs, rc)
+								}
+							}
+							if len(unmatchedTools) == len(unmatchedRCs) {
+								for i, idx := range unmatchedTools {
+									rcID, _ := unmatchedRCs[i]["id"].(string)
+									applyTCR(&tools[idx], tcr[rcID])
+									attached[idx] = true
+									usedKeys[rcID] = true
+								}
+							} else {
+								normTok := func(name string) string {
+									s := strings.ToLower(name)
+									for _, pref := range []string{"copilot_", "vscode_", "run_in_"} {
+										if strings.HasPrefix(s, pref) {
+											s = s[len(pref):]
+											break
+										}
+									}
+									var b strings.Builder
+									for _, r := range s {
+										if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+											b.WriteRune(r)
+										}
+									}
+									return b.String()
+								}
+								compat := func(invName, roundName string) bool {
+									a, b := normTok(invName), normTok(roundName)
+									if a == "" || b == "" || a == b || strings.Contains(b, a) || strings.Contains(a, b) {
+										return true
+									}
+									aliases := map[string]string{
+										"listdirectory":   "listdir",
+										"listdir":         "listdirectory",
+										"findfiles":       "filesearch",
+										"findtextinfiles": "grepsearch",
+									}
+									return aliases[a] == b
+								}
+								rcCur := 0
+								for _, idx := range unmatchedTools {
+									for rcCur < len(unmatchedRCs) {
+										rc := unmatchedRCs[rcCur]
+										if compat(tools[idx].Name, strVal(rc["name"])) {
+											rcID, _ := rc["id"].(string)
+											applyTCR(&tools[idx], tcr[rcID])
+											attached[idx] = true
+											usedKeys[rcID] = true
+											rcCur++
+											break
+										}
+										rcCur++
+									}
+								}
 							}
 						}
 					}
@@ -2396,7 +2521,7 @@ func (a *CopilotArchiver) DiscoverTrees(opts ArchiveOptions, sessionIDs map[stri
 			return chatFiles[i] < chatFiles[j]
 		})
 		authChat := chatFiles[0]
-		hMeta, _ := parseVSCodeChatLossless(authChat)
+		hMeta, reqs := parseVSCodeChatLossless(authChat)
 		sid := hMeta.sessionID
 		if sid == "" {
 			sid = grp.sid
@@ -2413,10 +2538,50 @@ func (a *CopilotArchiver) DiscoverTrees(opts ArchiveOptions, sessionIDs map[stri
 			mtimeMs = st.ModTime().UnixMilli()
 		}
 		firstTS := hMeta.creation
+		lastTS := firstTS
+		var firstUserMsg string
+		for _, req := range reqs {
+			for _, tsField := range []string{"timestamp", "responseTimestamp"} {
+				if t := provider.ParseISOMS(req[tsField]); t > 0 {
+					if firstTS == 0 || t < firstTS {
+						firstTS = t
+					}
+					if t > lastTS {
+						lastTS = t
+					}
+				}
+			}
+			if firstUserMsg == "" {
+				var ut string
+				switch m := req["message"].(type) {
+				case string:
+					ut = m
+				case map[string]any:
+					if s, ok := m["text"].(string); ok {
+						ut = s
+					} else if parts, ok := m["parts"].([]any); ok {
+						var chunks []string
+						for _, p := range parts {
+							if pm, ok := p.(map[string]any); ok {
+								if s, ok := pm["text"].(string); ok && s != "" {
+									chunks = append(chunks, s)
+								}
+							}
+						}
+						ut = strings.Join(chunks, " ")
+					}
+				}
+				if cleaned := strings.Join(strings.Fields(ut), " "); cleaned != "" {
+					firstUserMsg = model.Truncate(cleaned, 120)
+				}
+			}
+		}
 		if firstTS == 0 {
 			firstTS = mtimeMs
 		}
-		lastTS := mtimeMs
+		if lastTS == 0 || mtimeMs > lastTS {
+			lastTS = mtimeMs
+		}
 
 		stateVSCDB := filepath.Join(grp.wsDir, "state.vscdb")
 		if !isRegularFile(stateVSCDB) && grp.isEmptyWin {
@@ -2438,6 +2603,9 @@ func (a *CopilotArchiver) DiscoverTrees(opts ArchiveOptions, sessionIDs map[stri
 		title := hMeta.title
 		if title == "" {
 			title = strVal(entry["title"])
+		}
+		if title == "" {
+			title = firstUserMsg
 		}
 		if lmd, ok := anyToInt64(entry["lastMessageDate"]); ok && lmd > lastTS {
 			lastTS = lmd

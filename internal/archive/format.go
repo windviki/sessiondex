@@ -2386,6 +2386,11 @@ func ReadContextTextByLocator(bundlePath string, loc model.Locator, maxChars int
 		maxChars = defaultContextMaxChars
 	}
 	obj, err := ReadCanonicalLine(bundlePath, loc.SessionIdx, loc.Frame, loc.LineInFrame)
+	if err == nil && loc.Seq > 0 {
+		if gotSeq, ok := anyToInt64(obj["seq"]); !ok || int(gotSeq) != loc.Seq {
+			obj, err = ReadCanonicalBySeq(bundlePath, loc.SessionIdx, loc.Seq)
+		}
+	}
 	if err != nil {
 		// Fallback to seq lookup if frame/line coordinates were omitted or stale
 		obj, err = ReadCanonicalBySeq(bundlePath, loc.SessionIdx, loc.Seq)
@@ -2714,12 +2719,27 @@ func VerifyBundle(bundlePath string, deep bool) (*VerifyResult, error) {
 	}
 
 	if deep {
-		if len(manifest.Sessions) == 0 {
+		rawSessions, ok := rawManMap["sessions"].([]any)
+		if !ok || len(rawSessions) == 0 || len(manifest.Sessions) == 0 || len(rawSessions) != len(manifest.Sessions) {
 			return nil, model.NewArchiveVerificationError(fmt.Sprintf("manifest['sessions'] empty or invalid in %s", bundlePath))
 		}
 
 		// Verify every canonical session stream and frame index.
-		for _, sInfo := range manifest.Sessions {
+		for sPos, sInfo := range manifest.Sessions {
+			rawSessMap, ok := rawSessions[sPos].(map[string]any)
+			if !ok {
+				return nil, model.NewArchiveVerificationError(fmt.Sprintf("manifest['sessions'][%d] invalid in %s", sPos, bundlePath))
+			}
+			if mc, hasMC := anyToInt64(rawSessMap["msg_count"]); !hasMC || mc < 0 {
+				return nil, model.NewArchiveVerificationError(
+					fmt.Sprintf("missing or invalid msg_count for session %q in %s", sInfo.SessionID, bundlePath),
+				)
+			}
+			if crb, hasCRB := anyToInt64(rawSessMap["canonical_raw_bytes"]); !hasCRB || crb < 0 {
+				return nil, model.NewArchiveVerificationError(
+					fmt.Sprintf("missing or invalid canonical_raw_bytes for session %q in %s", sInfo.SessionID, bundlePath),
+				)
+			}
 			canonMember := sInfo.CanonicalMember
 			framesMember := sInfo.FramesMember
 			canonSpec, hasCanon := manifest.Members[canonMember]
@@ -2878,12 +2898,16 @@ func VerifyBundle(bundlePath string, deep bool) (*VerifyResult, error) {
 		if err != nil {
 			return nil, model.NewArchiveCorruptError(fmt.Sprintf("malformed raw/manifest.json in %s: %v", bundlePath, err), err)
 		}
-		if _, ok := rawRMMap["entries"].([]any); !ok {
+		rawRMEntries, ok := rawRMMap["entries"].([]any)
+		if !ok {
 			return nil, model.NewArchiveVerificationError(fmt.Sprintf("invalid raw/manifest.json structure in %s", bundlePath))
 		}
 		var rawManifest RawManifest
 		if err := json.Unmarshal(rawRMBytes, &rawManifest); err != nil {
 			return nil, model.NewArchiveCorruptError(fmt.Sprintf("malformed raw/manifest.json in %s: %v", bundlePath, err), err)
+		}
+		if len(rawRMEntries) != len(rawManifest.Entries) {
+			return nil, model.NewArchiveVerificationError(fmt.Sprintf("invalid raw/manifest.json entries length in %s", bundlePath))
 		}
 
 		expectedTarEntries := map[string]map[string]RawManifestEntry{
@@ -2893,7 +2917,7 @@ func VerifyBundle(bundlePath string, deep bool) (*VerifyResult, error) {
 		expectedDBEntries := make(map[string]RawManifestEntry)
 		expectedMediaEntries := make(map[string][]RawManifestEntry)
 
-		for _, rEnt := range rawManifest.Entries {
+		for ePos, rEnt := range rawManifest.Entries {
 			normRel, err := SafeRelPath(rEnt.Relpath)
 			if err != nil {
 				return nil, model.NewArchiveCorruptError(fmt.Sprintf("unsafe relpath in raw/manifest.json: %v", err), err)
@@ -2905,6 +2929,15 @@ func VerifyBundle(bundlePath string, deep bool) (*VerifyResult, error) {
 					)
 				}
 				continue
+			}
+			rawEntMap, ok := rawRMEntries[ePos].(map[string]any)
+			if !ok {
+				return nil, model.NewArchiveVerificationError(fmt.Sprintf("invalid raw/manifest.json entry at %d in %s", ePos, bundlePath))
+			}
+			if sz, hasSize := anyToInt64(rawEntMap["size"]); !hasSize || sz < 0 {
+				return nil, model.NewArchiveVerificationError(
+					fmt.Sprintf("missing or invalid size for raw entry %q in %s", normRel, bundlePath),
+				)
 			}
 			stored := rEnt.StoredMember
 			if _, ok := manifest.Members[stored]; !ok {

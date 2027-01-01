@@ -355,6 +355,18 @@ func (p *ArchiveProvider) ReadRaw(loc model.Locator) (map[string]any, error) {
 	}
 	obj, err := ReadCanonicalLine(bundlePath, loc.SessionIdx, loc.Frame, loc.LineInFrame)
 	if err == nil {
+		if loc.Seq > 0 {
+			if gotSeq, ok := anyToInt64(obj["seq"]); ok && int(gotSeq) == loc.Seq {
+				return obj, nil
+			}
+			// Frame/line coordinates were omitted (zero-valued) or stale; fall back to seq lookup.
+			bySeq, seqErr := ReadCanonicalBySeq(bundlePath, loc.SessionIdx, loc.Seq)
+			if seqErr == nil {
+				return bySeq, nil
+			}
+			return nil, fmt.Errorf("read canonical record (session_idx=%d frame=%d line=%d seq=%d): %w",
+				loc.SessionIdx, loc.Frame, loc.LineInFrame, loc.Seq, seqErr)
+		}
 		return obj, nil
 	}
 	// Fallback: look up frame by seq if line/frame index wasn't populated.

@@ -720,7 +720,9 @@ func CheckRelocatedSession(archiveRoots []string, agent, sessionID string) (*Rel
 		var best matchVal
 		first := true
 		for _, mv := range exactMatches {
-			if first || mv.movedAt > best.movedAt {
+			if first || mv.movedAt > best.movedAt ||
+				(mv.movedAt == best.movedAt && (mv.stub.Agent < best.stub.Agent ||
+					(mv.stub.Agent == best.stub.Agent && mv.stub.SessionID < best.stub.SessionID))) {
 				best = mv
 				first = false
 			}
