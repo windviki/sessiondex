@@ -123,6 +123,16 @@ func TestWebUIHTMLContractAndJSHelpersParity(t *testing.T) {
 		`renderArchiveMountsSection`,
 		`function cliCommandFor(`,
 		`function restoreCommandFor(`,
+		`viewport-fit=cover`,
+		`100dvh`,
+		`touch-action: manipulation`,
+		`overscroll-behavior: contain`,
+		`env(safe-area-inset-bottom)`,
+		`id="drawerBackdrop"`,
+		`id="btnCloseSidebar"`,
+		`id="btnCloseFilters"`,
+		`syncDrawerBackdrop`,
+		`positionDropdownMenu`,
 	} {
 		if !strings.Contains(html, tok) {
 			t.Fatalf("index.html missing expected UI token %q", tok)
