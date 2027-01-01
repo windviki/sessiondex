@@ -1736,6 +1736,13 @@ func (a *QoderArchiver) PurgeTrees(items []ArchivePlanItem, opts ArchiveOptions)
 	for i := range items {
 		item := items[i]
 		sid := item.RootSessionID
+		if sid == "" || sid == "." || sid == ".." || strings.ContainsAny(sid, `/\`) {
+			skipped = append(skipped, PurgeSkipItem{
+				RootSessionID: sid,
+				Reason:        "unsafe/protected session id",
+			})
+			continue
+		}
 		if reason := a.CheckActive(&item, opts); reason != "" {
 			skipped = append(skipped, PurgeSkipItem{
 				RootSessionID: sid,
@@ -2436,6 +2443,13 @@ func (a *KimiArchiver) PurgeTrees(items []ArchivePlanItem, opts ArchiveOptions) 
 	for i := range items {
 		item := items[i]
 		sid := item.RootSessionID
+		if sid == "" || sid == "." || sid == ".." || strings.ContainsAny(sid, `/\`) {
+			skipped = append(skipped, PurgeSkipItem{
+				RootSessionID: sid,
+				Reason:        "unsafe/protected session id",
+			})
+			continue
+		}
 		if reason := a.CheckActive(&item, opts); reason != "" {
 			skipped = append(skipped, PurgeSkipItem{
 				RootSessionID: sid,

@@ -405,7 +405,7 @@ func TestDeleteLiveArchivedDualResidentActiveOfflineStaleBatchAndCompact(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	reindexSurvivingArchiveBundles(idx, []ArchivedBundleRef{{
+	reindexSurvivingArchiveBundles(idx, cfg, []ArchivedBundleRef{{
 		MountID:       "cold-del-1",
 		MountLabel:    "Cold USB",
 		MountRoot:     coldDir,
@@ -642,7 +642,7 @@ func TestPlanRestoreAndRestoreSessionLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reindexSurvivingArchiveBundles(idx, []ArchivedBundleRef{{
+	reindexSurvivingArchiveBundles(idx, cfg, []ArchivedBundleRef{{
 		MountID: "cold-res-1", MountLabel: "Cold", MountRoot: coldDir,
 		Relpath: coldRes.Relpath, Path: coldRes.Path, ArchiveID: coldRes.ArchiveID,
 		RootSessionID: sidOff, SessionIDs: []string{sidOff}, BundleBytes: coldRes.BundleBytes,

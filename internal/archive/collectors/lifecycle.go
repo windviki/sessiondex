@@ -177,8 +177,44 @@ func RunArchive(idx *index.Index, cfg *config.Config, opts RunArchiveOptions) (*
 	plan := opts.Plan
 	if plan == nil {
 		planOpts := opts.PlanOptions
+		// Bidirectionally reconcile unset ArchiveOptions fields between
+		// opts.Archive and opts.PlanOptions.Archive so callers may supply
+		// options on either field without mismatch between plan & execution.
 		if planOpts.Archive.ActiveGraceSeconds == nil && archOpts.ActiveGraceSeconds != nil {
-			planOpts.Archive = archOpts
+			planOpts.Archive.ActiveGraceSeconds = archOpts.ActiveGraceSeconds
+		} else if archOpts.ActiveGraceSeconds == nil && planOpts.Archive.ActiveGraceSeconds != nil {
+			archOpts.ActiveGraceSeconds = planOpts.Archive.ActiveGraceSeconds
+		}
+		if planOpts.Archive.IncludeAntigravityDB || archOpts.IncludeAntigravityDB {
+			planOpts.Archive.IncludeAntigravityDB = true
+			archOpts.IncludeAntigravityDB = true
+		}
+		if planOpts.Archive.IncludeOpenCodeEvents || archOpts.IncludeOpenCodeEvents {
+			planOpts.Archive.IncludeOpenCodeEvents = true
+			archOpts.IncludeOpenCodeEvents = true
+		}
+		if planOpts.Archive.IncludeKimiServerEvents || archOpts.IncludeKimiServerEvents {
+			planOpts.Archive.IncludeKimiServerEvents = true
+			archOpts.IncludeKimiServerEvents = true
+		}
+		if planOpts.Archive.ForceOnlineSQLite || archOpts.ForceOnlineSQLite {
+			planOpts.Archive.ForceOnlineSQLite = true
+			archOpts.ForceOnlineSQLite = true
+		}
+		if planOpts.Archive.SourceHost == "" && archOpts.SourceHost != "" {
+			planOpts.Archive.SourceHost = archOpts.SourceHost
+		} else if archOpts.SourceHost == "" && planOpts.Archive.SourceHost != "" {
+			archOpts.SourceHost = planOpts.Archive.SourceHost
+		}
+		if planOpts.Archive.FrameTargetKB == 0 && archOpts.FrameTargetKB != 0 {
+			planOpts.Archive.FrameTargetKB = archOpts.FrameTargetKB
+		} else if archOpts.FrameTargetKB == 0 && planOpts.Archive.FrameTargetKB != 0 {
+			archOpts.FrameTargetKB = planOpts.Archive.FrameTargetKB
+		}
+		if planOpts.Archive.CompressionLevel == 0 && archOpts.CompressionLevel != 0 {
+			planOpts.Archive.CompressionLevel = archOpts.CompressionLevel
+		} else if archOpts.CompressionLevel == 0 && planOpts.Archive.CompressionLevel != 0 {
+			archOpts.CompressionLevel = planOpts.Archive.CompressionLevel
 		}
 		var err error
 		plan, err = PlanArchive(idx, cfg, planOpts)
@@ -1721,7 +1757,7 @@ func DeleteSessions(idx *index.Index, cfg *config.Config, opts DeleteOptions) (*
 			}
 		} else {
 			if len(survivingArchivesToReindex) > 0 {
-				reindexSurvivingArchiveBundles(idx, survivingArchivesToReindex)
+				reindexSurvivingArchiveBundles(idx, cfg, survivingArchivesToReindex)
 			}
 			if len(survivingLiveToReindex) > 0 && cfg != nil {
 				reindexSurvivingLiveSessions(idx, cfg, survivingLiveToReindex)
@@ -2199,13 +2235,23 @@ func rebindBundleInIndex(
 			if st, serr := os.Stat(res.Path); serr == nil {
 				mtimeNS = st.ModTime().UnixNano()
 			}
+			rootSID := res.Manifest.RootSessionID
+			if rootSID == "" && len(res.Manifest.Sessions) > 0 {
+				rootSID = res.Manifest.Sessions[0].SessionID
+			}
+			state := map[string]any{
+				"schema":                archive.SDXSchema,
+				"archive_id":            res.Manifest.ArchiveID,
+				"sessions":              len(res.Manifest.Sessions),
+				"canonical_tree_sha256": res.Manifest.CanonicalTreeSHA256,
+			}
 			_ = idx.SetSource(
 				sdxURI,
 				res.Manifest.Agent,
-				res.Manifest.RootSessionID,
+				res.Manifest.Agent+":"+rootSID,
 				res.BundleBytes,
 				mtimeNS,
-				nil,
+				state,
 				"archive",
 				mount.MountID,
 			)
@@ -2214,7 +2260,14 @@ func rebindBundleInIndex(
 	return allRebound
 }
 
-func reindexSurvivingArchiveBundles(idx *index.Index, bundles []ArchivedBundleRef) {
+func reindexSurvivingArchiveBundles(idx *index.Index, cfg *config.Config, bundles []ArchivedBundleRef) {
+	var msgOpts index.UpsertMessageOptions
+	var thrArgs []int
+	if cfg != nil {
+		msgOpts.TextCap = cfg.ArchiveStoreExcerptCap
+		msgOpts.ToolOutputCap = cfg.ArchiveIndexToolOutputCap
+		thrArgs = []int{cfg.CacheMissThreshold}
+	}
 	seen := make(map[string]bool)
 	for _, bRef := range bundles {
 		if seen[bRef.Path] || !isRegularFile(bRef.Path) {
@@ -2268,16 +2321,43 @@ func reindexSurvivingArchiveBundles(idx *index.Index, bundles []ArchivedBundleRe
 					Relpath: bRef.Relpath,
 				},
 				func(rec model.MessageRecord, _ map[string]any) error {
-					_, uerr := idx.UpsertMessage(rec, rowID)
+					_, uerr := idx.UpsertMessage(rec, rowID, msgOpts)
 					return uerr
 				},
 			)
-			_ = idx.RefreshSessionStats(rowID)
+			_ = idx.RefreshSessionStats(rowID, thrArgs...)
+			_ = idx.FillSessionTitle(rowID)
+		}
+		if st, serr := os.Stat(bRef.Path); serr == nil {
+			rootSID := manifest.RootSessionID
+			if rootSID == "" && len(manifest.Sessions) > 0 {
+				rootSID = manifest.Sessions[0].SessionID
+			}
+			state := map[string]any{
+				"schema":                archive.SDXSchema,
+				"archive_id":            manifest.ArchiveID,
+				"sessions":              len(manifest.Sessions),
+				"canonical_tree_sha256": manifest.CanonicalTreeSHA256,
+			}
+			_ = idx.SetSource(
+				sdxURI,
+				manifest.Agent,
+				manifest.Agent+":"+rootSID,
+				st.Size(),
+				st.ModTime().UnixNano(),
+				state,
+				"archive",
+				bRef.MountID,
+			)
 		}
 	}
 }
 
 func reindexSurvivingLiveSessions(idx *index.Index, cfg *config.Config, byAgent map[string][]string) {
+	var thrArgs []int
+	if cfg != nil {
+		thrArgs = []int{cfg.CacheMissThreshold}
+	}
 	pOpts := providerOptionsFromConfig(cfg)
 	for agent, sids := range byAgent {
 		p, err := provider.GetProvider(pOpts, agent)
@@ -2308,7 +2388,8 @@ func reindexSurvivingLiveSessions(idx *index.Index, cfg *config.Config, byAgent 
 			for _, m := range msgs {
 				_, _ = idx.UpsertMessage(m.Record, rowID)
 			}
-			_ = idx.RefreshSessionStats(rowID)
+			_ = idx.RefreshSessionStats(rowID, thrArgs...)
+			_ = idx.FillSessionTitle(rowID)
 		}
 	}
 }

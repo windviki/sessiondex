@@ -139,12 +139,32 @@ func ReceiveBatch(
 			agent = strings.ToLower(strings.TrimSpace(entry.Agent))
 		}
 
-		if err := idx.WithTx(context.Background(), func(tx *index.Tx) error {
-			srowBySID := make(map[string]int64, len(manifest.Sessions))
-			for _, s := range manifest.Sessions {
-				if s.SessionID == "" {
-					continue
+		// Respect live-vs-archive & archive-vs-archive precedence before opening
+		// the write transaction so a received bundle never clobbers a fresher
+		// live session or richer existing archive.
+		sessionsToIndex := make([]ManifestSession, 0, len(manifest.Sessions))
+		for _, s := range manifest.Sessions {
+			if s.SessionID == "" {
+				continue
+			}
+			existing, _ := idx.GetSession(agent, s.SessionID)
+			if existing != nil {
+				if existing.Storage == "live" {
+					if existing.LastTS > s.LastTS || existing.MsgCount > s.MsgCount {
+						continue
+					}
+				} else if existing.ArchiveMount != destMount.MountID || existing.ArchiveRelpath != normRel {
+					if existing.MsgCount > s.MsgCount || (existing.MsgCount == s.MsgCount && existing.LastTS > s.LastTS) {
+						continue
+					}
 				}
+			}
+			sessionsToIndex = append(sessionsToIndex, s)
+		}
+
+		if err := idx.WithTx(context.Background(), func(tx *index.Tx) error {
+			srowBySID := make(map[string]int64, len(sessionsToIndex))
+			for _, s := range sessionsToIndex {
 				meta := model.SessionMeta{
 					Agent:           agent,
 					SessionID:       s.SessionID,
@@ -179,7 +199,7 @@ func ReceiveBatch(
 				MountID: destMount.MountID,
 				Relpath: normRel,
 			}
-			for _, s := range manifest.Sessions {
+			for _, s := range sessionsToIndex {
 				srow, ok := srowBySID[s.SessionID]
 				if !ok {
 					continue
@@ -257,13 +277,60 @@ func PurgeCloud(
 		return nil, fmt.Errorf("archive root is required")
 	}
 
-	// Read receipt before purge so we know per-agent session IDs and relpaths
-	// for clean index deletion even after files are unlinked.
+	// Read receipt and pre-resolve per-bundle agent/session IDs (falling back
+	// to bundle manifest.json while files still exist on disk) so index cleanup
+	// works even for minimal receipts that omit agent or session_ids.
 	receiptObj, err := loadAndVerifyTransferReceipt(receiptPath)
 	if err != nil {
 		return nil, err
 	}
 	srcMount := ProbeMount(root, nil)
+
+	type resolvedBundleMeta struct {
+		agent string
+		sids  []string
+	}
+	resolvedByRel := make(map[string]resolvedBundleMeta, len(receiptObj.Bundles))
+	for _, b := range receiptObj.Bundles {
+		if b.Status != "verified" {
+			continue
+		}
+		normRel, rerr := SafeRelPath(b.Relpath)
+		if rerr != nil {
+			continue
+		}
+		ag := strings.ToLower(strings.TrimSpace(b.Agent))
+		var sids []string
+		seen := make(map[string]struct{})
+		addSID := func(s string) {
+			if s == "" {
+				return
+			}
+			if _, ok := seen[s]; !ok {
+				seen[s] = struct{}{}
+				sids = append(sids, s)
+			}
+		}
+		addSID(b.RootSessionID)
+		for _, s := range b.SessionIDs {
+			addSID(s)
+		}
+		if ag == "" || len(sids) == 0 {
+			localPath := filepath.Join(root, filepath.FromSlash(normRel))
+			if bMan, merr := ReadManifest(localPath); merr == nil && bMan != nil {
+				if ag == "" {
+					ag = strings.ToLower(strings.TrimSpace(bMan.Agent))
+				}
+				addSID(bMan.RootSessionID)
+				for _, s := range bMan.Sessions {
+					addSID(s.SessionID)
+				}
+			}
+		}
+		if ag != "" && len(sids) > 0 {
+			resolvedByRel[normRel] = resolvedBundleMeta{agent: ag, sids: sids}
+		}
+	}
 
 	purgeRes, err := VerifyReceiptForPurge(root, receiptPath, &opt.PurgeOptions)
 	if err != nil {
@@ -275,32 +342,17 @@ func PurgeCloud(
 		return out, nil
 	}
 
-	purgedSet := make(map[string]struct{}, len(purgeRes.PurgedBundles))
-	for _, rel := range purgeRes.PurgedBundles {
-		purgedSet[rel] = struct{}{}
-	}
-
 	sidsByAgent := make(map[string][]string)
 	srcsByAgent := make(map[string][]string)
-	for _, b := range receiptObj.Bundles {
-		normRel, err := SafeRelPath(b.Relpath)
-		if err != nil {
+	for _, normRel := range purgeRes.PurgedBundles {
+		meta, ok := resolvedByRel[normRel]
+		if !ok || meta.agent == "" {
 			continue
 		}
-		if _, wasPurged := purgedSet[normRel]; !wasPurged {
-			continue
-		}
-		ag := strings.ToLower(strings.TrimSpace(b.Agent))
-		if ag == "" {
-			continue
-		}
-		if b.RootSessionID != "" {
-			sidsByAgent[ag] = append(sidsByAgent[ag], b.RootSessionID)
-		}
-		sidsByAgent[ag] = append(sidsByAgent[ag], b.SessionIDs...)
+		sidsByAgent[meta.agent] = append(sidsByAgent[meta.agent], meta.sids...)
 		if srcMount.MountID != "" {
 			if uri, err := MakeSDXURI(srcMount.MountID, normRel); err == nil {
-				srcsByAgent[ag] = append(srcsByAgent[ag], uri)
+				srcsByAgent[meta.agent] = append(srcsByAgent[meta.agent], uri)
 			}
 		}
 	}
