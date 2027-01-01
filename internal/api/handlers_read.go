@@ -43,6 +43,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	out := structToMap(st)
+	ensureNonNilSliceField(out, "agents")
+	ensureNonNilSliceField(out, "archive_mounts")
 	out["version"] = model.Version
 	out["scanning"] = scanning
 	if lastErr != "" {
@@ -482,6 +484,29 @@ func (s *Server) handleInsights(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
+	if res != nil {
+		if res.Activity == nil {
+			res.Activity = []search.ActivityDay{}
+		}
+		if res.Agents == nil {
+			res.Agents = []index.AgentStats{}
+		}
+		if res.Models == nil {
+			res.Models = []index.ModelStat{}
+		}
+		if res.Tools == nil {
+			res.Tools = []index.ToolCount{}
+		}
+		if res.Workspaces == nil {
+			res.Workspaces = []search.WorkspaceStat{}
+		}
+		if res.TopCacheMissSessions == nil {
+			res.TopCacheMissSessions = []search.CacheMissSessionSummary{}
+		}
+		if res.Keywords == nil {
+			res.Keywords = []search.KeywordCount{}
+		}
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -700,8 +725,18 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if stats != nil {
+		if stats.Subagents == nil {
+			stats.Subagents = []index.SubagentBreakdown{}
+		}
+		if stats.CacheMissEvents == nil {
+			stats.CacheMissEvents = []index.CacheMissEvent{}
+		}
+	}
+
 	detail := structToMap(row)
 	delete(detail, "id")
+	ensureNonNilSliceField(detail, "sources")
 	for k, v := range archiveSessionMeta(s.idx, row) {
 		detail[k] = v
 	}
@@ -744,6 +779,15 @@ func (s *Server) handleSessionStats(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+
+	if stats != nil {
+		if stats.Subagents == nil {
+			stats.Subagents = []index.SubagentBreakdown{}
+		}
+		if stats.CacheMissEvents == nil {
+			stats.CacheMissEvents = []index.CacheMissEvent{}
+		}
 	}
 
 	models := make([]string, 0)
@@ -800,9 +844,9 @@ func (s *Server) handleSessionOutline(w http.ResponseWriter, r *http.Request) {
 	}
 	defer reqIdx.Close()
 
-	lv := s.snapshotLive()
-	thresh := lv.cacheMissThreshold
-	res, err := reader.ExportSession(reqIdx, s.cfg, agent, sessionID, exporter.Options{
+	effCfg := s.liveConfig()
+	thresh := effCfg.CacheMissThreshold
+	res, err := reader.ExportSession(reqIdx, effCfg, agent, sessionID, exporter.Options{
 		Format:             "outline",
 		StripReminders:     stripReminders,
 		PreviewChars:       previewChars,
@@ -816,6 +860,21 @@ func (s *Server) handleSessionOutline(w http.ResponseWriter, r *http.Request) {
 	if res == nil || res.Outline == nil {
 		writeNotFoundOrRelocated(w, s.cfg, agent, sessionID)
 		return
+	}
+	if res.Outline.Subagents == nil {
+		res.Outline.Subagents = []exporter.OutlineSubagent{}
+	}
+	if res.Outline.Turns == nil {
+		res.Outline.Turns = []exporter.OutlineTurn{}
+	}
+	if res.Outline.Session.Models == nil {
+		res.Outline.Session.Models = []string{}
+	}
+	if res.Outline.RoleCounts == nil {
+		res.Outline.RoleCounts = map[string]int{}
+	}
+	if res.Outline.ToolCounts == nil {
+		res.Outline.ToolCounts = map[string]int{}
 	}
 	writeJSON(w, http.StatusOK, res.Outline)
 }
@@ -941,26 +1000,31 @@ func (s *Server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 		if includeRaw {
 			effParts = effParts + ",+raw"
 		}
-		res, err := reader.ExportSession(reqIdx, s.cfg, agent, sessionID, exporter.Options{
-			Format:          "json",
-			Parts:           effParts,
-			Role:            role,
-			Subagent:        subagent,
-			Tools:           splitCSV(q.Get("tool")),
-			TSFrom:          tsFrom,
-			TSTo:            tsTo,
-			Grep:            grep,
-			AroundMessageID: around,
-			Context:         effCtx,
-			Start:           startIdx,
-			End:             endIdx,
-			Tail:            tailN,
-			Offset:          offset,
-			Limit:           effLimit,
-			MaxText:         maxTextVal,
-			MaxThinking:     maxThinkingVal,
-			MaxToolOutput:   maxToolOutVal,
-			StripReminders:  stripReminders,
+		effCfg := s.liveConfig()
+		thresh := effCfg.CacheMissThreshold
+		incUsage := true
+		res, err := reader.ExportSession(reqIdx, effCfg, agent, sessionID, exporter.Options{
+			Format:             "json",
+			Parts:              effParts,
+			Role:               role,
+			Subagent:           subagent,
+			Tools:              splitCSV(q.Get("tool")),
+			TSFrom:             tsFrom,
+			TSTo:               tsTo,
+			Grep:               grep,
+			AroundMessageID:    around,
+			Context:            effCtx,
+			Start:              startIdx,
+			End:                endIdx,
+			Tail:               tailN,
+			Offset:             offset,
+			Limit:              effLimit,
+			MaxText:            maxTextVal,
+			MaxThinking:        maxThinkingVal,
+			MaxToolOutput:      maxToolOutVal,
+			StripReminders:     stripReminders,
+			IncludeUsage:       &incUsage,
+			CacheMissThreshold: &thresh,
 		})
 		if err != nil {
 			handleSessionLookupErr(w, err, reqIdx)
@@ -969,6 +1033,15 @@ func (s *Server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 		if res == nil || res.Data == nil {
 			writeNotFoundOrRelocated(w, s.cfg, agent, sessionID)
 			return
+		}
+		if res.Data.Parts == nil {
+			res.Data.Parts = []string{}
+		}
+		if res.Data.Messages == nil {
+			res.Data.Messages = []exporter.ProjectedMessage{}
+		}
+		if res.Data.Session.Models == nil {
+			res.Data.Session.Models = []string{}
 		}
 		writeJSON(w, http.StatusOK, res.Data)
 		return
@@ -1002,7 +1075,15 @@ func (s *Server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 		writeNotFoundOrRelocated(w, s.cfg, agent, sessionID)
 		return
 	}
-	writeJSON(w, http.StatusOK, res.ToMap())
+	payload := res.ToMap()
+	ensureNonNilSliceField(payload, "messages")
+	if sessObj, ok := payload["session"].(map[string]any); ok {
+		if st, _ := sessObj["storage"].(string); st != "archive" {
+			sessObj["archived_at"] = nil
+			sessObj["archive_online"] = nil
+		}
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleSessionExport(w http.ResponseWriter, r *http.Request) {
@@ -1135,9 +1216,9 @@ func (s *Server) handleSessionExport(w http.ResponseWriter, r *http.Request) {
 	}
 	defer reqIdx.Close()
 
-	lv := s.snapshotLive()
-	thresh := lv.cacheMissThreshold
-	res, err := reader.ExportSession(reqIdx, s.cfg, agent, sessionID, exporter.Options{
+	effCfg := s.liveConfig()
+	thresh := effCfg.CacheMissThreshold
+	res, err := reader.ExportSession(reqIdx, effCfg, agent, sessionID, exporter.Options{
 		Format:             format,
 		Parts:              q.Get("parts"),
 		Role:               role,

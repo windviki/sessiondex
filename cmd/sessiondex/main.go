@@ -10,7 +10,7 @@ import (
 	"github.com/windviki/sessiondex/internal/config"
 )
 
-func main() {
+func wireDefaultServeFunc() {
 	cli.DefaultServeFunc = func(ctx context.Context, cfg *config.Config, opts cli.ServeOptions) error {
 		return api.ListenAndServe(ctx, cfg, api.ServeOptions{
 			Host:        opts.Host,
@@ -22,5 +22,9 @@ func main() {
 			OpenBrowser: opts.OpenBrowser,
 		})
 	}
+}
+
+func main() {
+	wireDefaultServeFunc()
 	os.Exit(cli.Execute())
 }

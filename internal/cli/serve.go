@@ -193,11 +193,16 @@ func (a *App) newServeCmd() *cobra.Command {
 					}
 				}
 				w := effWeb
+				var extraEnv []string
+				if cmd.Flags().Changed("token") && effToken != "" {
+					extraEnv = append(extraEnv, "SESSIONDEX_TOKEN="+effToken)
+				}
 				info, derr := daemon.StartDetached(effCfg, daemon.StartOptions{
 					Host:       effHost,
 					Port:       effPort,
 					WebEnabled: &w,
 					NoScan:     noScan,
+					Env:        extraEnv,
 				})
 				if derr != nil {
 					a.errf("%s\n", a.styleErr(derr.Error()))

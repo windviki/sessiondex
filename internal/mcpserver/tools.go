@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -86,6 +87,7 @@ func validateEnum(name, val string, allowed map[string]bool) error {
 		for k := range allowed {
 			keys = append(keys, k)
 		}
+		sort.Strings(keys)
 		return fmt.Errorf("invalid %s %q; expected one of: %s", name, val, strings.Join(keys, ", "))
 	}
 	return nil
@@ -537,28 +539,30 @@ func (s *Server) registerReadSessionTool() {
 			return textResult(FormatJSON(payload)), nil
 		}
 
+		thresh := s.cfg.CacheMissThreshold
 		expRes, err := reader.ExportSession(idx, s.cfg, row.Agent, row.SessionID, exporter.Options{
-			Format:          args.Format,
-			Parts:           args.Parts,
-			OutputPath:      args.OutputPath,
-			Role:            args.Role,
-			Subagent:        args.Subagent,
-			Tools:           splitCSV(args.Tool),
-			Grep:            args.Grep,
-			TSFrom:          tsFrom,
-			TSTo:            tsTo,
-			AroundMessageID: args.AroundMessageID,
-			Context:         effCtx,
-			Start:           args.Start,
-			End:             args.End,
-			Tail:            tailPtr,
-			Offset:          max(0, args.Offset),
-			Limit:           limitPtr,
-			MaxText:         args.MaxTextChars,
-			MaxThinking:     args.MaxThinkingChars,
-			MaxToolOutput:   args.MaxToolOutputChars,
-			StripReminders:  stripReminders,
-			IncludeUsage:    &includeUsage,
+			Format:             args.Format,
+			Parts:              args.Parts,
+			OutputPath:         args.OutputPath,
+			Role:               args.Role,
+			Subagent:           args.Subagent,
+			Tools:              splitCSV(args.Tool),
+			Grep:               args.Grep,
+			TSFrom:             tsFrom,
+			TSTo:               tsTo,
+			AroundMessageID:    args.AroundMessageID,
+			Context:            effCtx,
+			Start:              args.Start,
+			End:                args.End,
+			Tail:               tailPtr,
+			Offset:             max(0, args.Offset),
+			Limit:              limitPtr,
+			MaxText:            args.MaxTextChars,
+			MaxThinking:        args.MaxThinkingChars,
+			MaxToolOutput:      args.MaxToolOutputChars,
+			StripReminders:     stripReminders,
+			IncludeUsage:       &includeUsage,
+			CacheMissThreshold: &thresh,
 		})
 		if err != nil {
 			var offErr *model.ArchiveOfflineError
@@ -610,15 +614,24 @@ func (s *Server) registerReadSessionTool() {
 			}
 			var relErr *model.ArchiveRelocatedError
 			if errors.As(err, &relErr) {
+				msg := relErr.Error()
 				return textResult(FormatJSON(map[string]any{
-					"error":      "archive_relocated",
-					"message":    relErr.Error(),
+					"error":      "session_relocated",
+					"message":    msg,
 					"agent":      relErr.Agent,
 					"session_id": relErr.SessionID,
 					"dest_label": relErr.DestLabel,
 					"mount_id":   relErr.MountID,
 					"moved_at":   relErr.MovedAt,
-					"hint":       relErr.Error(),
+					"relocated": map[string]any{
+						"agent":      relErr.Agent,
+						"session_id": relErr.SessionID,
+						"dest_label": relErr.DestLabel,
+						"mount_id":   relErr.MountID,
+						"moved_at":   relErr.MovedAt,
+						"message":    msg,
+					},
+					"hint": msg,
 				})), nil
 			}
 			return textResult(jsonErrorString(err)), nil
@@ -632,13 +645,17 @@ func (s *Server) registerReadSessionTool() {
 		}
 
 		if strings.TrimSpace(args.OutputPath) != "" {
+			partsOut := expRes.Parts
+			if partsOut == nil {
+				partsOut = []string{}
+			}
 			manifest := map[string]any{
 				"agent":      expRes.Agent,
 				"session_id": expRes.SessionID,
 				"title":      expRes.Title,
 				"format":     string(expRes.Format),
 				"mime_type":  expRes.MIMEType,
-				"parts":      expRes.Parts,
+				"parts":      partsOut,
 				"total":      expRes.Total,
 				"matched":    expRes.Matched,
 				"returned":   expRes.Returned,
@@ -655,6 +672,20 @@ func (s *Server) registerReadSessionTool() {
 		}
 
 		content := expRes.Content
+		// Match Python exporter JSON shape when include_usage=false: keep explicit "stats": null on session.
+		if expRes.Format == exporter.FormatJSON && !includeUsage && content != "" {
+			var doc map[string]any
+			if err := json.Unmarshal([]byte(content), &doc); err == nil {
+				if sessObj, ok := doc["session"].(map[string]any); ok {
+					if _, hasStats := sessObj["stats"]; !hasStats {
+						sessObj["stats"] = nil
+						if nb, merr := marshalIndentNoEscape(doc, "  "); merr == nil {
+							content = string(nb) + "\n"
+						}
+					}
+				}
+			}
+		}
 		capChars := 0
 		if maxInline > 0 {
 			capChars = max(1000, maxInline)
@@ -735,6 +766,9 @@ func (s *Server) registerListAgentsTool() {
 		if err != nil {
 			return textResult(jsonErrorString(err)), nil
 		}
+		if rows == nil {
+			rows = []index.AgentStats{}
+		}
 		return textResult(FormatJSON(rows)), nil
 	})
 }
@@ -773,6 +807,9 @@ func (s *Server) registerListToolsTool() {
 		rows, err := search.ListTools(idx, args.Agent, args.Storage)
 		if err != nil {
 			return textResult(jsonErrorString(err)), nil
+		}
+		if rows == nil {
+			rows = []index.ToolCount{}
 		}
 		return textResult(FormatJSON(rows)), nil
 	})
@@ -828,6 +865,9 @@ func (s *Server) registerListModelsTool() {
 		})
 		if err != nil {
 			return textResult(jsonErrorString(err)), nil
+		}
+		if rows == nil {
+			rows = []index.ModelStat{}
 		}
 		return textResult(FormatJSON(rows)), nil
 	})

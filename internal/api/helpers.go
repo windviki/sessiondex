@@ -64,13 +64,34 @@ func tokenMatches(r *http.Request, expected string) bool {
 
 func normalizeHostPort(hostport, scheme string) string {
 	hp := strings.ToLower(strings.TrimSpace(hostport))
-	if scheme == "http" && strings.HasSuffix(hp, ":80") {
-		return strings.TrimSuffix(hp, ":80")
+	if hp == "" {
+		return ""
 	}
-	if scheme == "https" && strings.HasSuffix(hp, ":443") {
-		return strings.TrimSuffix(hp, ":443")
+	var host, port string
+	if strings.HasPrefix(hp, "[") {
+		end := strings.IndexByte(hp, ']')
+		if end == -1 {
+			return strings.Trim(hp, "[]")
+		}
+		host = hp[1:end]
+		rest := hp[end+1:]
+		if strings.HasPrefix(rest, ":") {
+			port = rest[1:]
+		}
+	} else if strings.Count(hp, ":") == 1 {
+		idx := strings.IndexByte(hp, ':')
+		host = hp[:idx]
+		port = hp[idx+1:]
+	} else {
+		return hp
 	}
-	return hp
+	if port == "" || (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		return host
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]:" + port
+	}
+	return host + ":" + port
 }
 
 func validOrigin(r *http.Request) bool {
@@ -122,26 +143,67 @@ func writeError(w http.ResponseWriter, status int, detail string) {
 }
 
 func writeOfflineError(w http.ResponseWriter, exc *model.ArchiveOfflineError, idx *index.Index) {
+	mountID := exc.MountID
 	rootPath := exc.RootPath
 	label := exc.Label
-	if idx != nil && exc.MountID != "" && (rootPath == "" || label == "") {
-		if row, err := idx.GetArchiveMount(exc.MountID); err == nil && row != nil {
-			if rootPath == "" {
+	detail := exc.Error()
+	if idx != nil && mountID != "" && (rootPath == "" || label == "" || label == mountID) {
+		if row, err := idx.GetArchiveMount(mountID); err == nil && row != nil {
+			if rootPath == "" && row.RootPath != "" {
 				rootPath = row.RootPath
 			}
-			if label == "" {
+			if (label == "" || label == mountID) && row.Label != "" {
 				label = row.Label
+			}
+			if rootPath != "" && !strings.Contains(detail, rootPath) {
+				desc := label
+				if desc == "" {
+					desc = mountID
+				}
+				if desc == "" {
+					desc = "unknown"
+				}
+				target := ""
+				if exc.Relpath != "" {
+					target = fmt.Sprintf(" (%s)", exc.Relpath)
+				}
+				detail = fmt.Sprintf(
+					"Archive mount '%s' at %s is offline or unavailable%s. Attach/mount the archive volume and retry.",
+					desc, rootPath, target,
+				)
 			}
 		}
 	}
+	effLabel := label
+	if effLabel == "" {
+		effLabel = mountID
+	}
 	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-		"detail":    exc.Error(),
+		"detail":    detail,
 		"error":     "archive_offline",
-		"mount_id":  exc.MountID,
-		"label":     label,
+		"mount_id":  mountID,
+		"label":     effLabel,
 		"root_path": rootPath,
 		"relpath":   exc.Relpath,
 	})
+}
+
+func ensureNonNilSliceField(m map[string]any, key string) {
+	if m == nil {
+		return
+	}
+	if v, ok := m[key]; !ok || v == nil {
+		m[key] = []any{}
+	}
+}
+
+func ensureNonNilMapField(m map[string]any, key string) {
+	if m == nil {
+		return
+	}
+	if v, ok := m[key]; !ok || v == nil {
+		m[key] = map[string]any{}
+	}
 }
 
 func writeRelocatedError(w http.ResponseWriter, exc *model.ArchiveRelocatedError) {

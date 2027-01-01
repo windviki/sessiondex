@@ -332,6 +332,15 @@ func (a *App) newArchivePlanCmd() *cobra.Command {
 				return exitErr(2)
 			}
 			if asJSON {
+				if plan.Items == nil {
+					plan.Items = []collectors.ArchivePlanItem{}
+				}
+				if plan.SkippedActive == nil {
+					plan.SkippedActive = []collectors.ArchivePlanItem{}
+				}
+				if plan.CacheAdvisories == nil {
+					plan.CacheAdvisories = []collectors.CacheAdvisory{}
+				}
 				return a.writeJSON(plan)
 			}
 
@@ -624,6 +633,24 @@ func (a *App) newArchiveRunCmd() *cobra.Command {
 			}
 
 			if asJSON {
+				if res.Archived == nil {
+					res.Archived = []collectors.ArchivedRecord{}
+				}
+				if res.SkippedActive == nil {
+					res.SkippedActive = []collectors.ArchiveSkipItem{}
+				}
+				if res.Failed == nil {
+					res.Failed = []collectors.ArchiveFailureItem{}
+				}
+				if res.Purged == nil {
+					res.Purged = []collectors.PurgeRecord{}
+				}
+				if res.PurgeSkipped == nil {
+					res.PurgeSkipped = []collectors.PurgeSkipItem{}
+				}
+				if res.PurgeDetails == nil {
+					res.PurgeDetails = map[string]*collectors.PurgeAgentResult{}
+				}
 				out, err := structToMapWithExtra(res, "scan", scanMap)
 				if err != nil {
 					return err
@@ -925,6 +952,18 @@ func (a *App) newArchivePurgeSourceCmd() *cobra.Command {
 			}
 
 			if asJSON {
+				if res.Purged == nil {
+					res.Purged = []collectors.PurgeRecord{}
+				}
+				if res.Skipped == nil {
+					res.Skipped = []collectors.PurgeSkipItem{}
+				}
+				if res.Errors == nil {
+					res.Errors = []collectors.ArchiveFailureItem{}
+				}
+				if res.PurgeDetails == nil {
+					res.PurgeDetails = map[string]*collectors.PurgeAgentResult{}
+				}
 				out, err := structToMapWithExtra(res, "scan", scanMap)
 				if err != nil {
 					return err
@@ -1326,6 +1365,18 @@ func (a *App) newArchiveDedupCmd() *cobra.Command {
 			}
 
 			if asJSON {
+				if res.ExactDuplicates == nil {
+					res.ExactDuplicates = []archive.ExactDuplicateInfo{}
+				}
+				if res.PrefixSuperseded == nil {
+					res.PrefixSuperseded = []archive.PrefixSupersededInfo{}
+				}
+				if res.DivergedGroups == nil {
+					res.DivergedGroups = []archive.DivergedGroup{}
+				}
+				if res.RemovedPaths == nil {
+					res.RemovedPaths = []string{}
+				}
 				out, err := structToMapWithExtra(res, "scan", scanMap)
 				if err != nil {
 					return err
@@ -1474,6 +1525,9 @@ func (a *App) newArchiveRestoreCmd() *cobra.Command {
 				return exitErr(2)
 			}
 			if asJSON {
+				if res.RestoredPaths == nil {
+					res.RestoredPaths = []string{}
+				}
 				return a.writeJSON(res)
 			}
 			agDisp := res.Agent
@@ -1754,6 +1808,12 @@ func (a *App) newArchiveCleanCachesCmd() *cobra.Command {
 				return exitErr(2)
 			}
 			if asJSON {
+				if res.Cleaned == nil {
+					res.Cleaned = []collectors.CacheAdvisory{}
+				}
+				if res.Skipped == nil {
+					res.Skipped = []collectors.CacheSkipItem{}
+				}
 				return a.writeJSON(res)
 			}
 
