@@ -316,6 +316,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	httpSrv := &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: 30 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 
 	if s.opts.onListen != nil {
@@ -336,7 +337,9 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	case serveErr = <-errCh:
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = httpSrv.Shutdown(shutdownCtx)
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			_ = httpSrv.Close()
+		}
 		cancel()
 		serveErr = <-errCh
 	}

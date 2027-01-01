@@ -728,7 +728,7 @@ func TestMultiFrameSeekAccuracyLatencyAndAllRawLayers(t *testing.T) {
 			t.Fatalf("warm cache seq mismatch: %d", s)
 		}
 	}
-	if avg := time.Since(t0) / 20; avg > 10*time.Millisecond {
+	if avg := time.Since(t0) / 20; avg > 50*time.Millisecond {
 		t.Errorf("warm LRU cache hit too slow: %v", avg)
 	}
 

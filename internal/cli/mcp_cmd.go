@@ -1,7 +1,10 @@
 package cli
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -29,6 +32,9 @@ func (a *App) newMCPCmd() *cobra.Command {
 
 			srv := mcpserver.NewServer(cfg)
 			if err := srv.RunStdio(sigCtx); err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) {
+					return nil
+				}
 				a.errf("mcp server error: %v\n", err)
 				return exitErr(1)
 			}

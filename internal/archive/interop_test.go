@@ -21,10 +21,10 @@ func repoSrcPath(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// internal/archive -> ../../src
+	// internal/archive -> ../../src/sessiondex
 	src := filepath.Clean(filepath.Join(wd, "..", "..", "src"))
-	if fi, err := os.Stat(src); err != nil || !fi.IsDir() {
-		t.Skipf("python src directory not found at %s", src)
+	if fi, err := os.Stat(filepath.Join(src, "sessiondex")); err != nil || !fi.IsDir() {
+		t.Skipf("python src/sessiondex directory not found at %s", src)
 	}
 	return src
 }
@@ -49,6 +49,7 @@ func TestPythonToGoAndGoToPythonBidirectionalInterop(t *testing.T) {
 	if _, err := os.Stat(interopPythonBin); err != nil {
 		t.Skipf("skipping Python interop test: %s not found", interopPythonBin)
 	}
+	_ = repoSrcPath(t)
 	ClearFrameCache()
 	tmp := t.TempDir()
 
