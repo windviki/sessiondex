@@ -1,0 +1,373 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Build each CGO + SQLite FTS5 target natively on its own OS/arch runner
+  # using GoReleaser v2 OSS (`goreleaser build --id <target> --clean`), so
+  # `.goreleaser.yaml` remains the single source of truth for tags, flags, and
+  # ldflags without requiring cross-OS SDKs or a paid GoReleaser Pro license.
+  build:
+    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build_id: linux-amd64
+            os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            ext: ""
+            archive_ext: tar.gz
+          - build_id: linux-arm64
+            os: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            ext: ""
+            archive_ext: tar.gz
+          - build_id: darwin-amd64
+            os: macos-15-intel
+            goos: darwin
+            goarch: amd64
+            ext: ""
+            archive_ext: tar.gz
+          - build_id: darwin-arm64
+            os: macos-15
+            goos: darwin
+            goarch: arm64
+            ext: ""
+            archive_ext: tar.gz
+          - build_id: windows-amd64
+            os: windows-latest
+            goos: windows
+            goarch: amd64
+            ext: ".exe"
+            archive_ext: zip
+            msystem: MINGW64
+            msys_pkg: mingw-w64-x86_64-gcc
+            msys_bin: 'C:\msys64\mingw64\bin'
+          - build_id: windows-arm64
+            os: windows-11-arm
+            goos: windows
+            goarch: arm64
+            ext: ".exe"
+            archive_ext: zip
+            msystem: CLANGARM64
+            msys_pkg: mingw-w64-clang-aarch64-clang
+            msys_bin: 'C:\msys64\clangarm64\bin'
+
+    steps:
+      - name: Preserve LF line endings on Windows
+        if: matrix.goos == 'windows'
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Set up MSYS2 C toolchain on Windows
+        if: matrix.goos == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: false
+          install: ${{ matrix.msys_pkg }}
+
+      - name: Add MSYS2 toolchain to PATH
+        if: matrix.goos == 'windows'
+        shell: pwsh
+        run: echo "${{ matrix.msys_bin }}" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build native binary with GoReleaser v2
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: build --id ${{ matrix.build_id }} --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Smoke test & package archive (Linux & macOS)
+        if: matrix.goos != 'windows'
+        shell: bash
+        env:
+          TARGET_GOOS: ${{ matrix.goos }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          bin_path="$(find dist -maxdepth 3 -type f -name 'sessiondex' | head -n 1)"
+          if [ -z "${bin_path}" ]; then
+            echo "Built binary not found under dist/" >&2
+            exit 1
+          fi
+          chmod +x "${bin_path}"
+          "${bin_path}" version
+
+          version="${GITHUB_REF_NAME#v}"
+          archive_name="sessiondex_${version}_${TARGET_GOOS}_${TARGET_GOARCH}.tar.gz"
+          rm -rf dist/stage dist/release
+          mkdir -p dist/stage dist/release
+          cp "${bin_path}" dist/stage/sessiondex
+          cp README.md LICENSE dist/stage/
+          cp -R integrations dist/stage/integrations
+          tar -C dist/stage -czf "dist/release/${archive_name}" sessiondex README.md LICENSE integrations
+          ls -lh "dist/release/${archive_name}"
+
+      - name: Smoke test & package archive (Windows)
+        if: matrix.goos == 'windows'
+        shell: pwsh
+        env:
+          TARGET_GOOS: ${{ matrix.goos }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = Get-ChildItem -Path dist -Recurse -File -Filter "sessiondex.exe" | Select-Object -First 1
+          if (-not $bin) {
+            throw "Built sessiondex.exe not found under dist/"
+          }
+          & $bin.FullName version
+
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $archiveName = "sessiondex_${version}_$($env:TARGET_GOOS)_$($env:TARGET_GOARCH).zip"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist/stage, dist/release
+          New-Item -ItemType Directory -Force -Path dist/stage, dist/release | Out-Null
+          Copy-Item $bin.FullName dist/stage/sessiondex.exe
+          Copy-Item README.md, LICENSE dist/stage/
+          Copy-Item -Recurse integrations dist/stage/integrations
+          Compress-Archive -Path "dist/stage/*" -DestinationPath "dist/release/$archiveName" -Force
+          Get-Item "dist/release/$archiveName"
+
+      - name: Upload packaged archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/release/sessiondex_*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist/release
+          merge-multiple: true
+
+      - name: Verify archives and generate checksums.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist/release
+          version="${GITHUB_REF_NAME#v}"
+          expected=(
+            "sessiondex_${version}_linux_amd64.tar.gz"
+            "sessiondex_${version}_linux_arm64.tar.gz"
+            "sessiondex_${version}_darwin_amd64.tar.gz"
+            "sessiondex_${version}_darwin_arm64.tar.gz"
+            "sessiondex_${version}_windows_amd64.zip"
+            "sessiondex_${version}_windows_arm64.zip"
+          )
+          for archive in "${expected[@]}"; do
+            if [ ! -f "${archive}" ]; then
+              echo "Missing expected release archive: ${archive}" >&2
+              exit 1
+            fi
+          done
+          LC_ALL=C sha256sum "${expected[@]}" > checksums.txt
+          cat checksums.txt
+
+      - name: Create unified GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/release/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update Homebrew Cask tap (optional)
+        if: ${{ !contains(github.ref_name, '-') }}
+        shell: bash
+        env:
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_GITHUB_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_GITHUB_TOKEN is not configured; skipping windviki/homebrew-tap update."
+            exit 0
+          fi
+
+          version="${GITHUB_REF_NAME#v}"
+          sha_for() {
+            awk -v f="$1" '$2 == f { print $1; exit }' dist/release/checksums.txt
+          }
+
+          sha_darwin_amd64="$(sha_for "sessiondex_${version}_darwin_amd64.tar.gz")"
+          sha_darwin_arm64="$(sha_for "sessiondex_${version}_darwin_arm64.tar.gz")"
+          sha_linux_amd64="$(sha_for "sessiondex_${version}_linux_amd64.tar.gz")"
+          sha_linux_arm64="$(sha_for "sessiondex_${version}_linux_arm64.tar.gz")"
+
+          tap_dir="$(mktemp -d)"
+          trap 'rm -rf "${tap_dir}"' EXIT
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_GITHUB_TOKEN}@github.com/windviki/homebrew-tap.git" "${tap_dir}"
+          mkdir -p "${tap_dir}/Casks"
+
+          cat > "${tap_dir}/Casks/sessiondex.rb" <<EOF
+          cask "sessiondex" do
+            version "${version}"
+
+            on_macos do
+              on_intel do
+                url "https://github.com/windviki/sessiondex/releases/download/v#{version}/sessiondex_#{version}_darwin_amd64.tar.gz"
+                sha256 "${sha_darwin_amd64}"
+              end
+              on_arm do
+                url "https://github.com/windviki/sessiondex/releases/download/v#{version}/sessiondex_#{version}_darwin_arm64.tar.gz"
+                sha256 "${sha_darwin_arm64}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/windviki/sessiondex/releases/download/v#{version}/sessiondex_#{version}_linux_amd64.tar.gz"
+                sha256 "${sha_linux_amd64}"
+              end
+              on_arm do
+                url "https://github.com/windviki/sessiondex/releases/download/v#{version}/sessiondex_#{version}_linux_arm64.tar.gz"
+                sha256 "${sha_linux_arm64}"
+              end
+            end
+
+            name "sessiondex"
+            desc "Local full-text index & search service over AI coding-agent session histories"
+            homepage "https://github.com/windviki/sessiondex"
+
+            binary "sessiondex"
+
+            postflight do
+              if OS.mac?
+                system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/sessiondex"]
+              end
+            end
+          end
+          EOF
+
+          git -C "${tap_dir}" config user.name "sessiondex-bot"
+          git -C "${tap_dir}" config user.email "actions@users.noreply.github.com"
+          git -C "${tap_dir}" add Casks/sessiondex.rb
+          if git -C "${tap_dir}" diff --cached --quiet; then
+            echo "Homebrew cask already up to date."
+          else
+            git -C "${tap_dir}" commit -m "Cask update for sessiondex version ${GITHUB_REF_NAME}"
+            git -C "${tap_dir}" push origin HEAD
+          fi
+
+      - name: Update Scoop bucket manifest (optional)
+        if: ${{ !contains(github.ref_name, '-') }}
+        shell: bash
+        env:
+          SCOOP_BUCKET_GITHUB_TOKEN: ${{ secrets.SCOOP_BUCKET_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SCOOP_BUCKET_GITHUB_TOKEN}" ]; then
+            echo "SCOOP_BUCKET_GITHUB_TOKEN is not configured; skipping windviki/scoop-bucket update."
+            exit 0
+          fi
+
+          version="${GITHUB_REF_NAME#v}"
+          sha_for() {
+            awk -v f="$1" '$2 == f { print $1; exit }' dist/release/checksums.txt
+          }
+
+          sha_win_amd64="$(sha_for "sessiondex_${version}_windows_amd64.zip")"
+          sha_win_arm64="$(sha_for "sessiondex_${version}_windows_arm64.zip")"
+
+          bucket_dir="$(mktemp -d)"
+          trap 'rm -rf "${bucket_dir}"' EXIT
+
+          git clone "https://x-access-token:${SCOOP_BUCKET_GITHUB_TOKEN}@github.com/windviki/scoop-bucket.git" "${bucket_dir}"
+          mkdir -p "${bucket_dir}/bucket"
+
+          VERSION="${version}" SHA_AMD64="${sha_win_amd64}" SHA_ARM64="${sha_win_arm64}" \
+          python3 - "${bucket_dir}/bucket/sessiondex.json" <<'PY'
+          import json, os, sys
+
+          version = os.environ["VERSION"]
+          manifest = {
+              "version": version,
+              "description": "Local full-text index & search service over AI coding-agent session histories",
+              "homepage": "https://github.com/windviki/sessiondex",
+              "license": "MIT",
+              "architecture": {
+                  "64bit": {
+                      "url": f"https://github.com/windviki/sessiondex/releases/download/v{version}/sessiondex_{version}_windows_amd64.zip",
+                      "hash": os.environ["SHA_AMD64"],
+                  },
+                  "arm64": {
+                      "url": f"https://github.com/windviki/sessiondex/releases/download/v{version}/sessiondex_{version}_windows_arm64.zip",
+                      "hash": os.environ["SHA_ARM64"],
+                  },
+              },
+              "bin": "sessiondex.exe",
+              "checkver": {
+                  "github": "https://github.com/windviki/sessiondex",
+              },
+              "autoupdate": {
+                  "architecture": {
+                      "64bit": {
+                          "url": "https://github.com/windviki/sessiondex/releases/download/v$version/sessiondex_$version_windows_amd64.zip",
+                      },
+                      "arm64": {
+                          "url": "https://github.com/windviki/sessiondex/releases/download/v$version/sessiondex_$version_windows_arm64.zip",
+                      },
+                  },
+                  "hash": {
+                      "url": "$baseurl/checksums.txt",
+                  },
+              },
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2)
+              fh.write("\n")
+          PY
+
+          git -C "${bucket_dir}" config user.name "sessiondex-bot"
+          git -C "${bucket_dir}" config user.email "actions@users.noreply.github.com"
+          git -C "${bucket_dir}" add bucket/sessiondex.json
+          if git -C "${bucket_dir}" diff --cached --quiet; then
+            echo "Scoop manifest already up to date."
+          else
+            git -C "${bucket_dir}" commit -m "Scoop update for sessiondex version ${GITHUB_REF_NAME}"
+            git -C "${bucket_dir}" push origin HEAD
+          fi
