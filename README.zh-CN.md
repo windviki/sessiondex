@@ -74,9 +74,9 @@ Python、无需虚拟环境，也不受宿主机 SQLite 版本限制。
 **npm / npx（macOS / Linux / Windows 全平台，通过平台 `optionalDependencies` 直装原生二进制，零 postinstall 脚本、天然兼容国内 npm 镜像）：**
 
 ```bash
-npm install -g sessiondex
+npm install -g @aixyzstudio/sessiondex
 # 或免全局安装直接运行：
-npx sessiondex version
+npx @aixyzstudio/sessiondex version
 ```
 
 **macOS / Linux（一键安装脚本，默认安装至 `~/.local/bin/sessiondex`）：**

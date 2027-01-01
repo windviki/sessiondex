@@ -78,9 +78,9 @@ no Python, no virtualenv, and no host SQLite version constraints.
 **npm / npx (macOS, Linux & Windows — prebuilt native binaries via platform `optionalDependencies`, zero postinstall scripts):**
 
 ```bash
-npm install -g sessiondex
+npm install -g @aixyzstudio/sessiondex
 # or run on demand without global install:
-npx sessiondex version
+npx @aixyzstudio/sessiondex version
 ```
 
 **macOS / Linux (one-liner, installs to `~/.local/bin/sessiondex`):**

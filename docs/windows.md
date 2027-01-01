@@ -10,7 +10,7 @@ zero `pythonw.exe` workarounds.
 ### Option 1: npm / npx (cross-platform prebuilt native binary)
 
 ```powershell
-npm install -g sessiondex
+npm install -g @aixyzstudio/sessiondex
 ```
 
 Installs the matching `win32/x64` or `win32/arm64` native Go binary via

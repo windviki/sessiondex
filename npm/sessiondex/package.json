@@ -1,5 +1,5 @@
 {
-  "name": "sessiondex",
+  "name": "@aixyzstudio/sessiondex",
   "version": "1.0.0",
   "description": "Local full-text index, search, Web UI, MCP server & lossless archive over AI coding-agent session histories (Claude Code, ZCode, Kimi Code, dsh, Qoder, OpenCode, Antigravity, Copilot)",
   "license": "MIT",
@@ -50,12 +50,12 @@
     "arm64"
   ],
   "optionalDependencies": {
-    "@windviki/sessiondex-darwin-arm64": "1.0.0",
-    "@windviki/sessiondex-darwin-x64": "1.0.0",
-    "@windviki/sessiondex-linux-arm64": "1.0.0",
-    "@windviki/sessiondex-linux-x64": "1.0.0",
-    "@windviki/sessiondex-win32-arm64": "1.0.0",
-    "@windviki/sessiondex-win32-x64": "1.0.0"
+    "@aixyzstudio/sessiondex-darwin-arm64": "1.0.0",
+    "@aixyzstudio/sessiondex-darwin-x64": "1.0.0",
+    "@aixyzstudio/sessiondex-linux-arm64": "1.0.0",
+    "@aixyzstudio/sessiondex-linux-x64": "1.0.0",
+    "@aixyzstudio/sessiondex-win32-arm64": "1.0.0",
+    "@aixyzstudio/sessiondex-win32-x64": "1.0.0"
   },
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",

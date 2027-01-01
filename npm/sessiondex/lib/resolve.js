@@ -5,27 +5,27 @@ const path = require("node:path");
 
 const PLATFORM_PACKAGES = Object.freeze({
   "darwin-arm64": {
-    pkg: "@windviki/sessiondex-darwin-arm64",
+    pkg: "@aixyzstudio/sessiondex-darwin-arm64",
     bin: "bin/sessiondex",
   },
   "darwin-x64": {
-    pkg: "@windviki/sessiondex-darwin-x64",
+    pkg: "@aixyzstudio/sessiondex-darwin-x64",
     bin: "bin/sessiondex",
   },
   "linux-arm64": {
-    pkg: "@windviki/sessiondex-linux-arm64",
+    pkg: "@aixyzstudio/sessiondex-linux-arm64",
     bin: "bin/sessiondex",
   },
   "linux-x64": {
-    pkg: "@windviki/sessiondex-linux-x64",
+    pkg: "@aixyzstudio/sessiondex-linux-x64",
     bin: "bin/sessiondex",
   },
   "win32-arm64": {
-    pkg: "@windviki/sessiondex-win32-arm64",
+    pkg: "@aixyzstudio/sessiondex-win32-arm64",
     bin: "bin/sessiondex.exe",
   },
   "win32-x64": {
-    pkg: "@windviki/sessiondex-win32-x64",
+    pkg: "@aixyzstudio/sessiondex-win32-x64",
     bin: "bin/sessiondex.exe",
   },
 });
@@ -72,7 +72,7 @@ function resolveBinaryPath(options = {}) {
         `for ${platform}/${arch}.\n` +
         `Make sure optional dependencies were not skipped (avoid --omit=optional / --no-optional), ` +
         `or reinstall via:\n` +
-        `  npm install -g sessiondex\n` +
+        `  npm install -g @aixyzstudio/sessiondex\n` +
         `Alternatively download the prebuilt binary from https://github.com/windviki/sessiondex/releases ` +
         `or set SESSIONDEX_BINARY_PATH.\n` +
         `Underlying error: ${err && err.message ? err.message : String(err)}`

@@ -14,12 +14,12 @@ const wrapperBin = path.join(repoRoot, "npm", "sessiondex", "bin", "sessiondex.j
 
 test("all 6 platform targets resolve cleanly", () => {
   const expected = [
-    ["darwin", "arm64", "@windviki/sessiondex-darwin-arm64", "bin/sessiondex"],
-    ["darwin", "x64", "@windviki/sessiondex-darwin-x64", "bin/sessiondex"],
-    ["linux", "arm64", "@windviki/sessiondex-linux-arm64", "bin/sessiondex"],
-    ["linux", "x64", "@windviki/sessiondex-linux-x64", "bin/sessiondex"],
-    ["win32", "arm64", "@windviki/sessiondex-win32-arm64", "bin/sessiondex.exe"],
-    ["win32", "x64", "@windviki/sessiondex-win32-x64", "bin/sessiondex.exe"],
+    ["darwin", "arm64", "@aixyzstudio/sessiondex-darwin-arm64", "bin/sessiondex"],
+    ["darwin", "x64", "@aixyzstudio/sessiondex-darwin-x64", "bin/sessiondex"],
+    ["linux", "arm64", "@aixyzstudio/sessiondex-linux-arm64", "bin/sessiondex"],
+    ["linux", "x64", "@aixyzstudio/sessiondex-linux-x64", "bin/sessiondex"],
+    ["win32", "arm64", "@aixyzstudio/sessiondex-win32-arm64", "bin/sessiondex.exe"],
+    ["win32", "x64", "@aixyzstudio/sessiondex-win32-x64", "bin/sessiondex.exe"],
   ];
   for (const [platform, arch, pkg, bin] of expected) {
     const got = resolveMod.getPlatformTarget(platform, arch);

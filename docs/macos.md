@@ -10,7 +10,7 @@ and no system SQLite compatibility workarounds.
 ### Option 1: npm / npx (cross-platform prebuilt native binary)
 
 ```bash
-npm install -g sessiondex
+npm install -g @aixyzstudio/sessiondex
 ```
 
 Installs the matching `darwin/arm64` or `darwin/x64` native Go binary via

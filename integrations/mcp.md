@@ -14,11 +14,11 @@ the absolute path to your `sessiondex` binary:
 
 - **macOS**: `/Users/you/.local/bin/sessiondex` (installer default),
   `/opt/homebrew/bin/sessiondex` (Homebrew on Apple Silicon), or via npm
-  (`npm install -g sessiondex`, or `"command": "npx", "args": ["-y", "sessiondex", "mcp"]`)
-- **Linux**: `/home/you/.local/bin/sessiondex` (or global `npm install -g sessiondex`)
+  (`npm install -g @aixyzstudio/sessiondex`, or `"command": "npx", "args": ["-y", "@aixyzstudio/sessiondex", "mcp"]`)
+- **Linux**: `/home/you/.local/bin/sessiondex` (or global `npm install -g @aixyzstudio/sessiondex`)
 - **Windows**: `C:/Users/you/AppData/Local/sessiondex/bin/sessiondex.exe`
   (`%LOCALAPPDATA%/sessiondex/bin/sessiondex.exe`,
-  `C:/Users/you/scoop/shims/sessiondex.exe` for Scoop, or global `npm install -g sessiondex`)
+  `C:/Users/you/scoop/shims/sessiondex.exe` for Scoop, or global `npm install -g @aixyzstudio/sessiondex`)
 
 Using the absolute path guarantees GUI apps on macOS (which do not inherit
 `~/.zshrc` `PATH`) and Windows agents can spawn `sessiondex mcp` directly;

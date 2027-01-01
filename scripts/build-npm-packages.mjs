@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Build (and optionally publish) the `sessiondex` npm meta-package and all 6
- * native platform binary packages (`@windviki/sessiondex-<platform>-<arch>`)
+ * Build (and optionally publish) the `@aixyzstudio/sessiondex` npm meta-package and all 6
+ * native platform binary packages (`@aixyzstudio/sessiondex-<platform>-<arch>`)
  * from GitHub Release archives (`dist/release/sessiondex_<ver>_<goos>_<goarch>.*`).
  *
  * Usage:
@@ -131,7 +131,7 @@ function main() {
   const builtPlatforms = [];
 
   for (const t of TARGETS) {
-    const pkgName = `@windviki/sessiondex-${t.os}-${t.cpu}`;
+    const pkgName = `@aixyzstudio/sessiondex-${t.os}-${t.cpu}`;
     const archiveName = `sessiondex_${opts.version}_${t.goos}_${t.goarch}.${t.archiveExt}`;
     const archivePath = path.join(opts.releaseDir, archiveName);
     if (!fs.existsSync(archivePath)) {
@@ -166,7 +166,7 @@ function main() {
     fs.copyFileSync(licensePath, path.join(pkgDir, "LICENSE"));
     fs.writeFileSync(
       path.join(pkgDir, "README.md"),
-      `# ${pkgName}\n\nPrebuilt native \`sessiondex\` binary for \`${t.os}/${t.cpu}\`.\n\nInstall the main package instead:\n\n\`\`\`bash\nnpm install -g sessiondex\n\`\`\`\n`
+      `# ${pkgName}\n\nPrebuilt native \`sessiondex\` binary for \`${t.os}/${t.cpu}\`.\n\nInstall the main package instead:\n\n\`\`\`bash\nnpm install -g @aixyzstudio/sessiondex\n\`\`\`\n`
     );
 
     const sz = (fs.statSync(destBin).size / (1024 * 1024)).toFixed(2);
@@ -193,13 +193,13 @@ function main() {
     access: "public",
   };
   fs.writeFileSync(path.join(metaDir, "package.json"), JSON.stringify(metaPkg, null, 2) + "\n");
-  console.log(`[built] sessiondex@${opts.version} -> ${metaDir}`);
+  console.log(`[built] ${metaPkg.name}@${opts.version} -> ${metaDir}`);
 
   if (opts.publish) {
     for (const p of builtPlatforms) {
       publishDir(p.pkgDir, p.pkgName, opts.version, opts);
     }
-    publishDir(metaDir, "sessiondex", opts.version, opts);
+    publishDir(metaDir, metaPkg.name, opts.version, opts);
   }
 }
 
