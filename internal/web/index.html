@@ -170,6 +170,11 @@ button, a, summary, .res-card, .hm-cell, .achip, .qpill, .s-row, .ws-btn, .turn-
   background: var(--bg); border: 1px solid var(--line2); border-radius: 9px;
   font-size: 13px; transition: border-color .14s, box-shadow .14s;
 }
+.search-box input::-webkit-search-cancel-button,
+.findbar input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
 .search-box input:focus { outline: none; border-color: var(--acc); box-shadow: 0 0 0 3px var(--acc-bg); }
 .search-box input::placeholder { color: var(--dim2); }
 .search-kbd {
@@ -1372,7 +1377,8 @@ button, a, summary, .res-card, .hm-cell, .achip, .qpill, .s-row, .ws-btn, .turn-
     min-width: 0;
   }
   .filterbar .f-group.f-time,
-  .filterbar .f-group.f-cwd {
+  .filterbar .f-group.f-cwd,
+  .filterbar .f-group.f-order {
     grid-column: 1 / -1;
   }
   .filterbar .f-group select,
@@ -1466,12 +1472,15 @@ button, a, summary, .res-card, .hm-cell, .achip, .qpill, .s-row, .ws-btn, .turn-
     margin-bottom: 12px;
   }
   .sess-title-row {
-    gap: 7px;
+    gap: 5px 7px;
     flex-wrap: wrap;
+    align-items: center;
   }
   .sess-title-row h1 {
     font-size: 15.5px;
     min-width: 0;
+    flex: 1 0 100%;
+    order: 10;
   }
   .sess-meta-row {
     gap: 6px 10px;
@@ -1601,7 +1610,14 @@ button, a, summary, .res-card, .hm-cell, .achip, .qpill, .s-row, .ws-btn, .turn-
   }
   .res-top {
     flex-wrap: wrap;
-    gap: 6px;
+    align-items: center;
+    gap: 5px 6px;
+  }
+  .res-top .res-title {
+    flex: 1 0 100%;
+    order: 10;
+    font-size: 13.5px;
+    line-height: 1.4;
   }
   .batch-bar {
     padding: 8px 10px;
@@ -1662,6 +1678,20 @@ button, a, summary, .res-card, .hm-cell, .achip, .qpill, .s-row, .ws-btn, .turn-
     letter-spacing: .3px;
   }
   .archive-kv-k:first-child { margin-top: 0; }
+  .cfg-sec {
+    min-width: 0;
+    overflow: hidden;
+  }
+  .cfg-sec-head {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+  .cfg-sec-head .mono {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .cfg-row {
     grid-template-columns: 1fr;
     gap: 6px;
@@ -1757,11 +1787,15 @@ button, a, summary, .res-card, .hm-cell, .achip, .qpill, .s-row, .ws-btn, .turn-
 }
 
 @media (max-width: 400px) {
-  .topbar { gap: 5px; }
-  .brand { gap: 4px; padding: 2px; }
-  .brand-logo { width: 22px; height: 22px; }
-  .brand-name { font-size: 13px; }
-  .top-right { gap: 3px; }
+  .topbar {
+    padding: max(6px, env(safe-area-inset-top)) 6px 6px;
+    gap: 5px 4px;
+  }
+  .brand { gap: 4px; padding: 2px; min-width: 0; }
+  .brand-logo { width: 20px; height: 20px; }
+  .brand-logo svg { width: 12px; height: 12px; }
+  .brand-name { font-size: 12.5px; letter-spacing: -.2px; }
+  .top-right { gap: 2px; }
   #btnSidebar,
   #btnInsights,
   #btnStorage,
@@ -1769,7 +1803,7 @@ button, a, summary, .res-card, .hm-cell, .achip, .qpill, .s-row, .ws-btn, .turn-
   #btnOutlineToggle,
   #btnSettings,
   #btnTheme {
-    width: 31px;
+    width: 30px;
     height: 32px;
   }
 }
@@ -1895,7 +1929,7 @@ button, a, summary, .res-card, .hm-cell, .achip, .qpill, .s-row, .ws-btn, .turn-
     <label>CWD</label>
     <input type="text" class="cwd-inp" id="fCwd" placeholder="/path/to/repo*">
   </div>
-  <div class="f-group">
+  <div class="f-group f-order">
     <label>Order</label>
     <select id="fOrder">
       <option value="bm25">Relevance (BM25)</option>
@@ -2375,6 +2409,14 @@ button, a, summary, .res-card, .hm-cell, .achip, .qpill, .s-row, .ws-btn, .turn-
   function isMobileSidebar() { return window.innerWidth <= 820; }
   function isMobileOutline() { return window.innerWidth <= 1120; }
   function isMobileViewport() { return window.innerWidth <= 768; }
+
+  function syncResponsivePlaceholders() {
+    const q = $("qInput");
+    if (!q) return;
+    q.placeholder = window.innerWidth <= 520
+      ? "Search sessions..."
+      : "Search all sessions (CJK & English, e.g. ch011, 报错)...";
+  }
 
   function syncDrawerBackdrop() {
     const bd = $("drawerBackdrop");
@@ -5523,6 +5565,7 @@ button, a, summary, .res-card, .hm-cell, .achip, .qpill, .s-row, .ws-btn, .turn-
       lastMobileSb = nowMobileSb;
       lastMobileOut = nowMobileOut;
       syncDrawerBackdrop();
+      syncResponsivePlaceholders();
     });
 
     // Batch bar delegated clicks
@@ -6135,6 +6178,7 @@ button, a, summary, .res-card, .hm-cell, .achip, .qpill, .s-row, .ws-btn, .turn-
   initTheme();
   if (isMobileSidebar() && $("sidebar")) $("sidebar").classList.add("collapsed");
   syncDrawerBackdrop();
+  syncResponsivePlaceholders();
   wireEvents();
   bootstrap();
 })();
