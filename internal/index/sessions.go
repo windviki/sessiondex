@@ -185,6 +185,11 @@ func (idx *Index) GetSessionRow(rowID int64) (*SessionRow, error) {
 	return getSessionRowExec(idx.readDB, rowID)
 }
 
+// GetSessionRow returns a session by numeric rowid within the transaction.
+func (t *Tx) GetSessionRow(rowID int64) (*SessionRow, error) {
+	return getSessionRowExec(t.tx, rowID)
+}
+
 func getSessionRowExec(exec dbExecutor, rowID int64) (*SessionRow, error) {
 	row, err := scanSessionRow(exec.QueryRow(
 		"SELECT "+sessionSelectColumns+" FROM sessions WHERE id=?",

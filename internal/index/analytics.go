@@ -286,11 +286,10 @@ func (idx *Index) ModelStats(opts ModelStatsOptions) ([]ModelStat, error) {
 			filterArgs = append(filterArgs, a)
 		}
 	}
-	if opts.Cwd != "" {
-		normCwd := strings.ToLower(strings.ReplaceAll(tokenize.NormalizeText(opts.Cwd), `\`, "/"))
-		where = append(where, "lower(replace(s.cwd, char(92), '/')) LIKE ? ESCAPE '\\'")
-		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(normCwd)
-		filterArgs = append(filterArgs, "%"+esc+"%")
+	if cwd := strings.TrimSpace(opts.Cwd); cwd != "" {
+		clause, glob := cwdGlobSQL(cwd, "s.cwd")
+		where = append(where, clause)
+		filterArgs = append(filterArgs, glob)
 	}
 	if opts.TSFrom != nil {
 		where = append(where, "m.ts_ms >= ?")
@@ -373,4 +372,39 @@ func (idx *Index) ModelStats(opts ModelStatsOptions) ([]ModelStat, error) {
 		out = append(out, ms)
 	}
 	return out, rows.Err()
+}
+
+func cwdGlobSQL(cwd, col string) (clause string, glob string) {
+	cwd = tokenize.NormalizeText(cwd)
+	expanded := cwd
+	if expanded == "~" || strings.HasPrefix(expanded, "~/") || strings.HasPrefix(expanded, `~\`) {
+		home := strings.TrimSpace(os.Getenv("SESSIONDEX_FAKE_HOME"))
+		if home == "" {
+			home, _ = os.UserHomeDir()
+		}
+		if home != "" {
+			expanded = home + expanded[1:]
+		}
+	}
+	norm := strings.ReplaceAll(expanded, `\`, "/")
+	hasGlob := strings.ContainsAny(norm, "*?[")
+	if !hasGlob {
+		for len(norm) > 1 && strings.HasSuffix(norm, "/") {
+			if len(norm) == 3 && isASCIIAlpha(norm[0]) && norm[1] == ':' {
+				break
+			}
+			norm = norm[:len(norm)-1]
+		}
+		glob = norm + "*"
+	} else {
+		glob = norm
+	}
+	colNorm := `replace(` + col + `, '\', '/')`
+	isWin := strings.Contains(expanded, `\`) ||
+		strings.HasPrefix(norm, "//") ||
+		(len(norm) >= 3 && isASCIIAlpha(norm[0]) && norm[1] == ':' && norm[2] == '/')
+	if isWin {
+		return "lower(" + colNorm + ") GLOB ?", strings.ToLower(glob)
+	}
+	return colNorm + " GLOB ?", glob
 }
