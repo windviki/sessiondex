@@ -1,28 +1,21 @@
 # macOS installation and agent integration
 
-sessiondex runs natively on Apple Silicon (`arm64`) and Intel (`x86_64`) Macs.
-Python 3.10+ with SQLite FTS5 is required. Avoid the system `/usr/bin/python3`
-stub (3.9 on older Xcode Command Line Tools) and use Homebrew Python 3.11+ or
-`uv` instead.
+sessiondex ships as a single native compiled Go binary for Apple Silicon
+(`arm64`) and Intel (`x86_64`) Macs, with SQLite **3.55.0** and FTS5
+(`contentless_delete=1`) compiled in — zero Python runtime, zero virtualenvs,
+and no system SQLite compatibility workarounds.
 
 ## Install
 
-```bash
-git clone https://github.com/windviki/sessiondex && cd sessiondex
-uv venv && uv pip install -e '.[dev]'
-# or with Homebrew Python:
-# /opt/homebrew/bin/python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+### Option 1: One-liner installer (recommended)
 
-.venv/bin/sessiondex version
-.venv/bin/sessiondex scan
-.venv/bin/sessiondex status
-```
-
-To make `sessiondex` available from any shell and agent skill:
+Downloads the matching `darwin/arm64` or `darwin/amd64` archive from GitHub
+Releases (automatically detecting Apple Silicon even under Rosetta), verifies
+its SHA-256 checksum, installs to `~/.local/bin/sessiondex`, and strips the
+macOS `com.apple.quarantine` attribute:
 
 ```bash
-mkdir -p ~/.local/bin
-ln -sf "$PWD/.venv/bin/sessiondex" ~/.local/bin/sessiondex
+curl -fsSL https://raw.githubusercontent.com/windviki/sessiondex/main/scripts/install.sh | bash
 ```
 
 If `~/.local/bin` is not already on your `PATH`, add it to `~/.zshrc`:
@@ -31,9 +24,49 @@ If `~/.local/bin` is not already on your `PATH`, add it to `~/.zshrc`:
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+### Option 2: Homebrew Cask
+
+```bash
+brew install --cask windviki/tap/sessiondex
+```
+
+The cask installs `sessiondex` onto your Homebrew `PATH` and automatically
+clears `com.apple.quarantine`.
+
+### Option 3: GitHub Releases archive or build from source
+
+Prebuilt `sessiondex_<version>_darwin_{arm64,amd64}.tar.gz` archives (which
+also bundle `integrations/skills/` and `integrations/antigravity/plugin/`) are
+available on [GitHub Releases](https://github.com/windviki/sessiondex/releases).
+
+To build from source (requires Go 1.24+ and Xcode Command Line Tools `clang`
+for CGO SQLite):
+
+```bash
+git clone https://github.com/windviki/sessiondex && cd sessiondex
+make build
+install -m 0755 bin/sessiondex ~/.local/bin/sessiondex
+```
+
+### First run
+
+```bash
+sessiondex version
+sessiondex scan
+sessiondex status
+```
+
+## Index & archive storage locations
+
 The index defaults to `~/.cache/sessiondex/index.sqlite` (or
 `$XDG_CACHE_HOME/sessiondex/index.sqlite` when `XDG_CACHE_HOME` is set).
 `SESSIONDEX_CACHE_DIR` and `SESSIONDEX_INDEX` override these locations.
+Because sessiondex bundles SQLite 3.55.0 with FTS5 `contentless_delete=1`
+(schema v7), message updates, deletes, and `--prune` cleanly remove inverted
+index postings with zero orphan postings; running `sessiondex scan --full`
+rebuilds the index and runs `VACUUM` + WAL checkpointing to reclaim freed pages
+on disk.
+
 Lossless `.sdx` archives default to `~/.local/share/sessiondex/archive` (or
 `$XDG_DATA_HOME/sessiondex/archive`; override via `SESSIONDEX_ARCHIVE_DIR` or
 `[archive] dir` in `config.toml`). External drives such as
@@ -41,8 +74,6 @@ Lossless `.sdx` archives default to `~/.local/share/sessiondex/archive` (or
 (`sessiondex archive mounts add cold_hdd /Volumes/ColdDrive/sessiondex-archive`);
 unmounting the drive is offline-safe (`scan --prune` never drops its indexed
 rows, and re-mounting at a new path works without rebuilding `index.sqlite`).
-Running `sessiondex scan --full` rebuilds the index and runs `VACUUM` + WAL
-checkpointing so freed pages are reclaimed on disk.
 
 ## Local Web UI, git-style `config`, and login autostart (`launchd`)
 
@@ -110,11 +141,13 @@ built-in default path.
 
 GUI apps launched from Finder/Spotlight on macOS (such as VS Code and
 Antigravity Desktop) do not inherit `~/.zshrc` `PATH`. Use the **absolute path**
-to `.venv/bin/sessiondex` (or `~/.local/bin/sessiondex`) in MCP configs:
+to the `sessiondex` binary (`~/.local/bin/sessiondex`, or
+`/opt/homebrew/bin/sessiondex` / `/usr/local/bin/sessiondex` for Homebrew) in
+MCP configs:
 
 ```json
 {
-  "command": "/Users/you/path/to/sessiondex/.venv/bin/sessiondex",
+  "command": "/Users/you/.local/bin/sessiondex",
   "args": ["mcp"]
 }
 ```
@@ -129,8 +162,8 @@ Skill installation instructions live in [integrations/skills.md](../integrations
 By default (`service.autostart = true`), `sessiondex service install`,
 `sessiondex config --init`, or `sessiondex serve --detach` registers a user-level
 `launchd` LaunchAgent at `~/Library/LaunchAgents/com.sessiondex.server.plist`
-(running `sessiondex serve --log-to-file` with `RunAtLoad = true` and crash restart
-via `KeepAlive.SuccessfulExit = false`).
+that invokes the `sessiondex` binary directly (`sessiondex serve --log-to-file`,
+with `RunAtLoad = true` and crash restart via `KeepAlive.SuccessfulExit = false`).
 
 ```bash
 sessiondex service install              # install & load LaunchAgent
@@ -142,8 +175,14 @@ sessiondex service ensure               # idempotent on-demand start (used by ag
 ## Verify an installation
 
 ```bash
-.venv/bin/pytest
-.venv/bin/sessiondex scan --full
-.venv/bin/sessiondex status
-.venv/bin/sessiondex agents --json
+sessiondex version
+sessiondex scan --full
+sessiondex status
+sessiondex agents --json
+```
+
+If you built from source, you can also run the synthetic Go test suite:
+
+```bash
+make test
 ```

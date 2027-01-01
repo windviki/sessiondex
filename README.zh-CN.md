@@ -4,7 +4,7 @@
 
 **本地 AI 编程 Agent 会话历史的全文索引与检索服务** —— Claude Code、ZCode、
 Kimi Code、dsh（DeepSeek）、Qoder、OpenCode、Antigravity（`agy`）、
-VS Code Copilot 八家会话，一个索引统一检索。
+VS Code Copilot 八家会话，一个索引统一检索，**单个原生 Go 二进制文件零依赖分发**。
 
 ```bash
 # 「搜索 zcode 今天含有 ch011 的会话」
@@ -22,16 +22,17 @@ sessiondex export zcode <前缀或完整ID> -P dialogue -o /tmp/chat.md # 标准
 每个 CLI agent 都用自己的格式在本地落盘会话记录（JSONL、补丁流、事件流、zstd
 压缩 JSONL、SQLite……共八种）。想找「上周二那次对话」，只能手工 grep 几百 MB 的
 文件，或在选择器里翻半天。sessiondex 在这些存储之上建一层**紧凑、增量、中文
-友好的全文索引**，并通过 CLI、REST API 和 MCP 工具暴露出来 —— 任何 agent 都
-能直接调用，而不必自己去扫目录。
+友好的全文索引**，并通过 CLI、内置 Web 页面、REST API 和 MCP 工具暴露出来 ——
+任何 agent 都能直接调用，而不必自己去扫目录。
 
 ## 设计原则：全文检索，但不存储你的数据
 
 sessiondex 是**索引层，不是数据湖**：
 
-- FTS5 索引采用 **contentless 模式**（`content=''`）：磁盘上只有倒排索引。
-  检索覆盖 **100% 的消息正文、思考块和工具输出**，但不落任何可还原的
-  文本副本。
+- FTS5 索引采用 **contentless + `contentless_delete=1` 模式**（schema v7，内置
+  **SQLite 3.55.0**）：磁盘上只有倒排索引。检索覆盖 **100% 的消息正文、思考块和
+  工具输出**，不落任何可还原文本副本，且在删除、更新、重解析或 `--prune` 时直接
+  清理倒排记录，**零孤儿 posting**。
 - 存储行只保留截断摘录用于展示：正文 2 KB、思考 1 KB、工具名 + 200 字符
   输入摘要 + 1 KB 输出预览。命中落在摘录之外时，snippet 会按 locator
   **回读 agent 原始存储**动态重新生成。
@@ -64,25 +65,70 @@ Windows 路径、便携版 VS Code、`CLAUDE_CONFIG_DIR`、`XDG_DATA_HOME`、
 [macOS 安装与集成指南](docs/macos.md)与
 [Windows 安装与集成指南](docs/windows.md)。
 
-## 快速开始
+## 安装与快速开始
+
+sessiondex 为单个原生编译的 Go 二进制文件（`CGO_ENABLED=1`、`-tags sqlite_fts5`），
+内置 SQLite **3.55.0**（FTS5 + `contentless_delete=1`）与单页 Web UI —— 无需
+Python、无需虚拟环境，也不受宿主机 SQLite 版本限制。
+
+**macOS / Linux（一键安装脚本，默认安装至 `~/.local/bin/sessiondex`）：**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/windviki/sessiondex/main/scripts/install.sh | bash
+```
+
+**macOS（Homebrew Cask）：**
+
+```bash
+brew install --cask windviki/tap/sessiondex
+```
+
+**Windows PowerShell（一键安装脚本，默认安装至 `%LOCALAPPDATA%\sessiondex\bin\sessiondex.exe` 并自动加入用户 `PATH`）：**
+
+```powershell
+irm https://raw.githubusercontent.com/windviki/sessiondex/main/scripts/install.ps1 | iex
+```
+
+**Windows（Scoop）：**
+
+```powershell
+scoop bucket add windviki https://github.com/windviki/scoop-bucket
+scoop install sessiondex
+```
+
+**GitHub Releases 预编译压缩包**：可在
+[GitHub Releases](https://github.com/windviki/sessiondex/releases) 下载
+`linux` / `darwin` / `windows`（`amd64` / `arm64`）全平台预编译包与 `checksums.txt`
+（包内同时附带 `integrations/skills/` 与 `integrations/antigravity/plugin/`）。
+
+**从源码编译**（需要 Go 1.24+ 及 C 编译器以支持 CGO SQLite）：
 
 ```bash
 git clone https://github.com/windviki/sessiondex && cd sessiondex
-uv venv && uv pip install -e '.[dev]'   # 或 python -m venv .venv && .venv/bin/pip install -e '.[dev]'
+make build   # 等价于 CGO_ENABLED=1 go build -tags sqlite_fts5 -o bin/sessiondex ./cmd/sessiondex
+```
 
+**首次扫描与检索：**
+
+```bash
 sessiondex scan       # 增量索引所有已发现的 agent
 sessiondex search "ch011" --agent zcode --from today
 sessiondex web        # 本地 Web 检索页 + REST API + MCP：http://127.0.0.1:8765/
 sessiondex serve -d   # 或后台常驻运行（用 `sessiondex stop` 停止）
 ```
 
+> 从旧版 Python 索引（`schema_version < 7`）升级？首次打开时 sessiondex 会自动
+> 识别旧 schema，清空压实并升级为 schema v7（`contentless_delete=1`），运行一次
+> `sessiondex scan` 即可重建完成。所有已有的 `.sdx`（`sdx/1`）归档包字节级完全兼容。
+
 ### 本地 Web 检索页、类 git 配置读写与跨平台自启动服务
 
-`sessiondex web` / `sessiondex serve` 内置一个零外部依赖、可离线运行的单文件 Web 页面
-（默认监听 `http://127.0.0.1:8765/`，兼容 code-server `/proxy/<port>/` 相对路径），用于快速
-人工检索与浏览全部 8 个 agent 的会话：支持按项目目录分组、多维度组合检索、命中消息精准跳转
-高亮、右侧轮次大纲导航、Edit 工具红绿 Diff 渲染、原文 Raw JSON 查看、90 天活跃热力图与高频词云、
-**右上角设置入口（快捷键 `,`）**以及一键导出多种格式。
+`sessiondex web` / `sessiondex serve` 内置一个通过 `//go:embed` 编译进二进制、零外部
+依赖、可离线运行的单文件 Web 页面（默认监听 `http://127.0.0.1:8765/`，兼容 code-server
+`/proxy/<port>/` 相对路径），用于快速人工检索与浏览全部 8 个 agent 的会话：支持按项目
+目录分组、多维度组合检索、命中消息精准跳转高亮、右侧轮次大纲导航、Edit 工具红绿 Diff
+渲染、原文 Raw JSON 查看、90 天活跃热力图与高频词云、**右上角设置入口（快捷键 `,`）**
+以及一键导出多种格式。
 
 配置文件默认为 `~/.config/sessiondex/config.toml`（macOS/Linux）或 `%APPDATA%\sessiondex\config.toml`
 （Windows），支持 `SESSIONDEX_CONFIG` / `-f` 覆盖，提供完整打印与**类 `git config` 的单项读写接口**（也可直接在 Web 页面设置中修改）：
@@ -98,7 +144,7 @@ sessiondex config --init [--no-web] [--no-autostart]
 ```
 
 **跨平台开机自启动与未自启动时的 Agent 按需启动：**
-- 各平台登录自启动服务**默认开启**（`service.autostart = true`）：Linux 使用 `systemd --user`（无 systemd 时回退 XDG autostart），macOS 使用 `launchd` LaunchAgent，Windows 使用注册表 `HKCU\...\Run`（优先 `pythonw.exe` 无黑框，回退 Startup 目录）。执行 `sessiondex config --init`、`sessiondex service install/enable` 或 `sessiondex serve -d` / `web -d` 时自动注册。
+- 各平台登录自启动服务**默认开启**（`service.autostart = true`）：Linux 使用 `systemd --user`（无 systemd 时回退 XDG autostart），macOS 使用 `launchd` LaunchAgent，Windows 使用注册表 `HKCU\...\Run`（回退 Startup 目录）—— 均直接拉起原生 `sessiondex serve --log-to-file`（无需 `pythonw.exe`）。执行 `sessiondex config --init`、`sessiondex service install/enable` 或 `sessiondex serve -d` / `web -d` 时自动注册。
 - 可随时通过 `sessiondex config service.autostart false`、`sessiondex service disable`、`SESSIONDEX_AUTOSTART=0` 或 Web 页面设置关闭自启动。
 - 当未开启自启动或服务尚未启动时，Agent 和脚本可在需要 Web 页面、HTTP API 或后台自动扫描时调用 **`sessiondex service ensure`**（或 MCP 工具 **`ensure_service`**）幂等拉起本地后台服务，且不会重新开启系统自启动（检索与读会话工具直读索引，无需预先调用）：
 
@@ -112,19 +158,8 @@ sessiondex service start / stop / restart
 
 配置优先级：CLI 参数 > `SESSIONDEX_*` 环境变量 > `config.toml` > 默认值。
 
-要求 Python ≥ 3.10，SQLite 需带 FTS5（Python 3.11 通常默认启用）。兼容仅支持
-旧版 FTS5 的 SQLite 3.38，不依赖 `contentless_delete`。
-
-原生 Windows PowerShell 可直接安装运行，无需激活虚拟环境：
-
-```powershell
-python -m venv .venv
-& .\.venv\Scripts\python.exe -m pip install -e '.[dev]'
-& .\.venv\Scripts\sessiondex.exe scan
-```
-
-[Windows 指南](docs/windows.md)包含 Git Bash 命令、各 agent 路径、MCP/skill
-注册和验证步骤。
+各平台存储路径、MCP/skill 注册与验证步骤详见 [macOS 指南](docs/macos.md) 与
+[Windows 指南](docs/windows.md)。
 
 ## 检索条件（可任意组合）
 
@@ -233,18 +268,19 @@ sessiondex delete --agent claude --older-than 60d --scope live --yes
 
 ## 调用方式
 
-- **Web 检索页** —— `sessiondex web` / `sessiondex serve` 在 `http://127.0.0.1:8765/`
-  托管内置单页应用（可在 `config.toml` 设置 `[web] enabled = false`、环境变量
-  `SESSIONDEX_WEB=0` 或 `--no-web` 关闭）。覆盖全部 8 个 agent，支持项目分组、
-  `All`/`Live`/`Archived` 存储层级筛选、`ARCHIVED`/`OFFLINE` 徽标、完整会话生命周期管理
-  （一键 **Archive** 快捷归档与可选验签删源、醒目红色 **Delete** 永久删除弹窗含影响范围/
-  双副本范围选择/强制勾选确认与“改为归档”防误删入口、归档会话一键 **Verify** 验签与
-  **Restore** 还原、搜索列表与侧栏多选 **Batch 批量归档/删除**，以及顶栏 **Storage** 存储维护中心
-  用于 FTS5 索引压实、非会话缓存清理、归档去重与审计台账查看）、
-  归档产物与媒体预览抽屉、离线挂载（503）与搬迁存根（410）友好提示、多条件检索、
-  命中跳转高亮、轮次大纲、Edit Diff、会话/子 agent 级 Token/缓存命中/Fresh/大额缓存失效/
-  原生费用统计、活跃热力图与高频词云、可视化设置弹窗（`,`，含实时 Archive Mounts 在线状态表）、一键导出。
-- **CLI** —— `scan`（支持 `--prune`、`--archive-only` 与单 agent `--full --agent X`）/ `search` /
+- **Web 检索页** —— 编译进二进制的零依赖单页应用（`//go:embed`），由 `sessiondex web`
+  / `sessiondex serve` 在 `http://127.0.0.1:8765/` 托管（可在 `config.toml` 设置
+  `[web] enabled = false`、环境变量 `SESSIONDEX_WEB=0` 或 `--no-web` 关闭）。覆盖全部
+  8 个 agent，支持项目分组、`All`/`Live`/`Archived` 存储层级筛选、`ARCHIVED`/`OFFLINE`
+  徽标、完整会话生命周期管理（一键 **Archive** 快捷归档与可选验签删源、醒目红色
+  **Delete** 永久删除弹窗含影响范围/双副本范围选择/强制勾选确认与“改为归档”防误删入口、
+  归档会话一键 **Verify** 验签与 **Restore** 还原、搜索列表与侧栏多选 **Batch 批量归档/
+  删除**，以及顶栏 **Storage** 存储维护中心用于 SQLite 索引压实、非会话缓存清理、归档
+  去重与审计台账查看）、归档产物与媒体预览抽屉、离线挂载（503）与搬迁存根（410）友好
+  提示、多条件检索、命中跳转高亮、轮次大纲、Edit Diff、会话/子 agent 级 Token/缓存命中/
+  Fresh/大额缓存失效/原生费用统计、活跃热力图与高频词云、可视化设置弹窗（`,`，含实时
+  Archive Mounts 在线状态表）、一键导出。
+- **CLI（Cobra）** —— `version` / `scan`（支持 `--prune`、`--archive-only` 与单 agent `--full --agent X`）/ `search` /
   `sessions`（支持 `--storage` 与 `--order tokens|misses|cost`）/ `stats`（会话级与子 agent 级 Token/缓存/失效/费用明细）/
   `models` / `show` / `export`（Markdown/Text/Outline/HTML/JSON 均含元信息统计）/
   `delete`（醒目红色高危确认、`--dry-run`、`--scope all|live|archive`、`--older-than`、`--yes`、`--compact-index`）/
@@ -254,20 +290,21 @@ sessiondex delete --agent claude --older-than 60d --scope live --yes
   `service`（`status`/`ensure`/`start`/`stop`/`restart`/`install`/`uninstall`/`enable`/`disable`/`sync`）/
   `config`（`--list`、`--show-origin`、`<key>`、`<key> <value>`、`--unset`、`--init`、`--raw`、`--path`、`--json`）/ `mcp`
   （列表/检索命令均支持 `--json`；`show`/`export`/`stats`/`delete` 支持会话 ID 前缀自动解析与 `auto` 跨 agent 解析）。
-- **REST API** —— FastAPI，默认 `127.0.0.1:8765`（绑定地址与 token 可配），
-  `/docs` 有交互式文档。端点含 `/api/archives`、`/api/workspaces`、`/api/insights`、
+- **REST API** —— 原生 Go 标准库 `net/http` 服务，默认监听 `127.0.0.1:8765`
+  （绑定地址与 token 可配）。端点含 `/api/archives`、`/api/workspaces`、`/api/insights`、
   `/api/config`（`GET`/`PUT`）、`/api/service/sync`、
   `/api/sessions/{agent}/{id}/{stats,outline,export,artifacts,archive-plan,archive,delete-plan,delete,verify,restore-plan,restore}`
   （及 `DELETE /api/sessions/{agent}/{id}`）、`/api/sessions/batch/{archive-plan,archive,delete-plan,delete}`、
   `/api/maintenance/{caches,caches/clean,dedup,ledger,compact-index}` 等
   （支持 `?storage=all|live|archived` 与 HTTP `503`/`410` 归档状态响应），详见 [docs/api.md](docs/api.md)。
-- **MCP server** —— stdio（`sessiondex mcp`，零常驻）或 streamable-HTTP
-  （`serve` 时挂载在 `/mcp`）。8 个工具：`ensure_service`、`search_sessions`、`list_sessions`、
-  `read_session`、`list_agents`、`list_tools`、`list_models`、`refresh_index`。
-  检索默认返回逐行紧凑行，0 结果时给出分词命中数、自动放宽匹配与索引新鲜度；
-  `read_session` 合并了原 `get_session_messages`/`export_session`（旧名仍可调用），
-  省略 `agent` 按 id 解析、未知 id 自动补扫一次、默认剥离 harness 注入文本且不输出
-  用量遥测；`refresh_index` 委托后台服务执行、秒级返回。八个 agent 的注册片段见
+- **MCP server** —— 基于官方 Go MCP SDK（`modelcontextprotocol/go-sdk`），支持
+  stdio（`sessiondex mcp`，零常驻）与 Streamable HTTP（`serve` 时挂载在 `/mcp`）。
+  8 个工具：`ensure_service`、`search_sessions`、`list_sessions`、`read_session`、
+  `list_agents`、`list_tools`、`list_models`、`refresh_index`。检索默认返回逐行紧凑行，
+  0 结果时给出分词命中数、自动放宽匹配与索引新鲜度；`read_session` 合并了原
+  `get_session_messages`/`export_session`（旧名仍可调用），省略 `agent` 按 id 解析、
+  未知 id 自动补扫一次、默认剥离 harness 注入文本且不输出用量遥测；`refresh_index`
+  委托后台服务执行、秒级返回。八个 agent 的注册片段见
   [integrations/mcp.md](integrations/mcp.md)；改版依据见
   [docs/audits/2026-12-27-agent-usage-audit.md](docs/audits/2026-12-27-agent-usage-audit.md)。
 - **Agent skill 与插件** —— 自然语言→参数映射与导出工作流指南
@@ -280,23 +317,32 @@ sessiondex delete --agent claude --older-than 60d --scope live --yes
 
 - **分词** —— ASCII 词小写化为 token；CJK 连续段切成字符二元组（bigram），
   因此 `启动`、`ch011 模块` 这类查询等效于子串匹配。索引与查询用同一分词器
-  （FTS5 `unicode61` 作用于预分词流）。
-- **Contentless FTS** —— 倒排索引覆盖完整正文、思考与工具输出，不存文档
-  文本；排序用带列权重的 bm25（正文 > 工具调用 > 思考 > 工具输出）。
-- **增量扫描** —— JSONL 源按字节偏移水位续扫（size + mtime 判断变化）；zstd
-  源变化时整文件重析（单文件很小）；SQLite 源按 `message`/`part` 的 rowid
-  水位增量，按稳定 message id 去重 upsert。`--full` 全量重建（同时回收
-  contentless 孤儿 posting 占用的空间）。
+  （FTS5 `unicode61` 作用于 NFC 规范化预分词流）。
+- **Contentless FTS + `contentless_delete=1`** —— 内置 SQLite 3.55.0 倒排索引
+  覆盖完整正文、思考与工具输出，不存文档文本，且在更新、删除、重解析与 `--prune`
+  时直接清理旧 posting（零孤儿记录）；排序用带列权重的 `bm25()`（正文 > 工具调用 >
+  思考 > 工具输出）。
+- **多核并发增量扫描** —— 多核并发解析 worker 喂给单写 WAL 连接（同时只读 WAL 连接
+  池并发响应检索查询）。JSONL 源按字节偏移水位续扫（size + mtime 判断变化）；zstd
+  源变化时整文件重析（单文件很小）；SQLite 源按 `message`/`part` 的 rowid 水位增量，
+  按稳定 message id 去重 upsert。`--full` 全量重建并通过 `VACUUM` + WAL checkpoint
+  向操作系统归还空闲页。
 - **无常驻要求** —— 每个命令直接打开 SQLite 索引；`serve` 模式可选开启后台
-  定时重扫线程。
+  定时重扫 goroutine。
 
 更多细节见 [docs/architecture.md](docs/architecture.md)。
 
 ## 开发
 
+需要 Go **1.24+** 及 C 编译器（`gcc` / `clang`）以编译 CGO SQLite
+（`github.com/mattn/go-sqlite3`）。`Makefile` 已自动导出 `CGO_ENABLED=1` 与
+`GOFLAGS=-tags=sqlite_fts5`：
+
 ```bash
-uv pip install -e '.[dev]'
-pytest               # 100+ 测试，八种格式全部用合成 fixture
+make build       # 编译 bin/sessiondex
+make test        # 运行全套 Go 测试（八种格式全部用合成 fixture）
+make test-race   # 开启 -race 竞态检测运行测试
+make vet
 ```
 
 测试为每种 agent 格式构造微型假会话库 —— 不需要也不会提交任何真实会话数据。

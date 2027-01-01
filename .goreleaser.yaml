@@ -1,0 +1,253 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+#
+# GoReleaser v2 configuration for sessiondex (CGO + SQLite FTS5).
+#
+# CGO Multi-Platform Build Strategy
+# ---------------------------------
+# sessiondex links github.com/mattn/go-sqlite3 with CGO_ENABLED=1 and
+# `-tags sqlite_fts5`, which requires a native (or cross-targeting) C compiler
+# for every OS/arch pair:
+#   - linux/amd64, linux/arm64
+#   - darwin/amd64, darwin/arm64
+#   - windows/amd64, windows/arm64
+#
+# In CI (.github/workflows/release.yml), 100% OSS GoReleaser builds each target
+# natively on its matching GitHub-hosted runner via:
+#   goreleaser build --id <target> --clean
+# (ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-15, windows-latest,
+# windows-11-arm). A final `publish` job merges all 6 archives, computes a
+# unified `checksums.txt`, publishes a single GitHub Release, and optionally
+# updates windviki/homebrew-tap and windviki/scoop-bucket when their tokens are
+# configured.
+#
+# Local usage:
+#   goreleaser check
+#   goreleaser build --id linux-amd64 --snapshot --clean
+#
+# Cross-compiler / GoReleaser Pro usage:
+#   Override CC_<OS>_<ARCH> / CXX_<OS>_<ARCH> (e.g. `zig cc -target ...`) or run
+#   GoReleaser Pro `--split` / `--merge` directly against this same config.
+version: 2
+
+project_name: sessiondex
+
+builds:
+  - id: linux-amd64
+    main: ./cmd/sessiondex
+    binary: sessiondex
+    goos:
+      - linux
+    goarch:
+      - amd64
+    tags:
+      - sqlite_fts5
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/windviki/sessiondex/internal/model.Version={{.Version}}
+      - -X github.com/windviki/sessiondex/internal/model.Commit={{.ShortCommit}}
+      - -X github.com/windviki/sessiondex/internal/model.Date={{.Date}}
+    env:
+      - CGO_ENABLED=1
+      - 'CC={{ if isEnvSet "CC_LINUX_AMD64" }}{{ .Env.CC_LINUX_AMD64 }}{{ else }}gcc{{ end }}'
+      - 'CXX={{ if isEnvSet "CXX_LINUX_AMD64" }}{{ .Env.CXX_LINUX_AMD64 }}{{ else }}g++{{ end }}'
+
+  - id: linux-arm64
+    main: ./cmd/sessiondex
+    binary: sessiondex
+    goos:
+      - linux
+    goarch:
+      - arm64
+    tags:
+      - sqlite_fts5
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/windviki/sessiondex/internal/model.Version={{.Version}}
+      - -X github.com/windviki/sessiondex/internal/model.Commit={{.ShortCommit}}
+      - -X github.com/windviki/sessiondex/internal/model.Date={{.Date}}
+    env:
+      - CGO_ENABLED=1
+      - 'CC={{ if isEnvSet "CC_LINUX_ARM64" }}{{ .Env.CC_LINUX_ARM64 }}{{ else }}gcc{{ end }}'
+      - 'CXX={{ if isEnvSet "CXX_LINUX_ARM64" }}{{ .Env.CXX_LINUX_ARM64 }}{{ else }}g++{{ end }}'
+
+  - id: darwin-amd64
+    main: ./cmd/sessiondex
+    binary: sessiondex
+    goos:
+      - darwin
+    goarch:
+      - amd64
+    tags:
+      - sqlite_fts5
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/windviki/sessiondex/internal/model.Version={{.Version}}
+      - -X github.com/windviki/sessiondex/internal/model.Commit={{.ShortCommit}}
+      - -X github.com/windviki/sessiondex/internal/model.Date={{.Date}}
+    env:
+      - CGO_ENABLED=1
+      - 'CC={{ if isEnvSet "CC_DARWIN_AMD64" }}{{ .Env.CC_DARWIN_AMD64 }}{{ else }}clang{{ end }}'
+      - 'CXX={{ if isEnvSet "CXX_DARWIN_AMD64" }}{{ .Env.CXX_DARWIN_AMD64 }}{{ else }}clang++{{ end }}'
+      - CGO_CFLAGS=-arch x86_64
+      - CGO_LDFLAGS=-arch x86_64
+
+  - id: darwin-arm64
+    main: ./cmd/sessiondex
+    binary: sessiondex
+    goos:
+      - darwin
+    goarch:
+      - arm64
+    tags:
+      - sqlite_fts5
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/windviki/sessiondex/internal/model.Version={{.Version}}
+      - -X github.com/windviki/sessiondex/internal/model.Commit={{.ShortCommit}}
+      - -X github.com/windviki/sessiondex/internal/model.Date={{.Date}}
+    env:
+      - CGO_ENABLED=1
+      - 'CC={{ if isEnvSet "CC_DARWIN_ARM64" }}{{ .Env.CC_DARWIN_ARM64 }}{{ else }}clang{{ end }}'
+      - 'CXX={{ if isEnvSet "CXX_DARWIN_ARM64" }}{{ .Env.CXX_DARWIN_ARM64 }}{{ else }}clang++{{ end }}'
+      - CGO_CFLAGS=-arch arm64
+      - CGO_LDFLAGS=-arch arm64
+
+  - id: windows-amd64
+    main: ./cmd/sessiondex
+    binary: sessiondex
+    goos:
+      - windows
+    goarch:
+      - amd64
+    tags:
+      - sqlite_fts5
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/windviki/sessiondex/internal/model.Version={{.Version}}
+      - -X github.com/windviki/sessiondex/internal/model.Commit={{.ShortCommit}}
+      - -X github.com/windviki/sessiondex/internal/model.Date={{.Date}}
+    env:
+      - CGO_ENABLED=1
+      - 'CC={{ if isEnvSet "CC_WINDOWS_AMD64" }}{{ .Env.CC_WINDOWS_AMD64 }}{{ else }}gcc{{ end }}'
+      - 'CXX={{ if isEnvSet "CXX_WINDOWS_AMD64" }}{{ .Env.CXX_WINDOWS_AMD64 }}{{ else }}g++{{ end }}'
+
+  - id: windows-arm64
+    main: ./cmd/sessiondex
+    binary: sessiondex
+    goos:
+      - windows
+    goarch:
+      - arm64
+    tags:
+      - sqlite_fts5
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/windviki/sessiondex/internal/model.Version={{.Version}}
+      - -X github.com/windviki/sessiondex/internal/model.Commit={{.ShortCommit}}
+      - -X github.com/windviki/sessiondex/internal/model.Date={{.Date}}
+    env:
+      - CGO_ENABLED=1
+      - 'CC={{ if isEnvSet "CC_WINDOWS_ARM64" }}{{ .Env.CC_WINDOWS_ARM64 }}{{ else }}clang{{ end }}'
+      - 'CXX={{ if isEnvSet "CXX_WINDOWS_ARM64" }}{{ .Env.CXX_WINDOWS_ARM64 }}{{ else }}clang++{{ end }}'
+
+archives:
+  - id: default
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - README.md
+      - LICENSE
+      - integrations/**/*
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "Merge pull request"
+      - "Merge branch"
+
+release:
+  github:
+    owner: windviki
+    name: sessiondex
+  prerelease: auto
+
+# Homebrew Cask tap (windviki/homebrew-tap).
+# Guarded gracefully: skipped on pre-releases or when HOMEBREW_TAP_GITHUB_TOKEN
+# is unset/empty so releases succeed before a cross-repo tap PAT is configured.
+homebrew_casks:
+  - name: sessiondex
+    ids:
+      - default
+    binaries:
+      - sessiondex
+    repository:
+      owner: windviki
+      name: homebrew-tap
+      branch: main
+      token: '{{ if isEnvSet "HOMEBREW_TAP_GITHUB_TOKEN" }}{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}{{ end }}'
+    directory: Casks
+    commit_author:
+      name: sessiondex-bot
+      email: actions@users.noreply.github.com
+    commit_msg_template: "Cask update for {{ .ProjectName }} version {{ .Tag }}"
+    homepage: "https://github.com/windviki/sessiondex"
+    description: "Local full-text index & search service over AI coding-agent session histories"
+    license: "MIT"
+    skip_upload: '{{ if .Prerelease }}true{{ else if isEnvSet "HOMEBREW_TAP_GITHUB_TOKEN" }}{{ if eq .Env.HOMEBREW_TAP_GITHUB_TOKEN "" }}true{{ else }}false{{ end }}{{ else }}true{{ end }}'
+    hooks:
+      post:
+        install: |
+          if system_command("/usr/bin/xattr", args: ["-h"]).exit_status == 0
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/sessiondex"]
+          end
+
+# Scoop bucket manifest (windviki/scoop-bucket).
+# Guarded gracefully: skipped on pre-releases or when SCOOP_BUCKET_GITHUB_TOKEN
+# is unset/empty so releases succeed before a bucket PAT is configured.
+scoops:
+  - name: sessiondex
+    ids:
+      - default
+    repository:
+      owner: windviki
+      name: scoop-bucket
+      branch: main
+      token: '{{ if isEnvSet "SCOOP_BUCKET_GITHUB_TOKEN" }}{{ .Env.SCOOP_BUCKET_GITHUB_TOKEN }}{{ end }}'
+    directory: bucket
+    commit_author:
+      name: sessiondex-bot
+      email: actions@users.noreply.github.com
+    commit_msg_template: "Scoop update for {{ .ProjectName }} version {{ .Tag }}"
+    homepage: "https://github.com/windviki/sessiondex"
+    description: "Local full-text index & search service over AI coding-agent session histories"
+    license: "MIT"
+    skip_upload: '{{ if .Prerelease }}true{{ else if isEnvSet "SCOOP_BUCKET_GITHUB_TOKEN" }}{{ if eq .Env.SCOOP_BUCKET_GITHUB_TOKEN "" }}true{{ else }}false{{ end }}{{ else }}true{{ end }}'

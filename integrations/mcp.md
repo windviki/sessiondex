@@ -1,22 +1,29 @@
 # Registering sessiondex as a tool in your agents
 
-sessiondex ships an MCP server (`ensure_service`, `search_sessions`, `list_sessions`, `read_session`, `list_agents`, `list_tools`, `list_models`, `refresh_index`;
-`get_session_messages` and `export_session` remain callable as hidden aliases of
-`read_session`) with two
+sessiondex ships a native MCP server (`ensure_service`, `search_sessions`,
+`list_sessions`, `read_session`, `list_agents`, `list_tools`, `list_models`,
+`refresh_index`; `get_session_messages` and `export_session` remain callable as
+hidden aliases of `read_session`) built on the official Go MCP SDK with two
 transports:
 
 - **stdio** (zero-daemon, recommended): `<SESSIONDEX> mcp`
-- **HTTP** (needs `sessiondex serve`): `http://127.0.0.1:8765/mcp`
+- **Streamable HTTP** (needs `sessiondex serve`): `http://127.0.0.1:8765/mcp`
 
-Replace `<SESSIONDEX>` below with the absolute path to your sessiondex CLI,
-e.g. `/Users/you/sessiondex/.venv/bin/sessiondex` on macOS,
-`/home/you/sessiondex/.venv/bin/sessiondex` on Linux, or
-`C:/work/sessiondex/.venv/Scripts/sessiondex.exe` on Windows. Absolute paths
-ensure GUI apps on macOS (which do not inherit `~/.zshrc` `PATH`) and Windows
-agents can spawn the server without an activated venv; forward slashes avoid
-JSON backslash escaping. See [docs/macos.md](../docs/macos.md) and
-[docs/windows.md](../docs/windows.md) for platform installation and discovery
-paths.
+Replace `<SESSIONDEX>` below with `sessiondex` (when on `PATH`) or, better yet,
+the absolute path to your `sessiondex` binary:
+
+- **macOS**: `/Users/you/.local/bin/sessiondex` (installer default) or
+  `/opt/homebrew/bin/sessiondex` (Homebrew on Apple Silicon)
+- **Linux**: `/home/you/.local/bin/sessiondex`
+- **Windows**: `C:/Users/you/AppData/Local/sessiondex/bin/sessiondex.exe`
+  (`%LOCALAPPDATA%/sessiondex/bin/sessiondex.exe`, or
+  `C:/Users/you/scoop/shims/sessiondex.exe` for Scoop)
+
+Using the absolute path guarantees GUI apps on macOS (which do not inherit
+`~/.zshrc` `PATH`) and Windows agents can spawn `sessiondex mcp` directly;
+forward slashes avoid JSON backslash escaping on Windows. See
+[docs/macos.md](../docs/macos.md) and [docs/windows.md](../docs/windows.md) for
+platform installation and discovery paths.
 
 The generic skill at `integrations/skills/search-sessions/SKILL.md` works for
 any agent that can run shell commands — install it if MCP is unavailable.
@@ -163,9 +170,9 @@ streams and `*.json` snapshots) and Copilot session-state event logs under
 
 Antigravity supports native plugins that bundle both the stdio MCP server and
 the `search-sessions` skill (see [antigravity/README.md](antigravity/README.md)).
-sessiondex 0.3.0+ also indexes Antigravity's own conversations, so the tools
-cover `agy` sessions too (`agent=antigravity`; its `judge` subagents come up
-under `subagent=true`):
+sessiondex also indexes Antigravity's own conversations, so the tools cover
+`agy` sessions too (`agent=antigravity`; its `judge` subagents come up under
+`subagent=true`):
 
 ```bash
 agy plugin install integrations/antigravity/plugin
