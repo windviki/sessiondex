@@ -366,6 +366,84 @@ Returns `409` with `error: "session_active"` if active/locked, `409` with
 `error: "already_archived"` if already archived, or `409` if a scan/archive job
 is already in flight.
 
+## GET /api/sessions/{agent}/{session_id}/delete-plan
+
+Read-only blast-radius preview before permanently deleting a session tree across
+live agent storage and `.sdx` archive mounts. Accepts query `scope=all|live|archive`
+(default `all`) and `active_grace` (default `300` s).
+
+Returns `{agent, session_id, scope, eligible, active_reason, archive_offline, offline_mount, stale_index_only, has_live, live_bytes, has_archive, archive_bytes, total_bytes, is_sqlite_agent, sqlite_note, item{root_session_id, session_ids, tree_count, is_child_lookup, archive_bundles[], …}}`.
+
+## DELETE /api/sessions/{agent}/{session_id} (and POST .../delete)
+
+Permanently delete a single session tree (irreversible). Protected by
+same-origin/loopback CSRF checks (`403`) and optional Bearer auth. Accepts
+optional JSON body (or query params on `DELETE`):
+
+```json
+{
+  "scope": "all",
+  "force_online_sqlite": false,
+  "active_grace": 300,
+  "compact_index": false
+}
+```
+
+- `scope: "all"` deletes both live native files/SQLite rows and `.sdx` archive
+  bundle(s) (and prunes stale index entries).
+- `scope: "live"` deletes only the live source copy (leaving a verified `.sdx`
+  archive intact for dual-resident sessions).
+- `scope: "archive"` deletes only `.sdx` bundle(s) and re-indexes any surviving
+  live copy back to `storage: "live"`.
+
+Refuses active/locked sessions with `409` (`error: "session_active"`) and
+offline archive mounts with `503` (`error: "archive_offline"`). Records
+`session_deleted` / `bundle_deleted` / `source_purged` audit entries in
+`ledger.jsonl` and immediately updates `index.sqlite`.
+
+## POST /api/sessions/{agent}/{session_id}/verify
+
+Run SHA-256 and optional deep Zstd frame verification (`{"deep": true}`) on an
+archived session's `.sdx` bundle. Returns `{ok, archive_id, mount_id, relpath,
+bundle_sha256, bundle_bytes, session_count, member_count, restorable}`, `409`
+if live, `422` (`archive_corrupt`) if verification fails, or `503` if offline.
+
+## GET /api/sessions/{agent}/{session_id}/restore-plan & POST .../restore
+
+- `GET .../restore-plan`: read-only preview of restoring an archived `.sdx`
+  bundle to native agent storage (`restorable`, `include_native_db`, `has_live`,
+  `default_target_root`, `warnings[]`).
+- `POST .../restore`: CSRF/Bearer protected. Body `{"force": false, "target_root": null}`.
+  Deep-verifies the bundle, restores native files/DB rows, logs a `restored`
+  event in `ledger.jsonl`, and refreshes the index. Returns `409`
+  (`target_exists`) if a live copy already exists and `force` is false, or `503`
+  if offline.
+
+## POST /api/sessions/batch/{archive-plan,archive,delete-plan,delete}
+
+Batched session lifecycle operations over `sessions: [{agent, session_id}, ...]`
+(up to 500 entries per request). Deduplicates overlapping root/subagent trees
+and batches per-agent operations so SQLite agents (`zcode`, `opencode`) perform
+a single `VACUUM INTO` compaction instead of one per session. All mutating batch
+routes enforce same-origin CSRF, optional Bearer auth, and scan-lock coordination.
+
+## Storage & Maintenance Endpoints (`/api/maintenance/*`)
+
+- `GET /api/maintenance/caches?agent=` — inspect reclaimable non-session agent
+  caches and upgrade backups (`items[]` with `safe_now` / `unsafe_reason`,
+  `total_bytes`, `safe_bytes`).
+- `POST /api/maintenance/caches/clean` — explicitly delete selected non-session
+  caches (`{"ids": [...], "agents": [...], "dry_run": false}`).
+- `GET /api/maintenance/dedup` & `POST /api/maintenance/dedup` — dry-run preview
+  or apply deduplication of exact duplicate & strict-prefix superseded `.sdx`
+  bundles across online mounts (with automatic index prune).
+- `GET /api/maintenance/ledger?limit=100&event=&agent=` — read append-only
+  session lifecycle audit events (`archived`, `source_purged`, `session_deleted`,
+  `bundle_deleted`, `restored`, `moved_off_host`, `dedup_removed`) newest first.
+- `POST /api/maintenance/compact-index` — rebuild and `VACUUM` `index.sqlite`
+  under scan lock to reclaim orphan contentless FTS5 postings after deletions;
+  returns `{ok, size_before, size_after, reclaimed_bytes, duration_s}`.
+
 ## GET /api/messages/{msg_id}/raw
 
 Read the complete original record for an indexed message id directly from its

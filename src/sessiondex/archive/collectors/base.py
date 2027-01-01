@@ -31,20 +31,31 @@ from ...config import Config
 from ...provider.sqlite_provider import sqlite_readonly_uri
 from ..errors import (
     ArchiveActiveSessionError,
+    ArchiveCorruptError,
     ArchiveError,
+    ArchiveOfflineError,
     ArchiveVerificationError,
 )
 from ..format import (
     MEDIA_EXTENSIONS,
+    SDX_SCHEMA,
     BundleWriteResult,
     CanonicalSessionInput,
     RawEntry,
     extract_raw_tree,
+    normalize_archive_relpath,
     read_manifest,
     verify_bundle,
     write_bundle,
 )
-from ..mounts import append_ledger, ensure_archive_root, read_ledger
+from ..mounts import (
+    LEDGER_FILENAME,
+    SENTINEL_FILENAME,
+    append_ledger,
+    ensure_archive_root,
+    read_ledger,
+)
+from ..provider import make_sdx_uri
 
 try:
     import fcntl as _fcntl
@@ -154,6 +165,121 @@ class ArchivePlan:
             "skipped_active": [i.to_dict() for i in self.skipped_active],
             "cache_advisories": [c.to_dict() for c in self.cache_advisories],
             "total_estimated_bytes": self.total_estimated_bytes,
+            "skipped_bytes": self.skipped_bytes,
+        }
+
+
+@dataclass
+class ArchivedBundleRef:
+    """Reference to one on-disk `.sdx` bundle covering a session tree."""
+
+    mount_id: str
+    mount_label: str
+    mount_root: str
+    relpath: str
+    path: str
+    archive_id: str
+    root_session_id: str
+    session_ids: list[str]
+    bundle_bytes: int
+    archived_at: int
+    restorable: bool = True
+    online: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mount_id": self.mount_id,
+            "mount_label": self.mount_label,
+            "mount_root": self.mount_root,
+            "relpath": self.relpath,
+            "path": self.path,
+            "archive_id": self.archive_id,
+            "root_session_id": self.root_session_id,
+            "session_ids": list(self.session_ids),
+            "bundle_bytes": self.bundle_bytes,
+            "archived_at": self.archived_at,
+            "restorable": self.restorable,
+            "online": self.online,
+        }
+
+
+@dataclass
+class DeletePlanItem:
+    """One atomic session tree (live, archived, dual-resident, or stale-index) planned for deletion."""
+
+    agent: str
+    root_session_id: str
+    session_ids: list[str]
+    title: str
+    cwd: str
+    first_ts: int
+    last_ts: int
+    has_live: bool = False
+    live_bytes: int = 0
+    has_archive: bool = False
+    archive_bytes: int = 0
+    archive_offline: bool = False
+    offline_mount_id: str = ""
+    offline_mount_label: str = ""
+    offline_mount_path: str = ""
+    stale_index_only: bool = False
+    active_reason: str = ""
+    is_child_lookup: bool = False
+    archive_bundles: list[ArchivedBundleRef] = field(default_factory=list)
+    live_item: ArchivePlanItem | None = None
+
+    @property
+    def total_bytes(self) -> int:
+        return int(self.live_bytes) + int(self.archive_bytes)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "agent": self.agent,
+            "root_session_id": self.root_session_id,
+            "session_ids": list(self.session_ids),
+            "tree_count": max(1, len(self.session_ids)),
+            "title": self.title,
+            "cwd": self.cwd,
+            "first_ts": self.first_ts,
+            "last_ts": self.last_ts,
+            "has_live": self.has_live,
+            "live_bytes": self.live_bytes,
+            "has_archive": self.has_archive,
+            "archive_bytes": self.archive_bytes,
+            "total_bytes": self.total_bytes,
+            "archive_offline": self.archive_offline,
+            "offline_mount_id": self.offline_mount_id,
+            "offline_mount_label": self.offline_mount_label,
+            "offline_mount_path": self.offline_mount_path,
+            "stale_index_only": self.stale_index_only,
+            "active_reason": self.active_reason,
+            "is_child_lookup": self.is_child_lookup,
+            "archive_bundles": [b.to_dict() for b in self.archive_bundles],
+        }
+
+
+@dataclass
+class DeletePlan:
+    """Output of :func:`plan_delete`."""
+
+    scope: str
+    items: list[DeletePlanItem]
+    skipped_active: list[DeletePlanItem]
+    offline_blocked: list[DeletePlanItem]
+    total_live_bytes: int
+    total_archive_bytes: int
+    total_bytes: int
+    skipped_bytes: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scope": self.scope,
+            "items": [i.to_dict() for i in self.items],
+            "skipped_active": [i.to_dict() for i in self.skipped_active],
+            "offline_blocked": [i.to_dict() for i in self.offline_blocked],
+            "total_live_bytes": self.total_live_bytes,
+            "total_archive_bytes": self.total_archive_bytes,
+            "total_bytes": self.total_bytes,
             "skipped_bytes": self.skipped_bytes,
         }
 
@@ -1676,6 +1802,758 @@ def purge_sources_for_batch(
     }
 
 
+def _prune_empty_archive_parents(path: Path, stop_root: Path) -> None:
+    stop = stop_root.resolve()
+    cur = path.parent
+    while True:
+        try:
+            cur_res = cur.resolve()
+            if cur_res == stop or stop not in cur_res.parents:
+                break
+            cur.rmdir()
+            cur = cur.parent
+        except OSError:
+            break
+
+
+def _find_mount_root_for_bundle(bundle_path: Path) -> Path | None:
+    cur = bundle_path.resolve().parent
+    for _ in range(6):
+        try:
+            if (cur / SENTINEL_FILENAME).is_file():
+                return cur
+        except OSError:
+            pass
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def _normalize_delete_scope(scope: str | None) -> str:
+    s = (scope or "all").strip().lower()
+    if s in ("archived", "archive"):
+        return "archive"
+    if s in ("all", "live"):
+        return s
+    raise ValueError(f"invalid delete scope {scope!r}; expected all, live, or archive")
+
+
+def _walk_mount_sdx_files(root: Path) -> list[Path]:
+    out: list[Path] = []
+    if not root.is_dir():
+        return out
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".staging", "transfers"))
+        for fname in sorted(filenames):
+            if fname.endswith(".sdx"):
+                out.append(Path(dirpath) / fname)
+    return out
+
+
+def plan_delete(
+    cfg: Config,
+    *,
+    agents: Sequence[str] | None = None,
+    older_than_days: float | None = None,
+    before_ts: int | None = None,
+    cwd_glob: str | None = None,
+    session_ids: Sequence[str] | None = None,
+    native_archived_only: bool = False,
+    min_bytes: int = 0,
+    scope: str = "all",
+    idx: Any | None = None,
+    options: ArchiveOptions | None = None,
+) -> DeletePlan:
+    """Discover and preview session trees eligible for permanent deletion.
+
+    Inspects BOTH live agent storage AND `.sdx` archive mounts so callers always
+    see the full blast radius (root + subagents, dual-resident copies, active
+    locks, offline archive mounts, and stale-index-only entries) before deleting.
+    """
+    eff_scope = _normalize_delete_scope(scope)
+    opts = options or ArchiveOptions()
+    archivers = all_archivers(agents)
+    want_agents = {a.agent for a in archivers} if agents is not None else None
+
+    now_ms = int(time.time() * 1000)
+    cutoff_ts: int | None = None
+    if older_than_days is not None:
+        cutoff_ts = now_ms - int(float(older_than_days) * 86400 * 1000)
+    if before_ts is not None:
+        cutoff_ts = int(before_ts) if cutoff_ts is None else min(cutoff_ts, int(before_ts))
+
+    wanted_ids = {str(s) for s in session_ids if s} if session_ids else None
+    expanded_wanted = set(wanted_ids) if wanted_ids is not None else None
+
+    # If caller gave child session IDs and an index is available, also pull their
+    # root_session_id so targeted discovery finds the full owning tree.
+    indexed_targets: dict[tuple[str, str], dict[str, Any]] = {}
+    if wanted_ids is not None and idx is not None:
+        for sid in list(wanted_ids):
+            try:
+                if want_agents and len(want_agents) == 1:
+                    row = idx.resolve_session(next(iter(want_agents)), sid)
+                else:
+                    row = idx.resolve_session(None, sid)
+            except ValueError:
+                row = None
+            if row is not None:
+                ag = str(row["agent"])
+                if want_agents is not None and ag not in want_agents:
+                    continue
+                rsid = str(row["session_id"])
+                indexed_targets[(ag, rsid)] = row
+                assert expanded_wanted is not None
+                expanded_wanted.add(rsid)
+                if row.get("root_session_id"):
+                    expanded_wanted.add(str(row["root_session_id"]))
+                if row.get("parent_session_id"):
+                    expanded_wanted.add(str(row["parent_session_id"]))
+
+    merged: dict[tuple[str, str], DeletePlanItem] = {}
+    sid_to_key: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def _register_keys(key: tuple[str, str], item: DeletePlanItem) -> None:
+        merged[key] = item
+        ag = item.agent
+        sid_to_key[(ag, item.root_session_id)] = key
+        for s in item.session_ids:
+            sid_to_key[(ag, s)] = key
+
+    # 1. Discover live trees (always when scope includes live, or for targeted lookups
+    #    so dual-resident status is always surfaced accurately)
+    if eff_scope in ("all", "live") or expanded_wanted is not None:
+        for archiver in archivers:
+            discovered = archiver.discover_trees_for(cfg, opts, expanded_wanted)
+            archiver.begin_plan_batch(cfg, opts)
+            try:
+                for it in discovered:
+                    if expanded_wanted is not None:
+                        if it.root_session_id not in expanded_wanted and not any(
+                            s in expanded_wanted for s in it.session_ids
+                        ):
+                            continue
+                    if native_archived_only and not it.native_archived:
+                        continue
+                    reason = archiver.check_active(it, cfg, opts)
+                    it.active_reason = reason
+                    is_child = bool(
+                        wanted_ids
+                        and it.root_session_id not in wanted_ids
+                        and any(s in wanted_ids for s in it.session_ids)
+                    )
+                    key = (it.agent, it.root_session_id)
+                    ditem = DeletePlanItem(
+                        agent=it.agent,
+                        root_session_id=it.root_session_id,
+                        session_ids=list(dict.fromkeys([it.root_session_id, *it.session_ids])),
+                        title=it.title,
+                        cwd=it.cwd,
+                        first_ts=it.first_ts,
+                        last_ts=it.last_ts,
+                        has_live=True,
+                        live_bytes=int(it.estimated_bytes),
+                        active_reason=reason,
+                        is_child_lookup=is_child,
+                        live_item=it,
+                    )
+                    _register_keys(key, ditem)
+            finally:
+                archiver.end_plan_batch()
+
+    # 2. Discover online .sdx archive bundles (always when scope includes archive, or
+    #    for targeted lookups so dual-resident status is always surfaced accurately)
+    mounts = cfg.resolved_archive_mounts()
+    online_mounts = [m for m in mounts if m.online]
+    online_mount_ids = {m.mount_id for m in online_mounts}
+    if eff_scope in ("all", "archive") or expanded_wanted is not None:
+        for mount in online_mounts:
+            try:
+                if not (mount.root_path / SENTINEL_FILENAME).is_file():
+                    continue
+            except OSError:
+                continue
+            for b_path in _walk_mount_sdx_files(mount.root_path):
+                try:
+                    manifest = read_manifest(b_path)
+                except (ArchiveCorruptError, OSError):
+                    continue
+                if manifest.get("schema") != SDX_SCHEMA:
+                    continue
+                ag = str(manifest.get("agent") or "").strip().lower()
+                if not ag:
+                    continue
+                if want_agents is not None and ag not in want_agents:
+                    continue
+                if native_archived_only and not bool(manifest.get("native_archived", False)):
+                    continue
+                root_sid = str(manifest.get("root_session_id") or "")
+                sessions = [
+                    s for s in (manifest.get("sessions") or [])
+                    if isinstance(s, dict) and s.get("session_id")
+                ]
+                tree_sids = list(
+                    dict.fromkeys(
+                        ([root_sid] if root_sid else [])
+                        + [str(s["session_id"]) for s in sessions]
+                    )
+                )
+                if not root_sid and tree_sids:
+                    root_sid = tree_sids[0]
+                if not root_sid:
+                    continue
+                if expanded_wanted is not None:
+                    if root_sid not in expanded_wanted and not any(
+                        s in expanded_wanted for s in tree_sids
+                    ):
+                        continue
+
+                relpath = normalize_archive_relpath(
+                    b_path.relative_to(mount.root_path).as_posix()
+                )
+                try:
+                    b_size = int(b_path.stat().st_size)
+                except OSError:
+                    b_size = 0
+                raw_sum = manifest.get("raw_summary") or {}
+                b_ref = ArchivedBundleRef(
+                    mount_id=mount.mount_id,
+                    mount_label=mount.label or mount.mount_id,
+                    mount_root=str(mount.root_path),
+                    relpath=relpath,
+                    path=str(b_path),
+                    archive_id=str(manifest.get("archive_id") or ""),
+                    root_session_id=root_sid,
+                    session_ids=tree_sids,
+                    bundle_bytes=b_size,
+                    archived_at=int(manifest.get("archived_at") or 0),
+                    restorable=bool(raw_sum.get("restorable", True)),
+                    online=True,
+                )
+
+                # Extract metadata from root session entry in manifest
+                root_s = next(
+                    (s for s in sessions if str(s.get("session_id")) == root_sid),
+                    sessions[0] if sessions else {},
+                )
+                b_title = str(root_s.get("title") or "")
+                b_cwd = str(root_s.get("cwd") or "")
+                b_first = min((int(s.get("first_ts") or 0) for s in sessions if s.get("first_ts")), default=0)
+                b_last = max((int(s.get("last_ts") or 0) for s in sessions), default=0)
+                is_child = bool(
+                    wanted_ids
+                    and root_sid not in wanted_ids
+                    and any(s in wanted_ids for s in tree_sids)
+                )
+
+                # Merge with existing live or sibling-mount item if present
+                existing_key = sid_to_key.get((ag, root_sid))
+                if existing_key is None:
+                    for s in tree_sids:
+                        if (ag, s) in sid_to_key:
+                            existing_key = sid_to_key[(ag, s)]
+                            break
+                if existing_key is not None:
+                    ditem = merged[existing_key]
+                    ditem.has_archive = True
+                    ditem.archive_bytes += b_size
+                    ditem.archive_bundles.append(b_ref)
+                    ditem.session_ids = list(dict.fromkeys([*ditem.session_ids, *tree_sids]))
+                    if not ditem.title and b_title:
+                        ditem.title = b_title
+                    if not ditem.cwd and b_cwd:
+                        ditem.cwd = b_cwd
+                    if b_first and (not ditem.first_ts or b_first < ditem.first_ts):
+                        ditem.first_ts = b_first
+                    if b_last > ditem.last_ts:
+                        ditem.last_ts = b_last
+                    if is_child:
+                        ditem.is_child_lookup = True
+                    _register_keys(existing_key, ditem)
+                else:
+                    key = (ag, root_sid)
+                    ditem = DeletePlanItem(
+                        agent=ag,
+                        root_session_id=root_sid,
+                        session_ids=tree_sids,
+                        title=b_title,
+                        cwd=b_cwd,
+                        first_ts=b_first,
+                        last_ts=b_last,
+                        has_live=False,
+                        live_bytes=0,
+                        has_archive=True,
+                        archive_bytes=b_size,
+                        is_child_lookup=is_child,
+                        archive_bundles=[b_ref],
+                    )
+                    _register_keys(key, ditem)
+
+    # 3. Check index for offline archived targets OR stale live index entries
+    if idx is not None and indexed_targets:
+        mounts_by_id_cfg = {m.mount_id: m for m in mounts}
+        for (ag, rsid), row in indexed_targets.items():
+            existing_key = sid_to_key.get((ag, rsid))
+            row_storage = str(row.get("storage") or "live")
+            if row_storage == "archive":
+                mid = str(row.get("archive_mount") or "")
+                is_offline = bool(mid and mid not in online_mount_ids)
+                if is_offline:
+                    m_info = idx.get_archive_mount(mid) or {}
+                    m_cfg = mounts_by_id_cfg.get(mid)
+                    m_label = str(
+                        m_info.get("label") or (m_cfg.label if m_cfg else "") or mid
+                    )
+                    m_root = str(
+                        m_info.get("root_path") or (str(m_cfg.root_path) if m_cfg else "")
+                    )
+                    if existing_key is not None:
+                        ditem = merged[existing_key]
+                        ditem.has_archive = True
+                        ditem.archive_offline = True
+                        ditem.offline_mount_id = mid
+                        ditem.offline_mount_label = m_label
+                        ditem.offline_mount_path = m_root
+                    else:
+                        root_id = str(row.get("root_session_id") or rsid)
+                        # Gather sibling session_ids sharing this root/bundle in index
+                        sib_rows = idx.conn.execute(
+                            "SELECT session_id FROM sessions WHERE agent=? AND storage='archive'"
+                            " AND archive_mount=? AND archive_relpath=?",
+                            (ag, mid, str(row.get("archive_relpath") or "")),
+                        ).fetchall()
+                        sib_sids = list(
+                            dict.fromkeys([root_id, rsid] + [str(r["session_id"]) for r in sib_rows])
+                        )
+                        key = (ag, root_id)
+                        ditem = DeletePlanItem(
+                            agent=ag,
+                            root_session_id=root_id,
+                            session_ids=sib_sids,
+                            title=str(row.get("title") or ""),
+                            cwd=str(row.get("cwd") or ""),
+                            first_ts=int(row.get("first_ts") or 0),
+                            last_ts=int(row.get("last_ts") or 0),
+                            has_archive=True,
+                            archive_offline=True,
+                            offline_mount_id=mid,
+                            offline_mount_label=m_label,
+                            offline_mount_path=m_root,
+                            is_child_lookup=(rsid != root_id),
+                        )
+                        _register_keys(key, ditem)
+            elif existing_key is None:
+                # Indexed live session whose files no longer exist on disk -> stale index entry
+                key = (ag, rsid)
+                ditem = DeletePlanItem(
+                    agent=ag,
+                    root_session_id=rsid,
+                    session_ids=[rsid],
+                    title=str(row.get("title") or ""),
+                    cwd=str(row.get("cwd") or ""),
+                    first_ts=int(row.get("first_ts") or 0),
+                    last_ts=int(row.get("last_ts") or 0),
+                    has_live=False,
+                    live_bytes=0,
+                    has_archive=False,
+                    archive_bytes=0,
+                    stale_index_only=True,
+                )
+                _register_keys(key, ditem)
+
+    # 4. Apply common filters and partition into eligible / skipped_active / offline_blocked
+    eligible: list[DeletePlanItem] = []
+    skipped_active: list[DeletePlanItem] = []
+    offline_blocked: list[DeletePlanItem] = []
+
+    for key in sorted(merged):
+        it = merged[key]
+        if eff_scope == "live" and not (it.has_live or it.stale_index_only):
+            continue
+        if eff_scope == "archive" and not (it.has_archive or it.archive_offline):
+            continue
+        if cutoff_ts is not None:
+            eff_ts = it.last_ts or it.first_ts
+            if eff_ts <= 0 or eff_ts > cutoff_ts:
+                continue
+        if cwd_glob:
+            if not it.cwd or not _cwd_matches(it.cwd, cwd_glob):
+                continue
+        scoped_bytes = (
+            it.live_bytes
+            if eff_scope == "live"
+            else (it.archive_bytes if eff_scope == "archive" else it.total_bytes)
+        )
+        if min_bytes and scoped_bytes < int(min_bytes):
+            continue
+
+        if eff_scope in ("all", "live") and it.has_live and it.active_reason:
+            skipped_active.append(it)
+            continue
+        if eff_scope in ("all", "archive") and it.archive_offline:
+            offline_blocked.append(it)
+            continue
+        eligible.append(it)
+
+    tot_live = (
+        sum(i.live_bytes for i in eligible if i.has_live)
+        if eff_scope in ("all", "live")
+        else 0
+    )
+    tot_arch = (
+        sum(i.archive_bytes for i in eligible if i.has_archive)
+        if eff_scope in ("all", "archive")
+        else 0
+    )
+    skipped_b = sum(
+        (i.live_bytes if eff_scope == "live" else i.total_bytes)
+        for i in skipped_active
+    )
+
+    return DeletePlan(
+        scope=eff_scope,
+        items=eligible,
+        skipped_active=skipped_active,
+        offline_blocked=offline_blocked,
+        total_live_bytes=tot_live,
+        total_archive_bytes=tot_arch,
+        total_bytes=tot_live + tot_arch,
+        skipped_bytes=skipped_b,
+    )
+
+
+def delete_sessions(
+    cfg: Config,
+    plan: DeletePlan,
+    *,
+    options: ArchiveOptions | None = None,
+    idx: Any | None = None,
+    progress: Callable[[str, int, int, Any], None] | None = None,
+) -> dict[str, Any]:
+    """Permanently delete live and/or archived session trees described by *plan*.
+
+    Safety guarantees:
+    * Re-checks active locks AND source fingerprints before calling per-agent
+      ``purge_trees()`` (batched per agent for single SQLite ``VACUUM INTO``).
+    * Verifies archive mount sentinel before unlinking any ``.sdx`` bundle and
+      never touches offline mounts.
+    * Appends audit records to ``ledger.jsonl`` when deleting `.sdx` bundles
+      (or when primary archive root is initialized).
+    * Immediately synchronizes ``index.sqlite`` when *idx* is provided so no
+      ghost rows (especially for SQLite agents) remain.
+    """
+    opts = options or ArchiveOptions()
+    scope = _normalize_delete_scope(plan.scope)
+
+    deleted_records: list[dict[str, Any]] = []
+    skipped_active: list[dict[str, Any]] = [
+        {
+            "agent": it.agent,
+            "root_session_id": it.root_session_id,
+            "reason": it.active_reason,
+        }
+        for it in plan.skipped_active
+    ]
+    offline_blocked: list[dict[str, Any]] = [
+        {
+            "agent": it.agent,
+            "root_session_id": it.root_session_id,
+            "mount_id": it.offline_mount_id,
+            "label": it.offline_mount_label,
+            "root_path": it.offline_mount_path,
+        }
+        for it in plan.offline_blocked
+    ]
+    errors: list[dict[str, Any]] = []
+    live_details: dict[str, Any] = {}
+
+    live_purged_keys: set[tuple[str, str]] = set()
+    live_failed_keys: set[tuple[str, str]] = set()
+
+    # Phase A: Batch-delete live agent sources
+    if scope in ("all", "live"):
+        by_agent: dict[str, list[DeletePlanItem]] = {}
+        for it in plan.items:
+            if it.has_live and it.live_item is not None:
+                by_agent.setdefault(it.agent, []).append(it)
+
+        for agent, items in by_agent.items():
+            archiver = get_archiver(agent)
+            ready_items: list[ArchivePlanItem] = []
+            for it in items:
+                assert it.live_item is not None
+                reason = archiver.check_active(it.live_item, cfg, opts)
+                if reason:
+                    skipped_active.append(
+                        {
+                            "agent": agent,
+                            "root_session_id": it.root_session_id,
+                            "reason": reason,
+                        }
+                    )
+                    live_failed_keys.add((agent, it.root_session_id))
+                    continue
+                fp_reason = verify_fingerprints_unchanged(it.live_item.source_fingerprints)
+                if fp_reason:
+                    skipped_active.append(
+                        {
+                            "agent": agent,
+                            "root_session_id": it.root_session_id,
+                            "reason": fp_reason,
+                        }
+                    )
+                    live_failed_keys.add((agent, it.root_session_id))
+                    continue
+                ready_items.append(it.live_item)
+
+            if not ready_items:
+                continue
+
+            if progress is not None:
+                progress("deleting_live", 0, len(ready_items), agent)
+
+            try:
+                agent_res = archiver.purge_trees(ready_items, cfg, opts)
+            except ArchiveActiveSessionError as exc:
+                for lit in ready_items:
+                    skipped_active.append(
+                        {
+                            "agent": agent,
+                            "root_session_id": lit.root_session_id,
+                            "reason": str(exc),
+                        }
+                    )
+                    live_failed_keys.add((agent, lit.root_session_id))
+                continue
+            except Exception as exc:
+                for lit in ready_items:
+                    errors.append(
+                        {
+                            "agent": agent,
+                            "root_session_id": lit.root_session_id,
+                            "error": str(exc),
+                        }
+                    )
+                    live_failed_keys.add((agent, lit.root_session_id))
+                continue
+
+            live_details[agent] = agent_res
+            skipped_roots: set[str] = set()
+            for sk in agent_res.get("skipped") or []:
+                rsid = str(sk.get("root_session_id") or "")
+                skipped_roots.add(rsid)
+                skipped_active.append({"agent": agent, **sk})
+                live_failed_keys.add((agent, rsid))
+
+            purged_roots = agent_res.get("purged_root_ids")
+            if purged_roots is None:
+                purged_roots = [
+                    lit.root_session_id
+                    for lit in ready_items
+                    if lit.root_session_id not in skipped_roots
+                ]
+            for rsid in purged_roots:
+                live_purged_keys.add((agent, str(rsid)))
+
+    # Phase B & C: Delete .sdx archive bundles + write audit ledger + sync index
+    primary_root = cfg.effective_archive_dir()
+    primary_has_ledger = (
+        (primary_root / SENTINEL_FILENAME).is_file()
+        or (primary_root / LEDGER_FILENAME).is_file()
+    )
+
+    live_deleted_count = 0
+    archive_deleted_count = 0
+    stale_pruned_count = 0
+    reclaimed_live_bytes = 0
+    reclaimed_archive_bytes = 0
+    agents_needing_live_rescan: set[str] = set()
+    agents_needing_archive_rescan: set[str] = set()
+    now_ms = int(time.time() * 1000)
+
+    for it in plan.items:
+        key = (it.agent, it.root_session_id)
+        did_live = key in live_purged_keys
+        did_archive = False
+        did_stale = False
+        deleted_sdx_uris: list[str] = []
+        deleted_bundle_paths: list[str] = []
+        item_arch_bytes = 0
+
+        if scope in ("all", "archive") and it.archive_bundles:
+            # Safety: if scope=="all" and live delete was blocked/failed, keep archive intact
+            if scope == "all" and it.has_live and key in live_failed_keys:
+                continue
+            for b_ref in it.archive_bundles:
+                m_root = Path(b_ref.mount_root)
+                b_path = Path(b_ref.path)
+                try:
+                    sentinel_ok = (m_root / SENTINEL_FILENAME).is_file()
+                except OSError:
+                    sentinel_ok = False
+                if not sentinel_ok:
+                    errors.append(
+                        {
+                            "agent": it.agent,
+                            "root_session_id": it.root_session_id,
+                            "error": f"archive mount '{b_ref.mount_label}' went offline before delete",
+                        }
+                    )
+                    continue
+                try:
+                    if b_path.is_file():
+                        b_path.unlink()
+                        _prune_empty_archive_parents(b_path, m_root)
+                    did_archive = True
+                    item_arch_bytes += int(b_ref.bundle_bytes)
+                    deleted_bundle_paths.append(str(b_path))
+                    deleted_sdx_uris.append(make_sdx_uri(b_ref.mount_id, b_ref.relpath))
+                    ev_name = (
+                        "bundle_deleted"
+                        if (scope == "archive" and it.has_live)
+                        else "session_deleted"
+                    )
+                    append_ledger(
+                        m_root,
+                        {
+                            "event": ev_name,
+                            "ts": now_ms,
+                            "agent": it.agent,
+                            "root_session_id": it.root_session_id,
+                            "session_ids": list(it.session_ids),
+                            "archive_id": b_ref.archive_id,
+                            "relpath": b_ref.relpath,
+                            "bytes": int(b_ref.bundle_bytes),
+                            "live_bytes": int(it.live_bytes) if did_live else 0,
+                            "scope": scope,
+                            "live_deleted": did_live,
+                            "archive_deleted": True,
+                        },
+                    )
+                except OSError as exc:
+                    errors.append(
+                        {
+                            "agent": it.agent,
+                            "root_session_id": it.root_session_id,
+                            "error": f"failed to unlink archive bundle {b_path}: {exc}",
+                        }
+                    )
+
+        if did_live and not did_archive and primary_has_ledger:
+            append_ledger(
+                primary_root,
+                {
+                    "event": (
+                        "source_purged"
+                        if (scope == "live" and it.has_archive)
+                        else "session_deleted"
+                    ),
+                    "ts": now_ms,
+                    "agent": it.agent,
+                    "root_session_id": it.root_session_id,
+                    "session_ids": list(it.session_ids),
+                    "bytes": int(it.live_bytes),
+                    "scope": scope,
+                    "live_deleted": True,
+                    "archive_deleted": False,
+                },
+            )
+
+        if it.stale_index_only and scope in ("all", "live"):
+            did_stale = True
+
+        if not (did_live or did_archive or did_stale):
+            continue
+
+        if did_live:
+            live_deleted_count += 1
+            reclaimed_live_bytes += int(it.live_bytes)
+        if did_archive:
+            archive_deleted_count += 1
+            reclaimed_archive_bytes += item_arch_bytes
+        if did_stale:
+            stale_pruned_count += 1
+
+        # Immediate index synchronization
+        if idx is not None:
+            if scope == "all" or did_stale or (scope == "live" and not it.has_archive):
+                idx.delete_sessions(
+                    it.agent,
+                    it.session_ids,
+                    remove_sources=deleted_sdx_uris,
+                )
+            elif scope == "live" and it.has_archive:
+                # Live copy purged while archive copy remains intact
+                removed_live_rows = idx.delete_sessions(
+                    it.agent, it.session_ids, storage="live"
+                )
+                if removed_live_rows > 0:
+                    agents_needing_archive_rescan.add(it.agent)
+            elif scope == "archive":
+                idx.delete_sessions(
+                    it.agent,
+                    it.session_ids,
+                    storage="archive",
+                    remove_sources=deleted_sdx_uris,
+                )
+                if it.has_live:
+                    idx.clear_live_sources_for_sessions(it.agent, it.session_ids)
+                    agents_needing_live_rescan.add(it.agent)
+
+        deleted_records.append(
+            {
+                "agent": it.agent,
+                "root_session_id": it.root_session_id,
+                "session_ids": list(it.session_ids),
+                "tree_count": max(1, len(it.session_ids)),
+                "title": it.title,
+                "live_deleted": did_live,
+                "archive_deleted": did_archive,
+                "stale_index_pruned": did_stale,
+                "live_bytes": int(it.live_bytes) if did_live else 0,
+                "archive_bytes": item_arch_bytes,
+                "deleted_bundles": deleted_bundle_paths,
+                "surviving_storage": (
+                    "archive"
+                    if (scope == "live" and it.has_archive)
+                    else ("live" if (scope == "archive" and it.has_live) else "none")
+                ),
+            }
+        )
+
+    # Re-index surviving copies when user deleted only one side of a dual-resident session
+    if idx is not None and (agents_needing_live_rescan or agents_needing_archive_rescan):
+        from ...scanner import scan as _scan
+
+        if agents_needing_live_rescan:
+            _scan(idx, cfg=cfg, only=sorted(agents_needing_live_rescan))
+        if agents_needing_archive_rescan:
+            _scan(
+                idx,
+                cfg=cfg,
+                only=sorted(agents_needing_archive_rescan),
+                archive_only=True,
+            )
+
+    return {
+        "scope": scope,
+        "deleted": deleted_records,
+        "deleted_count": len(deleted_records),
+        "live_deleted_count": live_deleted_count,
+        "archive_deleted_count": archive_deleted_count,
+        "stale_pruned_count": stale_pruned_count,
+        "reclaimed_live_bytes": reclaimed_live_bytes,
+        "reclaimed_archive_bytes": reclaimed_archive_bytes,
+        "reclaimed_bytes": reclaimed_live_bytes + reclaimed_archive_bytes,
+        "skipped_active": skipped_active,
+        "offline_blocked": offline_blocked,
+        "errors": errors,
+        "live_details": live_details,
+        "compact_index_recommended": len(deleted_records) > 0,
+    }
+
+
 def restore_session(
     cfg: Config,
     bundle_path: Path,
@@ -1701,6 +2579,27 @@ def restore_session(
             cfg,
             target_root=Path(target_root) if target_root is not None else None,
             force=force,
+        )
+    mount_root = _find_mount_root_for_bundle(bundle_path)
+    if mount_root is not None:
+        try:
+            relpath = normalize_archive_relpath(
+                bundle_path.resolve().relative_to(mount_root.resolve()).as_posix()
+            )
+        except ValueError:
+            relpath = bundle_path.name
+        append_ledger(
+            mount_root,
+            {
+                "event": "restored",
+                "ts": int(time.time() * 1000),
+                "agent": agent,
+                "root_session_id": str(manifest.get("root_session_id") or ""),
+                "archive_id": str(manifest.get("archive_id") or ""),
+                "relpath": relpath,
+                "target_root": str(result.get("target_root") or target_root or ""),
+                "force": bool(force),
+            },
         )
     return {
         "agent": agent,

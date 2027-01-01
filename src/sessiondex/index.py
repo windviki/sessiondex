@@ -1049,6 +1049,125 @@ class Index:
                 return _delete()
         return _delete()
 
+    def delete_sessions(
+        self,
+        agent: str,
+        session_ids: list[str] | tuple[str, ...] | set[str],
+        *,
+        storage: str | None = None,
+        remove_sources: list[str] | tuple[str, ...] | set[str] | None = None,
+    ) -> int:
+        """Atomically delete specific sessions and their messages/tool rows from the index.
+
+        When *storage* is set (``'live'`` or ``'archive'``), only sessions matching
+        that storage tier are deleted. Candidate ``sources`` rows are pruned only
+        when no surviving message or session still references them, so shared
+        SQLite source watermarks are never broken while sibling sessions survive.
+        """
+        sids = sorted({str(s) for s in session_ids if s})
+        if not sids and not remove_sources:
+            return 0
+        deleted_rows = 0
+        cand_sources: set[str] = {str(s) for s in (remove_sources or ()) if s}
+        deleted_sids: list[str] = []
+
+        with self.conn:
+            if sids:
+                for i in range(0, len(sids), 400):
+                    chunk = sids[i : i + 400]
+                    ph = ",".join("?" * len(chunk))
+                    sql = (
+                        f"SELECT id, session_id, file_path, sources FROM sessions "
+                        f"WHERE agent=? AND session_id IN ({ph})"
+                    )
+                    params: list[Any] = [agent, *chunk]
+                    if storage is not None:
+                        sql += " AND storage=?"
+                        params.append(str(storage))
+                    rows = self.conn.execute(sql, params).fetchall()
+                    if not rows:
+                        continue
+                    row_ids = [int(r["id"]) for r in rows]
+                    deleted_sids.extend(str(r["session_id"]) for r in rows)
+                    for r in rows:
+                        if r["file_path"]:
+                            cand_sources.add(str(r["file_path"]))
+                        try:
+                            srcs = orjson.loads(r["sources"] or "[]")
+                            if isinstance(srcs, list):
+                                for sp in srcs:
+                                    if sp:
+                                        cand_sources.add(str(sp))
+                        except orjson.JSONDecodeError:
+                            pass
+                    rph = ",".join("?" * len(row_ids))
+                    for mr in self.conn.execute(
+                        f"SELECT DISTINCT src FROM messages WHERE session_rowid IN ({rph})",
+                        row_ids,
+                    ).fetchall():
+                        if mr["src"]:
+                            cand_sources.add(str(mr["src"]))
+                    self.conn.execute(
+                        f"DELETE FROM message_tools WHERE message_id IN"
+                        f" (SELECT id FROM messages WHERE session_rowid IN ({rph}))",
+                        row_ids,
+                    )
+                    self.conn.execute(
+                        f"DELETE FROM messages WHERE session_rowid IN ({rph})",
+                        row_ids,
+                    )
+                    cur = self.conn.execute(
+                        f"DELETE FROM sessions WHERE id IN ({rph})",
+                        row_ids,
+                    )
+                    deleted_rows += cur.rowcount
+
+            for src in sorted(cand_sources):
+                has_msg = self.conn.execute(
+                    "SELECT 1 FROM messages WHERE src=? LIMIT 1", (src,)
+                ).fetchone()
+                if has_msg is not None:
+                    continue
+                has_sess = self.conn.execute(
+                    "SELECT 1 FROM sessions WHERE file_path=? LIMIT 1", (src,)
+                ).fetchone()
+                if has_sess is not None:
+                    continue
+                self.conn.execute("DELETE FROM sources WHERE path=?", (src,))
+
+        cache = getattr(self, "_session_row_cache", None)
+        if cache and deleted_sids:
+            for sid in deleted_sids:
+                cache.pop((agent, sid), None)
+        return deleted_rows
+
+    def clear_live_sources_for_sessions(
+        self, agent: str, session_ids: list[str] | tuple[str, ...] | set[str]
+    ) -> int:
+        """Clear live ``sources`` watermarks for *agent* / *session_ids* so the next
+        incremental scan re-indexes surviving live transcripts (e.g. after deleting
+        only the `.sdx` archive copy of a dual-resident session)."""
+        sids = {str(s) for s in session_ids if s}
+        removed = 0
+        with self.conn:
+            if agent in ("zcode", "opencode"):
+                cur = self.conn.execute(
+                    "DELETE FROM sources WHERE agent=? AND storage='live'", (agent,)
+                )
+                removed += cur.rowcount
+            elif sids:
+                keys = [f"{agent}:{sid}" for sid in sorted(sids)]
+                for i in range(0, len(keys), 400):
+                    chunk = keys[i : i + 400]
+                    ph = ",".join("?" * len(chunk))
+                    cur = self.conn.execute(
+                        f"DELETE FROM sources WHERE agent=? AND storage='live'"
+                        f" AND session_key IN ({ph})",
+                        [agent, *chunk],
+                    )
+                    removed += cur.rowcount
+        return removed
+
     def delete_agent(self, agent: str) -> None:
         """Remove all indexed data for a single agent (live + archive, online + offline)."""
         with self.conn:

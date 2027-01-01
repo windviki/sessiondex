@@ -206,6 +206,22 @@ button { cursor: pointer; }
 .btn.warn-soft:hover:not(:disabled) { filter: brightness(1.08); }
 .btn.danger { border-color: color-mix(in srgb, var(--err) 55%, transparent); background: color-mix(in srgb, var(--err) 15%, transparent); color: var(--err); font-weight: 600; }
 .btn.danger:hover:not(:disabled) { filter: brightness(1.1); }
+.btn.danger-outline {
+  border-color: color-mix(in srgb, var(--err) 70%, transparent);
+  background: color-mix(in srgb, var(--err) 13%, transparent);
+  color: var(--err); font-weight: 600;
+}
+.btn.danger-outline:hover:not(:disabled) {
+  background: #dc2626; border-color: #ef4444; color: #fff;
+}
+.btn.danger-solid {
+  border-color: #ef4444; background: #dc2626; color: #fff; font-weight: 700;
+  box-shadow: 0 1px 6px rgba(220, 38, 38, 0.35);
+}
+.btn.danger-solid:hover:not(:disabled) { background: #b91c1c; border-color: #f87171; color: #fff; }
+.btn.danger-solid:disabled { opacity: .42; cursor: not-allowed; box-shadow: none; }
+.btn.ok-soft { border-color: color-mix(in srgb, var(--ok) 45%, transparent); background: var(--ok-bg); color: var(--ok); }
+.btn.ok-soft:hover:not(:disabled) { filter: brightness(1.08); }
 .btn.icon-only { width: 32px; padding: 0; justify-content: center; }
 .btn svg { width: 14px; height: 14px; flex-shrink: 0; }
 .btn .badge-num {
@@ -761,6 +777,105 @@ button { cursor: pointer; }
   box-shadow: var(--shadow); overflow: hidden;
 }
 .modal.wide { width: min(840px, 100%); }
+.modal.danger-modal {
+  border-color: color-mix(in srgb, var(--err) 58%, transparent);
+  border-top: 3px solid #ef4444;
+}
+.modal.danger-modal .modal-head {
+  background: color-mix(in srgb, var(--err) 10%, var(--panel));
+  border-bottom-color: color-mix(in srgb, var(--err) 30%, var(--line));
+}
+.modal.danger-modal .modal-head h3 { color: var(--err); }
+.danger-alert {
+  display: flex; align-items: flex-start; gap: 11px;
+  padding: 12px 14px; border-radius: 10px; margin-bottom: 13px;
+  border: 1.5px solid color-mix(in srgb, var(--err) 68%, transparent);
+  border-left: 4px solid #ef4444;
+  background: color-mix(in srgb, var(--err) 13%, transparent);
+  color: var(--fg); font-size: 12.5px; line-height: 1.5;
+}
+.danger-alert-ico {
+  width: 28px; height: 28px; border-radius: 8px; flex-shrink: 0;
+  display: grid; place-items: center;
+  background: rgba(220, 38, 38, 0.22); color: #ef4444;
+}
+.danger-alert-title { font-weight: 800; color: var(--err); font-size: 13px; letter-spacing: .2px; margin-bottom: 2px; }
+.danger-ack-box {
+  padding: 11px 13px; border-radius: 9px; margin-top: 10px;
+  border: 1.5px dashed color-mix(in srgb, var(--err) 62%, transparent);
+  background: color-mix(in srgb, var(--err) 8%, transparent);
+}
+.scope-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 8px; margin-bottom: 12px;
+}
+.scope-opt {
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 9px 10px; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--line2); background: var(--bg2); font-size: 12px;
+  transition: border-color .12s, background .12s;
+}
+.scope-opt:hover { border-color: var(--acc); }
+.scope-opt.sel-danger {
+  border-color: color-mix(in srgb, var(--err) 70%, transparent);
+  background: color-mix(in srgb, var(--err) 11%, transparent);
+}
+.scope-opt.sel-warn {
+  border-color: color-mix(in srgb, var(--warn) 65%, transparent);
+  background: var(--warn-bg);
+}
+.scope-opt input[type="radio"] { margin-top: 2px; accent-color: #ef4444; cursor: pointer; }
+.scope-opt-title { font-weight: 700; display: block; color: var(--fg); }
+.scope-opt-sub { font-size: 11px; color: var(--dim2); display: block; margin-top: 2px; }
+
+/* ---- Batch Selection Bar & Checkboxes ---- */
+.batch-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 16px; background: var(--panel2);
+  border-bottom: 1px solid color-mix(in srgb, var(--acc) 40%, var(--line));
+  flex-shrink: 0; font-size: 12px;
+}
+.batch-count-pill {
+  font-family: var(--mono); font-weight: 700; font-size: 11.5px;
+  padding: 2px 9px; border-radius: 99px;
+  background: var(--acc-bg); color: var(--acc);
+  border: 1px solid color-mix(in srgb, var(--acc) 45%, transparent);
+}
+.sel-chk {
+  width: 15px; height: 15px; margin: 0; flex-shrink: 0;
+  accent-color: var(--acc); cursor: pointer;
+}
+.s-row.selected, .res-card.selected {
+  border-color: var(--acc); background: var(--acc-bg);
+}
+
+/* ---- Maintenance & Storage Modal ---- */
+.maint-tabs {
+  display: flex; align-items: center; gap: 6px; margin-bottom: 14px;
+  border-bottom: 1px solid var(--line); padding-bottom: 10px; flex-wrap: wrap;
+}
+.maint-tab {
+  border: 1px solid var(--line); background: var(--bg2); color: var(--dim);
+  padding: 5px 12px; border-radius: 8px; font-size: 12px; font-weight: 600;
+}
+.maint-tab:hover { color: var(--fg); border-color: var(--line2); }
+.maint-tab.on { border-color: var(--acc); background: var(--acc-bg); color: var(--acc); }
+.ev-badge {
+  display: inline-block; font-family: var(--mono); font-size: 10px; font-weight: 700;
+  padding: 1px 6px; border-radius: 4px;
+}
+.ev-badge.ev-del { color: var(--err); background: var(--err-bg); border: 1px solid color-mix(in srgb, var(--err) 45%, transparent); }
+.ev-badge.ev-warn { color: var(--warn); background: var(--warn-bg); border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); }
+.ev-badge.ev-ok { color: var(--ok); background: var(--ok-bg); border: 1px solid color-mix(in srgb, var(--ok) 40%, transparent); }
+.batch-list-preview {
+  max-height: 22vh; overflow-y: auto; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--bg); margin-bottom: 12px;
+}
+.batch-list-row {
+  display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+  border-bottom: 1px solid var(--line); font-size: 11.5px;
+}
+.batch-list-row:last-child { border-bottom: 0; }
 .modal-head {
   padding: 12px 16px; border-bottom: 1px solid var(--line);
   display: flex; align-items: center; justify-content: space-between;
@@ -1106,6 +1221,10 @@ button { cursor: pointer; }
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7"/><rect x="12" y="6" width="3" height="11"/><rect x="17" y="13" width="3" height="4"/></svg>
       Insights
     </button>
+    <button class="btn" id="btnStorage" title="Storage, caches, archive dedup, index compaction &amp; audit ledger">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+      Storage
+    </button>
     <button class="btn" id="btnScan" title="Incremental rescan (Shift+Click to prune deleted files)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
       Scan
@@ -1212,6 +1331,7 @@ button { cursor: pointer; }
         <option value="false">Main</option>
         <option value="true">Subagent</option>
       </select>
+      <button class="btn" id="btnSbSelect" style="height:26px;padding:0 7px;font-size:11px" title="Toggle multi-select mode for batch archive or delete">Select</button>
       <input class="sb-filter-inp" id="sbFilterInp" placeholder="Filter..." autocomplete="off">
     </div>
     <div class="sb-list" id="sbList">
@@ -1221,6 +1341,7 @@ button { cursor: pointer; }
 
   <!-- Center Stage -->
   <main class="stage">
+    <div class="batch-bar hidden" id="batchBar"></div>
     <div class="subbar hidden" id="subbar"></div>
     <div class="stage-scroll" id="stageScroll">
       <div class="center-msg"><span class="spinner"></span></div>
@@ -1611,6 +1732,8 @@ button { cursor: pointer; }
     findIdx: -1,
     observer: null,
     toastTimer: null,
+    selectMode: false,
+    selectedSessions: new Map(), // "agent\0sid" -> { agent, session_id, title, storage }
   };
 
   // ---- DOM refs ----
@@ -1643,11 +1766,16 @@ button { cursor: pointer; }
     $("modalTitle").textContent = title;
     $("modalBody").innerHTML = htmlContent;
     const box = $("modalBackdrop").querySelector(".modal");
-    if (box) box.classList.toggle("wide", Boolean(opts.wide));
+    if (box) {
+      box.classList.toggle("wide", Boolean(opts.wide));
+      box.classList.toggle("danger-modal", Boolean(opts.danger));
+    }
     $("modalBackdrop").classList.remove("hidden");
   }
   function closeModal() {
     $("modalBackdrop").classList.add("hidden");
+    const box = $("modalBackdrop").querySelector(".modal");
+    if (box) box.classList.remove("danger-modal");
   }
 
   function showAuthModal() {
@@ -1778,6 +1906,7 @@ button { cursor: pointer; }
           `<div style="display:flex;align-items:center;gap:6px">` +
             `<span class="src-pill is-ok">${onlineCnt} online</span>` +
             `${offlineCnt > 0 ? `<span class="src-pill is-env">${offlineCnt} offline</span>` : ""}` +
+            `<button type="button" class="mini-btn" id="btnOpenMaintFromSettings" title="Clean caches, deduplicate archives, compact index &amp; view ledger">Manage Storage</button>` +
             `<button type="button" class="mini-btn" id="btnRefreshArchives" title="Re-probe archive mounts">Refresh</button>` +
           `</div>` +
         `</div>` +
@@ -1947,6 +2076,9 @@ button { cursor: pointer; }
 
     const copyArcBtn = $("btnCopyArchiveDir");
     if (copyArcBtn) copyArcBtn.addEventListener("click", () => copyText(copyArcBtn.dataset.copyVal || "", "Archive directory copied"));
+
+    const maintBtn = $("btnOpenMaintFromSettings");
+    if (maintBtn) maintBtn.addEventListener("click", () => openMaintenanceModal("overview"));
 
     const refreshArcBtn = $("btnRefreshArchives");
     if (refreshArcBtn) {
@@ -2465,7 +2597,15 @@ button { cursor: pointer; }
 
           closeModal();
           try {
-            S.health = await apiJson("./api/health");
+            const [health, agents] = await Promise.all([
+              apiJson("./api/health"),
+              apiJson("./api/agents" + qs({ storage: S.storage })),
+            ]);
+            S.health = health;
+            S.agents = agents;
+            const archBit = health.archived_sessions > 0 ? ` (${health.archived_sessions.toLocaleString()} arch)` : "";
+            $("statPill").textContent =
+              `${(health.sessions || 0).toLocaleString()} sess${archBit} · ${(health.messages || 0).toLocaleString()} msgs · ${fmtBytes(health.index_size_bytes)}`;
             renderAgentChips();
           } catch {}
           await loadSidebar();
@@ -2497,6 +2637,906 @@ button { cursor: pointer; }
         }
       });
     }
+  }
+
+  // ---- Permanent Session Deletion Modal (Prominent Red Warning Flow) ----
+  async function openDeleteSessionModal(agent, sid) {
+    openModal(
+      "Permanent Delete Session",
+      `<div class="center-msg" style="margin:24px auto"><span class="spinner"></span><p>Inspecting live &amp; archived copies and active locks...</p></div>`,
+      { wide: true, danger: true }
+    );
+    try {
+      const plan = await apiJson(
+        `./api/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(sid)}/delete-plan`
+      );
+      renderDeleteSessionModal(agent, sid, plan);
+    } catch (err) {
+      openModal(
+        "Permanent Delete Session",
+        `<div class="cfg-banner err">${esc(archiveErrorMessage(err))}</div>` +
+        `<div class="arch-modal-foot"><button class="btn" id="btnDelClose">Close</button></div>`,
+        { danger: true }
+      );
+      const closeBtn = $("btnDelClose");
+      if (closeBtn) closeBtn.addEventListener("click", closeModal);
+    }
+  }
+
+  function renderDeleteSessionModal(agent, sid, plan) {
+    const item = plan.item || {};
+    const treeCount = Number(item.tree_count || (item.session_ids && item.session_ids.length) || 1);
+    const subCount = Math.max(0, treeCount - 1);
+    const treeDesc = subCount > 0
+      ? `${treeCount} sessions (1 root + ${subCount} child/subagent${subCount === 1 ? "" : "s"})`
+      : "1 session";
+    const hasLive = Boolean(plan.has_live);
+    const hasArchive = Boolean(plan.has_archive);
+    const isDual = hasLive && hasArchive;
+    const isStale = Boolean(plan.stale_index_only);
+    const blockedActive = Boolean(plan.active_reason);
+    const blockedOffline = Boolean(plan.archive_offline && !hasLive);
+    let selectedScope = isDual ? "all" : (hasLive || isStale ? (hasArchive ? "all" : "live") : "archive");
+    if (!isDual && !blockedOffline) selectedScope = "all";
+
+    const archiveDesc = hasArchive
+      ? (plan.archive_offline
+          ? `OFFLINE mount (${(plan.offline_mount && (plan.offline_mount.label || plan.offline_mount.mount_id)) || "unknown"})`
+          : `${fmtBytes(plan.archive_bytes || 0)} (${(item.archive_bundles || []).map((b) => b.relpath).join(", ") || ".sdx bundle"})`)
+      : "None";
+    const liveDesc = hasLive
+      ? `${fmtBytes(plan.live_bytes || 0)} in ${agent} native storage`
+      : (isStale ? "Source already removed from disk (stale index entry only)" : "None");
+
+    const scopeHtml = isDual ? (
+      `<div style="font-size:11.5px;font-weight:700;color:var(--dim);margin-bottom:6px;text-transform:uppercase;letter-spacing:.4px">Choose Deletion Scope (Both Live &amp; Archive Copies Exist)</div>` +
+      `<div class="scope-grid" id="delScopeGrid">` +
+        `<label class="scope-opt sel-danger" data-scope-card="all">` +
+          `<input type="radio" name="delScope" value="all" checked>` +
+          `<span><span class="scope-opt-title" style="color:var(--err)">Delete Both (Permanent)</span>` +
+          `<span class="scope-opt-sub">Removes live (${esc(fmtBytes(plan.live_bytes || 0))}) AND .sdx archive (${esc(fmtBytes(plan.archive_bytes || 0))}). Irreversible.</span></span>` +
+        `</label>` +
+        `<label class="scope-opt" data-scope-card="live">` +
+          `<input type="radio" name="delScope" value="live">` +
+          `<span><span class="scope-opt-title">Delete Live Copy Only</span>` +
+          `<span class="scope-opt-sub">Frees ${esc(fmtBytes(plan.live_bytes || 0))} in ${esc(agent)}; keeps lossless .sdx archive intact.</span></span>` +
+        `</label>` +
+        `<label class="scope-opt" data-scope-card="archive">` +
+          `<input type="radio" name="delScope" value="archive">` +
+          `<span><span class="scope-opt-title">Delete Archive Bundle Only</span>` +
+          `<span class="scope-opt-sub">Removes .sdx (${esc(fmtBytes(plan.archive_bytes || 0))}); keeps live ${esc(agent)} copy.</span></span>` +
+        `</label>` +
+      `</div>`
+    ) : "";
+
+    const sqliteHtml = (plan.is_sqlite_agent && hasLive && plan.sqlite_note)
+      ? `<div class="cfg-banner warn" style="margin-bottom:10px">${esc(plan.sqlite_note)}</div>` +
+        `<label class="arch-chk-row" style="margin-bottom:10px">` +
+          `<input type="checkbox" id="delOptForceOnlineSqlite">` +
+          `<span>Allow online SQLite row delete without <code>VACUUM INTO</code> swap (<code>force_online_sqlite</code>)` +
+            `<span class="arch-chk-sub">Use only if ${esc(agent)} is currently running; disk space is reclaimed on the next offline VACUUM.</span>` +
+          `</span>` +
+        `</label>`
+      : "";
+
+    const dangerBannerText = isStale
+      ? `This will remove the stale index entry for <b>${esc(treeDesc)}</b> from <code>index.sqlite</code> (native files are already absent on disk).`
+      : `This will <b>PERMANENTLY DELETE</b> <b>${esc(treeDesc)}</b> from disk. Deleted data <b>CANNOT be recovered</b>.`;
+
+    const isBlocked = (blockedActive && selectedScope !== "archive") || blockedOffline;
+    const bodyHtml =
+      `<div class="danger-alert">` +
+        `<span class="danger-alert-ico">` +
+          `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>` +
+        `</span>` +
+        `<div>` +
+          `<div class="danger-alert-title">PERMANENT DELETION — CANNOT BE UNDONE</div>` +
+          `<div id="delAlertCopy">${dangerBannerText}</div>` +
+        `</div>` +
+      `</div>` +
+      `<div id="delStatusBanner">${
+        blockedActive
+          ? `<div class="cfg-banner warn" style="margin-bottom:11px"><b>Session currently active / locked:</b> ${esc(plan.active_reason)}</div>`
+          : (blockedOffline
+              ? `<div class="cfg-banner warn" style="margin-bottom:11px"><b>Archive mount offline:</b> Reconnect <code>${esc((plan.offline_mount && (plan.offline_mount.root_path || plan.offline_mount.label)) || "")}</code> before deleting this archive bundle.</div>`
+              : "")
+      }</div>` +
+      `<div class="archive-kv">` +
+        `<div class="archive-kv-k">Agent</div><div class="archive-kv-v">${esc(agent)}</div>` +
+        `<div class="archive-kv-k">Title</div><div class="archive-kv-v" style="font-family:var(--sans)">${esc(item.title || item.root_session_id || sid)}</div>` +
+        `<div class="archive-kv-k">Root Session</div><div class="archive-kv-v">${esc(item.root_session_id || sid)}${item.is_child_lookup ? ' <span class="sub-tag">matched via child</span>' : ""}</div>` +
+        `<div class="archive-kv-k">Blast Radius</div><div class="archive-kv-v" style="color:var(--err);font-weight:700;font-family:var(--sans)">${esc(treeDesc)}</div>` +
+        `<div class="archive-kv-k">Live Storage</div><div class="archive-kv-v">${esc(liveDesc)}</div>` +
+        `<div class="archive-kv-k">Archive (.sdx)</div><div class="archive-kv-v">${esc(archiveDesc)}</div>` +
+        `<div class="archive-kv-k">Space Reclaimed</div><div class="archive-kv-v" id="delReclaimVal" style="color:var(--err);font-weight:700">${esc(fmtBytes(plan.total_bytes || 0))}</div>` +
+      `</div>` +
+      `${scopeHtml}` +
+      `${sqliteHtml}` +
+      `<div class="danger-ack-box">` +
+        `<label class="arch-chk-row danger-chk">` +
+          `<input type="checkbox" id="delAckChk"${isBlocked ? " disabled" : ""}>` +
+          `<span><b style="color:var(--err)">I understand this permanently deletes the selected session data and cannot be undone.</b>` +
+            `<span class="arch-chk-sub">Check this box to enable the permanent delete button below.</span>` +
+          `</span>` +
+        `</label>` +
+      `</div>` +
+      `<div class="arch-modal-foot" style="justify-content:space-between">` +
+        `<div>${hasLive && !hasArchive && !blockedActive ? `<button type="button" class="btn warn-soft" id="btnDelArchiveInstead">Archive Instead (Safe)</button>` : ""}</div>` +
+        `<div style="display:flex;gap:8px;align-items:center">` +
+          `<button type="button" class="btn" id="btnDelCancel">Cancel</button>` +
+          `${blockedActive ? `<button type="button" class="btn" id="btnDelRetry">Re-check Lock</button>` : ""}` +
+          `<button type="button" class="btn danger-solid" id="btnDelConfirm" disabled>Permanently Delete</button>` +
+        `</div>` +
+      `</div>`;
+
+    openModal("Permanent Delete Session", bodyHtml, { wide: true, danger: true });
+
+    const ackChk = $("delAckChk");
+    const confirmBtn = $("btnDelConfirm");
+    const cancelBtn = $("btnDelCancel");
+    const retryBtn = $("btnDelRetry");
+    const archiveInsteadBtn = $("btnDelArchiveInstead");
+    const statusBanner = $("delStatusBanner");
+
+    const syncDeleteUi = () => {
+      const blockedNow = (blockedActive && selectedScope !== "archive") || (blockedOffline && selectedScope !== "live");
+      if (ackChk) ackChk.disabled = blockedNow;
+      if (confirmBtn) {
+        confirmBtn.disabled = blockedNow || !Boolean(ackChk && ackChk.checked);
+        const lblMap = {
+          all: isDual ? "Permanently Delete Live & Archive" : "Permanently Delete",
+          live: "Permanently Delete Live Copy",
+          archive: "Permanently Delete .sdx Archive",
+        };
+        confirmBtn.textContent = lblMap[selectedScope] || "Permanently Delete";
+      }
+      const recEl = $("delReclaimVal");
+      if (recEl) {
+        const b = selectedScope === "live" ? (plan.live_bytes || 0)
+          : (selectedScope === "archive" ? (plan.archive_bytes || 0) : (plan.total_bytes || 0));
+        recEl.textContent = fmtBytes(b);
+      }
+      const grid = $("delScopeGrid");
+      if (grid) {
+        grid.querySelectorAll("[data-scope-card]").forEach((card) => {
+          const v = card.dataset.scopeCard;
+          card.classList.toggle("sel-danger", v === selectedScope && v === "all");
+          card.classList.toggle("sel-warn", v === selectedScope && v !== "all");
+        });
+      }
+    };
+
+    const grid = $("delScopeGrid");
+    if (grid) {
+      grid.addEventListener("change", (e) => {
+        if (e.target && e.target.name === "delScope") {
+          selectedScope = e.target.value;
+          syncDeleteUi();
+        }
+      });
+    }
+    if (ackChk) ackChk.addEventListener("change", syncDeleteUi);
+    if (cancelBtn) cancelBtn.addEventListener("click", closeModal);
+    if (retryBtn) retryBtn.addEventListener("click", () => openDeleteSessionModal(agent, sid));
+    if (archiveInsteadBtn) {
+      archiveInsteadBtn.addEventListener("click", () => openArchiveSessionModal(agent, sid));
+    }
+
+    if (confirmBtn) {
+      confirmBtn.addEventListener("click", async () => {
+        confirmBtn.disabled = true;
+        if (cancelBtn) cancelBtn.disabled = true;
+        if (ackChk) ackChk.disabled = true;
+        confirmBtn.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px"></span> Deleting...`;
+        if (statusBanner) statusBanner.innerHTML = "";
+        try {
+          const res = await apiJson(
+            `./api/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(sid)}`,
+            {
+              method: "DELETE",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                scope: selectedScope,
+                force_online_sqlite: Boolean($("delOptForceOnlineSqlite") && $("delOptForceOnlineSqlite").checked),
+              }),
+            }
+          );
+          closeModal();
+          S.selectedSessions.delete(selKey(agent, sid));
+          renderBatchBar();
+          try {
+            const [health, agents] = await Promise.all([
+              apiJson("./api/health"),
+              apiJson("./api/agents" + qs({ storage: S.storage })),
+            ]);
+            S.health = health;
+            S.agents = agents;
+            const archBit = health.archived_sessions > 0 ? ` (${health.archived_sessions.toLocaleString()} arch)` : "";
+            $("statPill").textContent =
+              `${(health.sessions || 0).toLocaleString()} sess${archBit} · ${(health.messages || 0).toLocaleString()} msgs · ${fmtBytes(health.index_size_bytes)}`;
+            renderAgentChips();
+          } catch {}
+          await loadSidebar();
+
+          if (res.surviving_storage && res.surviving_storage !== "none") {
+            await openSession(agent, sid, { fromSearch: S.cameFromSearch });
+            toast(`Deleted ${selectedScope} copy (${fmtBytes(res.reclaimed_bytes || 0)} reclaimed); ${res.surviving_storage} copy kept`, "ok");
+          } else {
+            S.session = null;
+            if (S.cameFromSearch && S.lastSearchData) {
+              await runSearch(S.searchOffset || 0);
+            } else {
+              await loadInsights();
+            }
+            toast(`Permanently deleted ${res.tree_count || 1} session(s) (${fmtBytes(res.reclaimed_bytes || 0)} reclaimed)`, "ok");
+          }
+        } catch (err) {
+          confirmBtn.disabled = false;
+          if (cancelBtn) cancelBtn.disabled = false;
+          if (ackChk) ackChk.disabled = false;
+          syncDeleteUi();
+          if (statusBanner) {
+            statusBanner.innerHTML = `<div class="cfg-banner err" style="margin-bottom:11px">${esc(archiveErrorMessage(err))}</div>`;
+          }
+        }
+      });
+    }
+    syncDeleteUi();
+  }
+
+  // ---- Interactive Archive Verify & Restore ----
+  async function verifyArchivedSession(agent, sid, btnEl) {
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = "Verifying...";
+    }
+    try {
+      const res = await apiJson(
+        `./api/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(sid)}/verify`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ deep: true }),
+        }
+      );
+      openModal(
+        "Archive Integrity Verified",
+        `<div class="cfg-banner ok" style="margin-bottom:12px"><b>Deep SHA-256 &amp; Zstd verification passed.</b></div>` +
+        `<div class="archive-kv">` +
+          `<div class="archive-kv-k">Archive ID</div><div class="archive-kv-v">${esc(res.archive_id || "-")}</div>` +
+          `<div class="archive-kv-k">Bundle</div><div class="archive-kv-v">${esc(res.relpath || "-")}</div>` +
+          `<div class="archive-kv-k">Bundle SHA-256</div><div class="archive-kv-v">${esc(res.bundle_sha256 || "-")}</div>` +
+          `<div class="archive-kv-k">Size / Members</div><div class="archive-kv-v">${esc(fmtBytes(res.bundle_bytes || 0))} · ${res.member_count || 0} members · ${res.session_count || 1} session(s)</div>` +
+          `<div class="archive-kv-k">Native Restore</div><div class="archive-kv-v">${res.restorable ? "Supported" : "Partial (native DB excluded)"}</div>` +
+        `</div>` +
+        `<div class="arch-modal-foot"><button class="btn primary" id="btnVerifyOk">Done</button></div>`
+      );
+      const okBtn = $("btnVerifyOk");
+      if (okBtn) okBtn.addEventListener("click", closeModal);
+      toast(`Verified .sdx integrity (${String(res.bundle_sha256 || "").slice(0, 12)})`, "ok");
+    } catch (err) {
+      toast(`Verification failed: ${archiveErrorMessage(err)}`, "err");
+    } finally {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = "Verify";
+      }
+    }
+  }
+
+  async function openRestoreSessionModal(agent, sid) {
+    openModal(
+      "Restore Archived Session",
+      `<div class="center-msg" style="margin:24px auto"><span class="spinner"></span><p>Inspecting .sdx archive bundle...</p></div>`,
+      { wide: true }
+    );
+    try {
+      const plan = await apiJson(
+        `./api/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(sid)}/restore-plan`
+      );
+      renderRestoreSessionModal(agent, sid, plan);
+    } catch (err) {
+      openModal(
+        "Restore Archived Session",
+        `<div class="cfg-banner err">${esc(archiveErrorMessage(err))}</div>` +
+        `<div class="arch-modal-foot"><button class="btn" id="btnResClose">Close</button></div>`
+      );
+      const cb = $("btnResClose");
+      if (cb) cb.addEventListener("click", closeModal);
+    }
+  }
+
+  function renderRestoreSessionModal(agent, sid, plan) {
+    const warns = Array.isArray(plan.warnings) ? plan.warnings : [];
+    const warnHtml = warns.map((w) => `<div class="cfg-banner warn" style="margin-bottom:8px">${esc(w)}</div>`).join("");
+    const cliCmd = restoreCommandFor(agent, sid);
+    const html =
+      `<div id="resStatusBanner"></div>` +
+      `${warnHtml}` +
+      `<div class="archive-kv">` +
+        `<div class="archive-kv-k">Agent</div><div class="archive-kv-v">${esc(agent)}</div>` +
+        `<div class="archive-kv-k">Root Session</div><div class="archive-kv-v">${esc(plan.root_session_id || sid)}</div>` +
+        `<div class="archive-kv-k">Session Tree</div><div class="archive-kv-v" style="font-family:var(--sans)">${plan.tree_count || 1} session(s)</div>` +
+        `<div class="archive-kv-k">Bundle</div><div class="archive-kv-v">${esc(plan.relpath || "")} (${esc(fmtBytes(plan.bundle_bytes || 0))})</div>` +
+        `<div class="archive-kv-k">Target Storage</div><div class="archive-kv-v">${esc(plan.default_target_root || "(agent default)")}</div>` +
+      `</div>` +
+      `<div class="arch-opt-box">` +
+        `<label class="arch-chk-row">` +
+          `<input type="checkbox" id="resForceChk"${plan.has_live ? " checked" : ""}>` +
+          `<span><b>Force overwrite existing files / DB rows</b>` +
+            `<span class="arch-chk-sub">Required if a live copy already exists in native ${esc(agent)} storage. Your original <code>.sdx</code> archive stays untouched.</span>` +
+          `</span>` +
+        `</label>` +
+      `</div>` +
+      `<div class="arch-modal-foot" style="justify-content:space-between">` +
+        `<button type="button" class="btn" id="btnResCopyCli" title="${esc(cliCmd)}">Copy Restore CLI</button>` +
+        `<div style="display:flex;gap:8px">` +
+          `<button type="button" class="btn" id="btnResCancel">Cancel</button>` +
+          `<button type="button" class="btn primary" id="btnResConfirm">Restore to Native Storage</button>` +
+        `</div>` +
+      `</div>`;
+    openModal("Restore Archived Session", html, { wide: true });
+
+    const cancelBtn = $("btnResCancel");
+    const copyBtn = $("btnResCopyCli");
+    const confirmBtn = $("btnResConfirm");
+    if (cancelBtn) cancelBtn.addEventListener("click", closeModal);
+    if (copyBtn) copyBtn.addEventListener("click", () => copyText(cliCmd, `Copied: ${cliCmd}`));
+    if (confirmBtn) {
+      confirmBtn.addEventListener("click", async () => {
+        confirmBtn.disabled = true;
+        if (cancelBtn) cancelBtn.disabled = true;
+        confirmBtn.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px"></span> Restoring...`;
+        try {
+          const res = await apiJson(
+            `./api/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(sid)}/restore`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ force: Boolean($("resForceChk") && $("resForceChk").checked) }),
+            }
+          );
+          closeModal();
+          toast(`Restored ${agent}/${res.root_session_id || sid} to native storage (.sdx archive kept)`, "ok");
+        } catch (err) {
+          confirmBtn.disabled = false;
+          if (cancelBtn) cancelBtn.disabled = false;
+          confirmBtn.textContent = "Restore to Native Storage";
+          const slot = $("resStatusBanner");
+          if (slot) slot.innerHTML = `<div class="cfg-banner err" style="margin-bottom:10px">${esc(archiveErrorMessage(err))}</div>`;
+        }
+      });
+    }
+  }
+
+  // ---- Batch Selection & Batch Archive / Delete Modals ----
+  function selKey(agent, sid) {
+    return `${agent}\0${sid}`;
+  }
+
+  function setSelectMode(on) {
+    S.selectMode = Boolean(on);
+    if (!S.selectMode) S.selectedSessions.clear();
+    const sbBtn = $("btnSbSelect");
+    if (sbBtn) sbBtn.classList.toggle("on", S.selectMode);
+    renderBatchBar();
+    renderSidebar();
+    if (S.view === "search" && S.lastSearchData) {
+      renderSearchResults(S.lastSearchData.mode, S.lastSearchData.data);
+    }
+  }
+
+  function toggleSessionSelection(agent, sid, meta = {}) {
+    const k = selKey(agent, sid);
+    if (S.selectedSessions.has(k)) S.selectedSessions.delete(k);
+    else S.selectedSessions.set(k, { agent, session_id: sid, title: meta.title || sid, storage: meta.storage || "live" });
+    renderBatchBar();
+    renderSidebar();
+    if (S.view === "search" && S.lastSearchData) {
+      renderSearchResults(S.lastSearchData.mode, S.lastSearchData.data);
+    }
+  }
+
+  function visibleSelectableSessions() {
+    const out = [];
+    const seen = new Set();
+    const add = (s) => {
+      if (!s || !s.agent || !s.session_id) return;
+      const k = selKey(s.agent, s.session_id);
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push({ agent: s.agent, session_id: s.session_id, title: s.title || s.session_id, storage: s.storage || "live" });
+    };
+    if (S.view === "search" && S.lastSearchData && S.lastSearchData.mode === "sessions") {
+      for (const s of (S.lastSearchData.data.items || [])) add(s);
+    } else if (S.sbMode === "recent") {
+      for (const s of S.recentSessions) add(s);
+    } else {
+      for (const cwd of S.wsExpanded) {
+        const st = S.wsSessions.get(cwd);
+        if (st && st.items) for (const s of st.items) add(s);
+      }
+    }
+    return out;
+  }
+
+  function renderBatchBar() {
+    const bar = $("batchBar");
+    if (!bar) return;
+    const count = S.selectedSessions.size;
+    if (!S.selectMode && count === 0) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+    const liveSelected = Array.from(S.selectedSessions.values()).filter((x) => x.storage !== "archive").length;
+    bar.innerHTML =
+      `<span class="batch-count-pill">${count} selected</span>` +
+      `<button type="button" class="btn" id="btnBatchSelectVisible" style="height:27px;font-size:11.5px">Select Visible</button>` +
+      `<button type="button" class="btn" id="btnBatchClear" style="height:27px;font-size:11.5px"${count === 0 ? " disabled" : ""}>Clear</button>` +
+      `<div style="margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap">` +
+        `<button type="button" class="btn warn-soft" id="btnBatchArchive" style="height:28px;font-size:11.5px"${liveSelected === 0 ? " disabled" : ""}>Archive Selected (${liveSelected})</button>` +
+        `<button type="button" class="btn danger-solid" id="btnBatchDelete" style="height:28px;font-size:11.5px"${count === 0 ? " disabled" : ""}>Delete Selected (${count})</button>` +
+        `<button type="button" class="btn" id="btnBatchDone" style="height:27px;font-size:11.5px">Done</button>` +
+      `</div>`;
+  }
+
+  async function openBatchArchiveModal() {
+    const refs = Array.from(S.selectedSessions.values()).map((x) => ({ agent: x.agent, session_id: x.session_id }));
+    if (!refs.length) return;
+    openModal(
+      `Batch Archive (${refs.length} Selected)`,
+      `<div class="center-msg" style="margin:24px auto"><span class="spinner"></span><p>Building batched archive plan &amp; checking active locks...</p></div>`,
+      { wide: true }
+    );
+    try {
+      const plan = await apiJson("./api/sessions/batch/archive-plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessions: refs }),
+      });
+      const items = plan.items || [];
+      const skipped = plan.skipped_active || [];
+      const already = plan.already_archived || [];
+      const listHtml = items.length
+        ? `<div class="batch-list-preview">${items.map((it) =>
+            `<div class="batch-list-row">` +
+              `<span class="agent-tag" style="--ag-c:${agentColor(it.agent)}">${esc(it.agent)}</span>` +
+              `<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(it.title || it.root_session_id)}">${esc(it.title || it.root_session_id)}</span>` +
+              `<span class="mono" style="color:var(--dim2)">${it.tree_count || 1}s · ${esc(fmtBytes(it.estimated_bytes || 0))}</span>` +
+            `</div>`
+          ).join("")}</div>`
+        : `<div class="cfg-banner warn" style="margin-bottom:12px">No eligible live sessions in selection.</div>`;
+
+      const html =
+        `<div id="bArcStatus"></div>` +
+        `<div class="archive-kv">` +
+          `<div class="archive-kv-k">Eligible Trees</div><div class="archive-kv-v">${plan.tree_count || 0} trees (${plan.session_count || 0} total sessions)</div>` +
+          `<div class="archive-kv-k">Est. Source Size</div><div class="archive-kv-v">${esc(fmtBytes(plan.total_estimated_bytes || 0))}</div>` +
+          `<div class="archive-kv-k">Skipped / Archived</div><div class="archive-kv-v">${skipped.length} active/locked · ${already.length} already archived</div>` +
+          `<div class="archive-kv-k">Archive Target</div><div class="archive-kv-v">${esc(plan.archive_dir || "")}</div>` +
+        `</div>` +
+        `${listHtml}` +
+        `${plan.has_sqlite_agent && plan.sqlite_note ? `<div class="cfg-banner warn" style="margin-bottom:10px">${esc(plan.sqlite_note)}</div>` : ""}` +
+        `<div class="arch-opt-box">` +
+          `<label class="arch-chk-row danger-chk">` +
+            `<input type="checkbox" id="bArcPurgeChk"${items.length === 0 ? " disabled" : ""}>` +
+            `<span><b>Permanently purge verified live sources after SHA-256 verification</b>` +
+              `<span class="arch-chk-sub">SQLite agents run a single batched VACUUM INTO for all selected sessions.</span>` +
+            `</span>` +
+          `</label>` +
+          `${plan.has_sqlite_agent ? `<label class="arch-chk-row hidden" id="bArcSqlWrap"><input type="checkbox" id="bArcForceSql"><span>Allow online SQLite row delete (<code>force_online_sqlite</code>)</span></label>` : ""}` +
+        `</div>` +
+        `<div class="arch-modal-foot">` +
+          `<button type="button" class="btn" id="btnBArcCancel">Cancel</button>` +
+          `<button type="button" class="btn primary" id="btnBArcConfirm"${items.length === 0 ? " disabled" : ""}>Archive ${items.length} Tree(s)</button>` +
+        `</div>`;
+      openModal(`Batch Archive (${items.length} Eligible)`, html, { wide: true });
+
+      const pChk = $("bArcPurgeChk");
+      const sqlWrap = $("bArcSqlWrap");
+      const cBtn = $("btnBArcConfirm");
+      const xBtn = $("btnBArcCancel");
+      if (xBtn) xBtn.addEventListener("click", closeModal);
+      if (pChk) {
+        pChk.addEventListener("change", () => {
+          const on = pChk.checked;
+          if (sqlWrap) sqlWrap.classList.toggle("hidden", !on);
+          if (cBtn) {
+            cBtn.classList.toggle("danger", on);
+            cBtn.classList.toggle("primary", !on);
+            cBtn.textContent = on ? `Archive & Purge ${items.length} Tree(s)` : `Archive ${items.length} Tree(s)`;
+          }
+        });
+      }
+      if (cBtn) {
+        cBtn.addEventListener("click", async () => {
+          cBtn.disabled = true;
+          if (xBtn) xBtn.disabled = true;
+          cBtn.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px"></span> Archiving...`;
+          try {
+            const res = await apiJson("./api/sessions/batch/archive", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sessions: refs,
+                purge_source: Boolean(pChk && pChk.checked),
+                force_online_sqlite: Boolean($("bArcForceSql") && $("bArcForceSql").checked),
+              }),
+            });
+            closeModal();
+            setSelectMode(false);
+            await bootstrap();
+            if (S.view === "search") await runSearch(S.searchOffset || 0);
+            toast(`Batch archived ${res.archived_count} tree(s), purged ${res.purged_count} (${res.saved_pct}% saved)`, "ok");
+          } catch (err) {
+            cBtn.disabled = false;
+            if (xBtn) xBtn.disabled = false;
+            cBtn.textContent = `Archive ${items.length} Tree(s)`;
+            const st = $("bArcStatus");
+            if (st) st.innerHTML = `<div class="cfg-banner err" style="margin-bottom:10px">${esc(archiveErrorMessage(err))}</div>`;
+          }
+        });
+      }
+    } catch (err) {
+      openModal("Batch Archive", `<div class="cfg-banner err">${esc(archiveErrorMessage(err))}</div>`);
+    }
+  }
+
+  async function openBatchDeleteModal() {
+    const refs = Array.from(S.selectedSessions.values()).map((x) => ({ agent: x.agent, session_id: x.session_id }));
+    if (!refs.length) return;
+    openModal(
+      `Permanent Batch Delete (${refs.length} Selected)`,
+      `<div class="center-msg" style="margin:24px auto"><span class="spinner"></span><p>Calculating blast radius across live &amp; archive storage...</p></div>`,
+      { wide: true, danger: true }
+    );
+    try {
+      const plan = await apiJson("./api/sessions/batch/delete-plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessions: refs, scope: "all" }),
+      });
+      const items = plan.items || [];
+      const skipped = plan.skipped_active || [];
+      const offline = plan.offline_blocked || [];
+      let scope = "all";
+
+      const listHtml = items.length
+        ? `<div class="batch-list-preview">${items.map((it) =>
+            `<div class="batch-list-row">` +
+              `<span class="agent-tag" style="--ag-c:${agentColor(it.agent)}">${esc(it.agent)}</span>` +
+              `<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(it.title || it.root_session_id)}">${esc(it.title || it.root_session_id)}</span>` +
+              `<span class="mono" style="color:var(--err)">${it.tree_count || 1}s · ${esc(fmtBytes(it.total_bytes || 0))}</span>` +
+            `</div>`
+          ).join("")}</div>`
+        : `<div class="cfg-banner warn" style="margin-bottom:12px">No eligible sessions can be deleted (${skipped.length} active/locked, ${offline.length} offline).</div>`;
+
+      const scopeHtml = plan.has_dual_resident ? (
+        `<div class="scope-grid" id="bDelScopeGrid">` +
+          `<label class="scope-opt sel-danger" data-bscope="all"><input type="radio" name="bDelScope" value="all" checked><span><span class="scope-opt-title" style="color:var(--err)">Delete Both (Live &amp; Archive)</span><span class="scope-opt-sub">${esc(fmtBytes(plan.total_bytes || 0))}</span></span></label>` +
+          `<label class="scope-opt" data-bscope="live"><input type="radio" name="bDelScope" value="live"><span><span class="scope-opt-title">Delete Live Only</span><span class="scope-opt-sub">${esc(fmtBytes(plan.total_live_bytes || 0))} · keeps .sdx</span></span></label>` +
+          `<label class="scope-opt" data-bscope="archive"><input type="radio" name="bDelScope" value="archive"><span><span class="scope-opt-title">Delete Archive Only</span><span class="scope-opt-sub">${esc(fmtBytes(plan.total_archive_bytes || 0))} · keeps live</span></span></label>` +
+        `</div>`
+      ) : "";
+
+      const html =
+        `<div class="danger-alert">` +
+          `<span class="danger-alert-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span>` +
+          `<div><div class="danger-alert-title">PERMANENT BATCH DELETION — CANNOT BE UNDONE</div>` +
+          `<div>This will permanently destroy <b>${plan.tree_count || 0} session tree(s)</b> (<b>${plan.session_count || 0} total sessions</b> incl. subagents) totaling <b style="color:var(--err)">${esc(fmtBytes(plan.total_bytes || 0))}</b>.</div></div>` +
+        `</div>` +
+        `<div id="bDelStatus"></div>` +
+        `<div class="archive-kv">` +
+          `<div class="archive-kv-k">Eligible Trees</div><div class="archive-kv-v" style="color:var(--err);font-weight:700">${plan.tree_count || 0} trees (${plan.session_count || 0} sessions)</div>` +
+          `<div class="archive-kv-k">Live / Archive</div><div class="archive-kv-v">Live ${esc(fmtBytes(plan.total_live_bytes || 0))} · Archive ${esc(fmtBytes(plan.total_archive_bytes || 0))}</div>` +
+          `<div class="archive-kv-k">Blocked</div><div class="archive-kv-v">${skipped.length} active/locked · ${offline.length} offline mount</div>` +
+        `</div>` +
+        `${listHtml}` +
+        `${scopeHtml}` +
+        `${plan.has_sqlite_agent && plan.sqlite_note ? `<div class="cfg-banner warn" style="margin-bottom:10px">${esc(plan.sqlite_note)}</div><label class="arch-chk-row" style="margin-bottom:8px"><input type="checkbox" id="bDelForceSql"><span>Allow online SQLite row delete (<code>force_online_sqlite</code>)</span></label>` : ""}` +
+        `<div class="danger-ack-box">` +
+          `<label class="arch-chk-row danger-chk">` +
+            `<input type="checkbox" id="bDelAckChk"${items.length === 0 ? " disabled" : ""}>` +
+            `<span><b style="color:var(--err)">I understand these ${plan.tree_count || 0} session tree(s) will be permanently deleted and cannot be recovered.</b></span>` +
+          `</label>` +
+        `</div>` +
+        `<div class="arch-modal-foot">` +
+          `<button type="button" class="btn" id="btnBDelCancel">Cancel</button>` +
+          `<button type="button" class="btn danger-solid" id="btnBDelConfirm" disabled>Permanently Delete ${items.length} Tree(s)</button>` +
+        `</div>`;
+      openModal(`Permanent Batch Delete`, html, { wide: true, danger: true });
+
+      const ack = $("bDelAckChk");
+      const cBtn = $("btnBDelConfirm");
+      const xBtn = $("btnBDelCancel");
+      const g = $("bDelScopeGrid");
+      if (xBtn) xBtn.addEventListener("click", closeModal);
+      if (g) {
+        g.addEventListener("change", (e) => {
+          if (e.target && e.target.name === "bDelScope") {
+            scope = e.target.value;
+            g.querySelectorAll("[data-bscope]").forEach((card) => {
+              const v = card.dataset.bscope;
+              card.classList.toggle("sel-danger", v === scope && v === "all");
+              card.classList.toggle("sel-warn", v === scope && v !== "all");
+            });
+          }
+        });
+      }
+      if (ack && cBtn) {
+        ack.addEventListener("change", () => { cBtn.disabled = !ack.checked; });
+      }
+      if (cBtn) {
+        cBtn.addEventListener("click", async () => {
+          cBtn.disabled = true;
+          if (xBtn) xBtn.disabled = true;
+          cBtn.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px"></span> Deleting...`;
+          try {
+            const res = await apiJson("./api/sessions/batch/delete", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sessions: refs,
+                scope,
+                force_online_sqlite: Boolean($("bDelForceSql") && $("bDelForceSql").checked),
+              }),
+            });
+            closeModal();
+            setSelectMode(false);
+            if (S.session && (res.deleted || []).some((d) => d.agent === S.session.agent && (d.session_ids || []).includes(S.session.session_id) && d.surviving_storage === "none")) {
+              S.session = null;
+            }
+            await bootstrap();
+            if (S.view === "search") await runSearch(S.searchOffset || 0);
+            else if (!S.session) await loadInsights();
+            toast(`Permanently deleted ${res.deleted_count} tree(s) (${fmtBytes(res.reclaimed_bytes || 0)} reclaimed)`, "ok");
+          } catch (err) {
+            cBtn.disabled = false;
+            if (xBtn) xBtn.disabled = false;
+            cBtn.textContent = `Permanently Delete ${items.length} Tree(s)`;
+            const st = $("bDelStatus");
+            if (st) st.innerHTML = `<div class="cfg-banner err" style="margin-bottom:10px">${esc(archiveErrorMessage(err))}</div>`;
+          }
+        });
+      }
+    } catch (err) {
+      openModal("Permanent Batch Delete", `<div class="cfg-banner err">${esc(archiveErrorMessage(err))}</div>`, { danger: true });
+    }
+  }
+
+  // ---- Storage & Maintenance Center Modal ----
+  async function openMaintenanceModal(activeTab = "overview") {
+    openModal(
+      "Storage & Session Maintenance",
+      `<div class="center-msg" style="margin:24px auto"><span class="spinner"></span><p>Loading storage &amp; maintenance status...</p></div>`,
+      { wide: true }
+    );
+    try {
+      const [health, archives, caches, dedup, ledger] = await Promise.all([
+        apiJson("./api/health"),
+        apiJson("./api/archives"),
+        apiJson("./api/maintenance/caches"),
+        apiJson("./api/maintenance/dedup"),
+        apiJson("./api/maintenance/ledger?limit=80"),
+      ]);
+      S.health = health;
+      S.lastArchives = archives;
+      renderMaintenanceModal(activeTab, { health, archives, caches, dedup, ledger });
+    } catch (err) {
+      openModal(
+        "Storage & Session Maintenance",
+        `<div class="cfg-banner err">${esc(archiveErrorMessage(err))}</div>`,
+        { wide: true }
+      );
+    }
+  }
+
+  function renderMaintenanceModal(activeTab, ctx, notice = null) {
+    const { health, archives, caches, dedup, ledger } = ctx;
+    const dedupCands = (dedup.exact_duplicates || []).length + (dedup.prefix_superseded || []).length;
+    const dedupBytes = [...(dedup.exact_duplicates || []), ...(dedup.prefix_superseded || [])]
+      .reduce((acc, x) => acc + Number(x.bytes || 0), 0);
+
+    const tabsHtml =
+      `<div class="maint-tabs" id="maintTabs">` +
+        `<button type="button" class="maint-tab${activeTab === "overview" ? " on" : ""}" data-mtab="overview">Overview &amp; Index</button>` +
+        `<button type="button" class="maint-tab${activeTab === "caches" ? " on" : ""}" data-mtab="caches">Caches &amp; Dedup (${(caches.count || 0) + dedupCands})</button>` +
+        `<button type="button" class="maint-tab${activeTab === "ledger" ? " on" : ""}" data-mtab="ledger">Audit Ledger (${ledger.total || 0})</button>` +
+      `</div>` +
+      `<div id="maintNotice">${notice ? `<div class="cfg-banner ${esc(notice.kind || "ok")}" style="margin-bottom:12px">${esc(notice.text)}</div>` : ""}</div>`;
+
+    let paneHtml = "";
+    if (activeTab === "overview") {
+      const mounts = archives.mounts || [];
+      paneHtml =
+        `<div class="kpi-grid" style="margin-bottom:14px">` +
+          `<div class="kpi-card"><div class="k-lbl">Live Sessions</div><div class="k-val">${Number(health.live_sessions || 0).toLocaleString()}</div><div class="k-sub">native agent storage</div></div>` +
+          `<div class="kpi-card"><div class="k-lbl">Archived (.sdx)</div><div class="k-val">${Number(health.archived_sessions || 0).toLocaleString()}</div><div class="k-sub">${mounts.filter((m) => m.online).length}/${mounts.length} mount(s) online</div></div>` +
+          `<div class="kpi-card"><div class="k-lbl">Index Size</div><div class="k-val">${esc(fmtBytes(health.index_size_bytes || 0))}</div><div class="k-sub">index.sqlite (FTS5)</div></div>` +
+          `<div class="kpi-card"><div class="k-lbl">Reclaimable Caches</div><div class="k-val" style="color:${caches.safe_bytes > 0 ? "var(--warn)" : "var(--ok)"}">${esc(fmtBytes(caches.total_bytes || 0))}</div><div class="k-sub">${caches.count || 0} non-session item(s)</div></div>` +
+        `</div>` +
+        `<div class="cfg-sec" style="margin-bottom:12px">` +
+          `<div class="cfg-sec-head"><span>FTS5 Index Compaction</span><span class="mono" style="font-size:11px;font-weight:400;text-transform:none">${esc(health.index_path || "")}</span></div>` +
+          `<div style="font-size:12px;color:var(--dim);line-height:1.5">Deleting or pruning sessions removes rows from <code>sessions</code>/<code>messages</code>, while contentless FTS5 leaves orphan postings until rebuilt. Compacting rebuilds and runs <code>VACUUM</code> to shrink disk usage.</div>` +
+          `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">` +
+            `<button type="button" class="btn primary" id="btnCompactIndex">Compact &amp; Rebuild Index</button>` +
+            `<button type="button" class="btn" id="btnOpenSettingsFromMaint">Archive Settings</button>` +
+          `</div>` +
+        `</div>` +
+        `<div class="cfg-sec">` +
+          `<div class="cfg-sec-head"><span>Archive Mounts</span><span class="mono" style="font-size:11px;font-weight:400;text-transform:none">${esc(archives.archive_dir || "")}</span></div>` +
+          `${mounts.length ? `<div style="overflow-x:auto"><table class="telem-table" style="border-top:0"><thead><tr><th>Status</th><th>Label</th><th>Type</th><th>Sessions</th><th>Path</th></tr></thead><tbody>` +
+            mounts.map((m) => `<tr><td><span class="mnt-status ${m.online ? "online" : "offline"}">${m.online ? "ONLINE" : "OFFLINE"}</span></td><td style="font-family:var(--sans);font-weight:600">${esc(m.label || m.mount_id)}</td><td>${m.removable ? "Removable" : (m.primary ? "Primary" : "Fixed")}</td><td>${Number(m.sessions || 0).toLocaleString()}</td><td style="text-align:left;max-width:260px;overflow:hidden;text-overflow:ellipsis" title="${esc(m.root_path || "")}">${esc(m.root_path || "")}</td></tr>`).join("") +
+            `</tbody></table></div>` : `<div style="font-size:12px;color:var(--dim2)">No archive mounts configured yet.</div>`}` +
+        `</div>`;
+    } else if (activeTab === "caches") {
+      const cItems = caches.items || [];
+      paneHtml =
+        `<div class="cfg-sec" style="margin-bottom:12px">` +
+          `<div class="cfg-sec-head"><span>Non-Session Caches &amp; Upgrade Backups (${cItems.length})</span><span class="mono" style="color:var(--warn)">${esc(fmtBytes(caches.total_bytes || 0))}</span></div>` +
+          `${cItems.length ? (
+            `<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px" id="cacheListBox">` +
+              cItems.map((c) =>
+                `<label class="art-row" style="cursor:pointer">` +
+                  `<input type="checkbox" class="sel-chk" data-cache-id="${esc(c.id)}"${c.safe_now ? " checked" : " disabled"}>` +
+                  `<div class="art-info">` +
+                    `<div class="art-name">${esc(c.id)} <span class="agent-tag" style="--ag-c:${agentColor(c.agent)};margin-left:4px">${esc(c.agent)}</span></div>` +
+                    `<div class="art-sub"><span>${esc(fmtBytes(c.bytes || 0))}</span><span>${esc(c.description || "")}</span>${!c.safe_now ? `<span style="color:var(--err)">Locked: ${esc(c.unsafe_reason || "in use")}</span>` : ""}</div>` +
+                  `</div>` +
+                `</label>`
+              ).join("") +
+            `</div>` +
+            `<div style="display:flex;align-items:center;justify-content:flex-end;gap:8px">` +
+              `<button type="button" class="btn danger-solid" id="btnCleanCaches">Clean Selected Caches</button>` +
+            `</div>`
+          ) : `<div style="font-size:12px;color:var(--ok)">No reclaimable non-session caches detected.</div>`}` +
+        `</div>` +
+        `<div class="cfg-sec">` +
+          `<div class="cfg-sec-head"><span>Archive Deduplication (.sdx)</span><span class="mono">${dedup.scanned_bundles || 0} scanned</span></div>` +
+          `<div class="archive-kv" style="margin-bottom:8px">` +
+            `<div class="archive-kv-k">Exact Duplicates</div><div class="archive-kv-v">${(dedup.exact_duplicates || []).length}</div>` +
+            `<div class="archive-kv-k">Prefix Superseded</div><div class="archive-kv-v">${(dedup.prefix_superseded || []).length}</div>` +
+            `<div class="archive-kv-k">Diverged (Kept)</div><div class="archive-kv-v">${(dedup.diverged_groups || []).length}</div>` +
+            `<div class="archive-kv-k">Reclaimable</div><div class="archive-kv-v" style="color:${dedupBytes > 0 ? "var(--warn)" : "var(--ok)"}">${esc(fmtBytes(dedupBytes))}</div>` +
+          `</div>` +
+          `<div style="display:flex;align-items:center;justify-content:flex-end;gap:8px">` +
+            `<button type="button" class="btn ${dedupCands > 0 ? "warn-soft" : ""}" id="btnApplyDedup"${dedupCands === 0 ? " disabled" : ""}>Remove ${dedupCands} Duplicate Bundle(s)</button>` +
+          `</div>` +
+        `</div>`;
+    } else {
+      const evItems = ledger.items || [];
+      const evCounts = ledger.by_event || {};
+      const evTypes = Object.keys(evCounts).sort();
+      paneHtml =
+        `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px">` +
+          `<select id="ledgerEventFilter" style="height:28px;padding:0 8px;border-radius:6px;border:1px solid var(--line2);background:var(--bg);font-size:12px">` +
+            `<option value="">All event types (${ledger.total || 0})</option>` +
+            evTypes.map((et) => `<option value="${esc(et)}">${esc(et)} (${evCounts[et]})</option>`).join("") +
+          `</select>` +
+          `<span style="font-size:11px;color:var(--dim2);margin-left:auto">Append-only audit trail from <code>ledger.jsonl</code></span>` +
+        `</div>` +
+        `<div id="ledgerTableSlot">${renderLedgerTable(evItems)}</div>`;
+    }
+
+    openModal("Storage & Session Maintenance", tabsHtml + paneHtml, { wide: true });
+
+    const tabs = $("maintTabs");
+    if (tabs) {
+      tabs.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-mtab]");
+        if (b) renderMaintenanceModal(b.dataset.mtab, ctx);
+      });
+    }
+
+    const compactBtn = $("btnCompactIndex");
+    if (compactBtn) {
+      compactBtn.addEventListener("click", async () => {
+        compactBtn.disabled = true;
+        compactBtn.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px"></span> Compacting...`;
+        try {
+          const res = await apiJson("./api/maintenance/compact-index", { method: "POST" });
+          await bootstrap();
+          const msg = `Index compacted: ${fmtBytes(res.size_before)} -> ${fmtBytes(res.size_after)} (${fmtBytes(res.reclaimed_bytes)} reclaimed in ${res.duration_s}s).`;
+          toast(msg, "ok");
+          const freshHealth = await apiJson("./api/health");
+          ctx.health = freshHealth;
+          renderMaintenanceModal("overview", ctx, { kind: "ok", text: msg });
+        } catch (err) {
+          compactBtn.disabled = false;
+          compactBtn.textContent = "Compact & Rebuild Index";
+          const n = $("maintNotice");
+          if (n) n.innerHTML = `<div class="cfg-banner err" style="margin-bottom:12px">${esc(archiveErrorMessage(err))}</div>`;
+        }
+      });
+    }
+
+    const setBtn = $("btnOpenSettingsFromMaint");
+    if (setBtn) setBtn.addEventListener("click", () => showSettingsModal());
+
+    const cleanBtn = $("btnCleanCaches");
+    if (cleanBtn) {
+      cleanBtn.addEventListener("click", async () => {
+        const ids = Array.from(document.querySelectorAll("#cacheListBox input[data-cache-id]:checked")).map((el) => el.dataset.cacheId);
+        if (!ids.length) { toast("Select at least one cache item", "err"); return; }
+        cleanBtn.disabled = true;
+        cleanBtn.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px"></span> Cleaning...`;
+        try {
+          const res = await apiJson("./api/maintenance/caches/clean", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ids, dry_run: false }),
+          });
+          const msg = `Cleaned ${res.cleaned_count} cache item(s), reclaimed ${fmtBytes(res.reclaimed_bytes || 0)}.`;
+          toast(msg, "ok");
+          ctx.caches = await apiJson("./api/maintenance/caches");
+          renderMaintenanceModal("caches", ctx, { kind: "ok", text: msg });
+        } catch (err) {
+          cleanBtn.disabled = false;
+          cleanBtn.textContent = "Clean Selected Caches";
+          const n = $("maintNotice");
+          if (n) n.innerHTML = `<div class="cfg-banner err" style="margin-bottom:12px">${esc(archiveErrorMessage(err))}</div>`;
+        }
+      });
+    }
+
+    const dedupBtn = $("btnApplyDedup");
+    if (dedupBtn) {
+      dedupBtn.addEventListener("click", async () => {
+        dedupBtn.disabled = true;
+        dedupBtn.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px"></span> Deduplicating...`;
+        try {
+          const res = await apiJson("./api/maintenance/dedup", { method: "POST" });
+          const msg = `Removed ${res.removed_count} duplicate archive bundle(s), reclaimed ${fmtBytes(res.reclaimed_bytes || 0)}.`;
+          toast(msg, "ok");
+          ctx.dedup = await apiJson("./api/maintenance/dedup");
+          ctx.ledger = await apiJson("./api/maintenance/ledger?limit=80");
+          await bootstrap();
+          renderMaintenanceModal("caches", ctx, { kind: "ok", text: msg });
+        } catch (err) {
+          dedupBtn.disabled = false;
+          const n = $("maintNotice");
+          if (n) n.innerHTML = `<div class="cfg-banner err" style="margin-bottom:12px">${esc(archiveErrorMessage(err))}</div>`;
+        }
+      });
+    }
+
+    const evFilter = $("ledgerEventFilter");
+    if (evFilter) {
+      evFilter.addEventListener("change", async () => {
+        const evVal = evFilter.value;
+        try {
+          const fresh = await apiJson("./api/maintenance/ledger" + qs({ limit: 80, event: evVal || undefined }));
+          const slot = $("ledgerTableSlot");
+          if (slot) slot.innerHTML = renderLedgerTable(fresh.items || []);
+        } catch {}
+      });
+    }
+  }
+
+  function renderLedgerTable(items) {
+    if (!items.length) {
+      return `<div style="padding:18px;text-align:center;color:var(--dim2);font-size:12px">No lifecycle events recorded yet.</div>`;
+    }
+    return `<div style="overflow-x:auto;max-height:46vh"><table class="telem-table">` +
+      `<thead><tr><th>Time</th><th>Event</th><th>Agent</th><th>Root Session</th><th>Size</th><th>Details</th></tr></thead><tbody>` +
+      items.map((ev) => {
+        const et = String(ev.event || "unknown");
+        const cls = (et === "session_deleted" || et === "bundle_deleted") ? "ev-del"
+          : ((et === "source_purged" || et === "moved_off_host" || et === "dedup_removed") ? "ev-warn" : "ev-ok");
+        const sz = ev.bundle_bytes || ev.bytes || 0;
+        const det = [ev.scope ? `scope=${ev.scope}` : "", ev.dest_label ? `dest=${ev.dest_label}` : "", ev.relpath || "", ev.reason || ""]
+          .filter(Boolean).join(" · ");
+        return `<tr>` +
+          `<td>${esc(fmtTimestamp(ev.ts))}</td>` +
+          `<td><span class="ev-badge ${cls}">${esc(et)}</span></td>` +
+          `<td>${esc(ev.agent || "-")}</td>` +
+          `<td style="max-width:170px;overflow:hidden;text-overflow:ellipsis" title="${esc(ev.root_session_id || ev.batch_id || "")}">${esc(ev.root_session_id || ev.batch_id || "-")}</td>` +
+          `<td>${sz ? esc(fmtBytes(sz)) : "-"}</td>` +
+          `<td style="text-align:left;max-width:240px;overflow:hidden;text-overflow:ellipsis" title="${esc(det)}">${esc(det || "-")}</td>` +
+        `</tr>`;
+      }).join("") +
+      `</tbody></table></div>`;
   }
 
   // ---- Archived Session Artifacts / Media Drawer ----
@@ -2889,13 +3929,15 @@ button { cursor: pointer; }
 
   function renderSessionRow(s, showCwd) {
     const active = S.session && S.session.agent === s.agent && S.session.session_id === s.session_id;
+    const isSel = S.selectedSessions.has(selKey(s.agent, s.session_id));
     const title = s.title || s.session_id;
     const u = s.usage || {};
     const tokBit = u.has_usage && u.total_tokens ? `<span class="mono">${fmtTok(u.total_tokens)}t</span>` : "";
     const missBit = u.large_cache_misses > 0 ? `<span class="u-chip miss-badge" style="padding:0 4px;font-size:9px" title="${u.large_cache_misses} large cache miss(es)">&#9888;${u.large_cache_misses}</span>` : "";
     return (
-      `<button class="s-row${active ? " active" : ""}" data-open-agent="${esc(s.agent)}" data-open-sid="${esc(s.session_id)}" title="${esc(title)}">` +
+      `<button class="s-row${active ? " active" : ""}${isSel ? " selected" : ""}" data-open-agent="${esc(s.agent)}" data-open-sid="${esc(s.session_id)}" data-sess-storage="${esc(s.storage || "live")}" title="${esc(title)}">` +
         `<div class="s-row-top">` +
+          `${S.selectMode ? `<input type="checkbox" class="sel-chk" data-sel-chk="1"${isSel ? " checked" : ""} tabindex="-1">` : ""}` +
           `<span class="agent-tag" style="--ag-c:${agentColor(s.agent)}">${esc(s.agent)}</span>` +
           `<span class="s-row-title">${esc(title)}</span>` +
           `${renderArchiveBadges(s)}` +
@@ -3150,7 +4192,9 @@ button { cursor: pointer; }
     const total = data.total || 0;
     const label = S.q ? `Results for "<strong>${esc(S.q)}</strong>"` : "Filtered Results";
     let html = `<div class="results-wrap">`;
-    html += `<div class="results-head"><h2>${label} &mdash; <strong>${total.toLocaleString()}</strong> ${mode === "messages" ? "messages" : "sessions"}</h2></div>`;
+    html += `<div class="results-head"><h2>${label} &mdash; <strong>${total.toLocaleString()}</strong> ${mode === "messages" ? "messages" : "sessions"}</h2>` +
+      `${mode === "sessions" && items.length ? `<button class="btn${S.selectMode ? " on" : ""}" id="btnSearchSelect" style="height:28px;font-size:11.5px">${S.selectMode ? "Exit Select" : "Batch Select"}</button>` : ""}` +
+      `</div>`;
 
     if (!items.length) {
       html += `<div class="center-msg"><h2>No matches</h2><p>Try broadening your query or resetting filters.</p></div>`;
@@ -3158,8 +4202,10 @@ button { cursor: pointer; }
       for (const s of items) {
         const title = s.title || s.session_id;
         const models = (s.models || []).slice(0, 3).join(", ");
-        html += `<div class="res-card" data-open-agent="${esc(s.agent)}" data-open-sid="${esc(s.session_id)}" data-jump-msg="${esc(s.best_message_id || "")}" data-from-search="1">` +
+        const isSel = S.selectedSessions.has(selKey(s.agent, s.session_id));
+        html += `<div class="res-card${isSel ? " selected" : ""}" data-open-agent="${esc(s.agent)}" data-open-sid="${esc(s.session_id)}" data-sess-storage="${esc(s.storage || "live")}" data-sess-title="${esc(title)}" data-jump-msg="${esc(s.best_message_id || "")}" data-from-search="1">` +
           `<div class="res-top">` +
+            `${S.selectMode ? `<input type="checkbox" class="sel-chk" data-sel-chk="1"${isSel ? " checked" : ""}>` : ""}` +
             `<span class="agent-tag" style="--ag-c:${agentColor(s.agent)}">${esc(s.agent)}</span>` +
             `<span class="res-title">${esc(title)}</span>` +
             `${renderArchiveBadges(s)}` +
@@ -3459,8 +4505,11 @@ button { cursor: pointer; }
         `<button class="btn" id="btnCopySid" style="height:26px;font-size:11.5px">Copy ID</button>` +
         `<button class="btn" id="btnCopyCli" style="height:26px;font-size:11.5px" title="${esc(primaryCli)}">Copy ${primaryCliLbl} CLI</button>` +
         `${!isArchived ? `<button class="btn warn-soft" id="btnArchiveSession" style="height:26px;font-size:11.5px" title="Archive this session tree into .sdx (optionally purge live source)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>Archive</button>` : ""}` +
-        `${isArchived ? `<button class="btn" id="btnCopyRestoreCli" style="height:26px;font-size:11.5px" title="${esc(restoreCli)}">Copy Restore CLI</button>` : ""}` +
         `${isArchived && isArchiveOnline ? `<button class="btn primary" id="btnOpenArtifacts" style="height:26px;font-size:11.5px" title="Browse archived raw artifacts, media &amp; sidecars"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>Artifacts</button>` : ""}` +
+        `${isArchived && isArchiveOnline ? `<button class="btn ok-soft" id="btnVerifyArchive" style="height:26px;font-size:11.5px" title="Deep-verify SHA-256 &amp; Zstd integrity of this .sdx bundle">Verify</button>` : ""}` +
+        `${isArchived && isArchiveOnline ? `<button class="btn" id="btnRestoreSession" style="height:26px;font-size:11.5px" title="Restore this archived session tree back into native ${esc(data.agent)} storage">Restore</button>` : ""}` +
+        `${isArchived && !isArchiveOnline ? `<button class="btn" id="btnCopyRestoreCli" style="height:26px;font-size:11.5px" title="${esc(restoreCli)}">Copy Restore CLI</button>` : ""}` +
+        `${(!isArchived || isArchiveOnline) ? `<button class="btn danger-outline" id="btnDeleteSession" style="height:26px;font-size:11.5px;margin-left:auto" title="PERMANENTLY delete this session tree from disk (irreversible)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>Delete</button>` : ""}` +
       `</div>` +
       `${renderSessionTelemetry(stats)}` +
     `</div>`;
@@ -3761,7 +4810,34 @@ button { cursor: pointer; }
     $("btnSidebar").addEventListener("click", () => $("sidebar").classList.toggle("collapsed"));
     $("btnHome").addEventListener("click", () => loadInsights());
     $("btnInsights").addEventListener("click", () => loadInsights());
+    $("btnStorage").addEventListener("click", () => openMaintenanceModal("overview"));
     $("btnSettings").addEventListener("click", () => showSettingsModal());
+    const sbSelBtn = $("btnSbSelect");
+    if (sbSelBtn) sbSelBtn.addEventListener("click", () => setSelectMode(!S.selectMode));
+
+    // Batch bar delegated clicks
+    $("batchBar").addEventListener("click", (e) => {
+      const id = e.target.id;
+      if (id === "btnBatchSelectVisible") {
+        for (const s of visibleSelectableSessions()) {
+          S.selectedSessions.set(selKey(s.agent, s.session_id), s);
+        }
+        renderBatchBar();
+        renderSidebar();
+        if (S.view === "search" && S.lastSearchData) renderSearchResults(S.lastSearchData.mode, S.lastSearchData.data);
+      } else if (id === "btnBatchClear") {
+        S.selectedSessions.clear();
+        renderBatchBar();
+        renderSidebar();
+        if (S.view === "search" && S.lastSearchData) renderSearchResults(S.lastSearchData.mode, S.lastSearchData.data);
+      } else if (id === "btnBatchDone") {
+        setSelectMode(false);
+      } else if (id === "btnBatchArchive") {
+        openBatchArchiveModal();
+      } else if (id === "btnBatchDelete") {
+        openBatchDeleteModal();
+      }
+    });
     $("btnHelp").addEventListener("click", () => showHelpModal());
     $("btnTheme").addEventListener("click", () => {
       const cur = document.body.getAttribute("data-theme");
@@ -3936,6 +5012,14 @@ button { cursor: pointer; }
       }
       const row = e.target.closest("[data-open-sid]");
       if (row) {
+        if (S.selectMode || e.target.matches("[data-sel-chk]")) {
+          e.preventDefault();
+          toggleSessionSelection(row.dataset.openAgent, row.dataset.openSid, {
+            title: row.getAttribute("title") || row.dataset.openSid,
+            storage: row.dataset.sessStorage || "live",
+          });
+          return;
+        }
         await openSession(row.dataset.openAgent, row.dataset.openSid, { fromSearch: false });
         return;
       }
@@ -4031,9 +5115,22 @@ button { cursor: pointer; }
         return;
       }
 
+      // Batch Select toggle in Search Results
+      if (el.id === "btnSearchSelect") {
+        setSelectMode(!S.selectMode);
+        return;
+      }
+
       // Search result / open session
       const card = el.closest("[data-open-sid]");
       if (card) {
+        if ((S.selectMode && card.classList.contains("res-card")) || el.matches("[data-sel-chk]")) {
+          toggleSessionSelection(card.dataset.openAgent, card.dataset.openSid, {
+            title: card.dataset.sessTitle || card.dataset.openSid,
+            storage: card.dataset.sessStorage || "live",
+          });
+          return;
+        }
         await openSession(card.dataset.openAgent, card.dataset.openSid, {
           jumpMsgId: card.dataset.jumpMsg || null,
           fromSearch: card.dataset.fromSearch === "1",
@@ -4130,6 +5227,18 @@ button { cursor: pointer; }
       }
       if (el.closest("#btnArchiveSession") && S.session) {
         await openArchiveSessionModal(S.session.agent, S.session.session_id);
+        return;
+      }
+      if (el.closest("#btnDeleteSession") && S.session) {
+        await openDeleteSessionModal(S.session.agent, S.session.session_id);
+        return;
+      }
+      if (el.closest("#btnVerifyArchive") && S.session) {
+        await verifyArchivedSession(S.session.agent, S.session.session_id, el.closest("#btnVerifyArchive"));
+        return;
+      }
+      if (el.closest("#btnRestoreSession") && S.session) {
+        await openRestoreSessionModal(S.session.agent, S.session.session_id);
         return;
       }
       if (el.closest("#btnOpenArtifacts") && S.session) {

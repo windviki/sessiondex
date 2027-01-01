@@ -227,12 +227,18 @@ sessiondex archive receive --manifest batch.manifest.json --source ~/Downloads/s
 # Back on the cloud host: unlink receipt-verified .sdx files, leave ledger relocation stubs & compact index.sqlite
 sessiondex archive purge-cloud --receipt batch.receipt.json --compact-index
 
-# 4. Multi-mount cold drives, search, cache cleanup & on-demand native restore
+# 4. Multi-mount cold drives, search, cache cleanup, ledger & on-demand native restore
 sessiondex archive mounts add cold_hdd /Volumes/ColdDrive/sessiondex-archive --removable
 sessiondex archive mounts list
 sessiondex search "ch011" --storage archived
 sessiondex archive restore zcode <session_id>
+sessiondex archive ledger --limit 30             # inspect archive/purge/delete/restore audit trail
 sessiondex archive clean-caches --apply          # explicit cleanup of non-session caches reported in `plan`
+
+# 5. Permanent session deletion (irreversible; red warning + blast-radius preview)
+sessiondex delete <id-or-prefix> --dry-run       # preview live + archive blast radius safely
+sessiondex delete claude <id-or-prefix>          # interactive red confirmation prompt
+sessiondex delete --agent claude --older-than 60d --scope live --yes
 ```
 
 Safe defaults (`[archive]` in `config.toml`): `include_antigravity_db = false`,
@@ -247,27 +253,33 @@ during archiving. See the full specification and benchmark study in
   by `sessiondex web` or `sessiondex serve` (opt-out via `[web] enabled = false`
   in `config.toml`, `SESSIONDEX_WEB=0`, or `--no-web`). Supports all 8 agents,
   workspace grouping, `All`/`Live`/`Archived` storage filtering, `ARCHIVED` &
-  `OFFLINE` badges, one-click single-session **Archive** (with tree preview &
-  optional verified source-purge confirmation modal), archived raw
-  artifacts/media preview drawer, graceful offline (503) & relocated (410)
-  notices, combinable filters, jump-to-match highlighting, turn outline, edit
-  diffs, raw record inspection, insights heatmap/keyword cloud, Settings modal
-  (`,`) with live Archive Mounts table, and direct export.
+  `OFFLINE` badges, full session lifecycle controls (one-click **Archive** with
+  tree preview & optional verified source-purge, prominent red **Delete** with
+  irreversible warning, dual-resident scope choice & mandatory confirmation
+  checkbox, interactive archived **Verify** & **Restore**, multi-select **Batch
+  Archive / Delete**, and **Storage & Maintenance** center for FTS5 index
+  compaction, non-session cache cleanup, archive dedup & audit ledger),
+  archived raw artifacts/media preview drawer, graceful offline (503) &
+  relocated (410) notices, combinable filters, jump-to-match highlighting, turn
+  outline, edit diffs, raw record inspection, insights heatmap/keyword cloud,
+  Settings modal (`,`) with live Archive Mounts table, and direct export.
 - **CLI** — `scan` (`--archive-only`) / `search` / `sessions` / `stats` /
-  `models` / `show` / `export` / `status` / `agents` / `tools` (with `--storage`) /
+  `models` / `show` / `export` / `delete` (`--dry-run`, `--scope all|live|archive`,
+  `--older-than`, `--yes`, `--compact-index`, prominent red warning) /
+  `status` / `agents` / `tools` (with `--storage`) /
   `archive` (`status`/`plan`/`run`/`verify`/`purge-source`/`pack-transfer`/
-  `export-batch`/`receive`/`purge-cloud`/`dedup`/`restore`/`mounts`/`clean-caches`) /
+  `export-batch`/`receive`/`purge-cloud`/`dedup`/`restore`/`mounts`/`clean-caches`/`ledger`) /
   `serve` (`--detach`, `--web/--no-web`) / `web` / `stop` /
   `service` (`status`/`ensure`/`start`/`stop`/`restart`/`install`/`uninstall`/`enable`/`disable`/`sync`) /
   `config` (`--list`, `--show-origin`, `<key>`, `<key> <value>`, `--unset`, `--init`, `--raw`, `--path`, `--json`) / `mcp`
-  (all list/search commands take `--json`; `show`/`export`/`stats` accept unambiguous
+  (all list/search commands take `--json`; `show`/`export`/`stats`/`delete` accept unambiguous
   session-id prefixes and `auto` agent resolution; `sessions`/`models`/`stats`/`export`
   include token, fresh-input, cache-hit, large-cache-miss, subagent-breakdown, and native-cost telemetry).
 - **REST API** — FastAPI on `127.0.0.1:8765` (bind/token configurable), live
   OpenAPI docs at `/docs`. Endpoints: `/api/search`, `/api/sessions`,
-  `/api/archives`, `/api/sessions/{agent}/{id}/stats`,
-  `/api/sessions/{agent}/{id}/messages`, `/api/sessions/{agent}/{id}/outline`,
-  `/api/sessions/{agent}/{id}/export`, `/api/sessions/{agent}/{id}/artifacts`,
+  `/api/archives`, `/api/sessions/{agent}/{id}/{stats,messages,outline,export,artifacts,archive-plan,archive,delete-plan,delete,verify,restore-plan,restore}`
+  (plus `DELETE /api/sessions/{agent}/{id}`), `/api/sessions/batch/{archive-plan,archive,delete-plan,delete}`,
+  `/api/maintenance/{caches,caches/clean,dedup,ledger,compact-index}`,
   `/api/workspaces`, `/api/insights`, `/api/agents`, `/api/tools`, `/api/models`,
   `/api/config` (`GET`/`PUT`), `/api/service/sync`, `/api/scan`, `/api/health`,
   `/api/messages/read` (with `?storage=all|live|archived` and HTTP `503` offline /

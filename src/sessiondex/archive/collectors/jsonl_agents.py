@@ -323,7 +323,24 @@ class ClaudeArchiver(AgentArchiver):
                 out[sid] = pid
         return out
 
+    def discover_trees_for(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        session_ids: set[str] | None = None,
+    ) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=session_ids)
+
     def discover_trees(self, cfg: Config, options: ArchiveOptions) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=None)
+
+    def _discover_trees_impl(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        *,
+        session_ids: set[str] | None,
+    ) -> list[ArchivePlanItem]:
         root = self._root(cfg)
         if root is None:
             return []
@@ -355,10 +372,17 @@ class ClaudeArchiver(AgentArchiver):
                     sid = entry.stem
                     if sid in _CLAUDE_PROTECTED_NAMES:
                         continue
+                    if session_ids is not None and sid not in session_ids:
+                        continue
                     slot = _slot(sid)
                     slot["main_files"].append(entry)
                     slot["project_dirs"].add(proj_dir)
                 elif entry.is_dir() and not entry.is_symlink():
+                    sid = entry.name
+                    if sid in _CLAUDE_PROTECTED_NAMES:
+                        continue
+                    if session_ids is not None and sid not in session_ids:
+                        continue
                     # Check if this directory has subagents/, tool-results/, or session-memory/
                     sub_dir = entry / "subagents"
                     has_session_content = (
@@ -367,9 +391,6 @@ class ClaudeArchiver(AgentArchiver):
                         or (entry / "session-memory").is_dir()
                     )
                     if not has_session_content:
-                        continue
-                    sid = entry.name
-                    if sid in _CLAUDE_PROTECTED_NAMES:
                         continue
                     slot = _slot(sid)
                     slot["session_dirs"].add(entry)
@@ -773,7 +794,24 @@ class QoderArchiver(AgentArchiver):
         p = cfg.provider_path("qoder")
         return p if p is not None and p.is_dir() else None
 
+    def discover_trees_for(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        session_ids: set[str] | None = None,
+    ) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=session_ids)
+
     def discover_trees(self, cfg: Config, options: ArchiveOptions) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=None)
+
+    def _discover_trees_impl(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        *,
+        session_ids: set[str] | None,
+    ) -> list[ArchivePlanItem]:
         root = self._root(cfg)
         if root is None:
             return []
@@ -800,10 +838,15 @@ class QoderArchiver(AgentArchiver):
             for entry in sorted(proj_dir.iterdir()):
                 if entry.is_file() and entry.suffix == ".jsonl":
                     sid = entry.stem
+                    if session_ids is not None and sid not in session_ids:
+                        continue
                     slot = _slot(sid)
                     slot["main_files"].append(entry)
                     slot["project_dirs"].add(proj_dir)
                 elif entry.is_dir() and not entry.is_symlink():
+                    sid = entry.name
+                    if session_ids is not None and sid not in session_ids:
+                        continue
                     has_qoder = (
                         (entry / "subagents").is_dir()
                         or (entry / "state.json").is_file()
@@ -811,7 +854,6 @@ class QoderArchiver(AgentArchiver):
                     )
                     if not has_qoder:
                         continue
-                    sid = entry.name
                     slot = _slot(sid)
                     slot["session_dirs"].add(entry)
                     slot["project_dirs"].add(proj_dir)
@@ -1310,7 +1352,24 @@ class KimiArchiver(AgentArchiver):
                 out.append(cand)
         return out
 
+    def discover_trees_for(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        session_ids: set[str] | None = None,
+    ) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=session_ids)
+
     def discover_trees(self, cfg: Config, options: ArchiveOptions) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=None)
+
+    def _discover_trees_impl(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        *,
+        session_ids: set[str] | None,
+    ) -> list[ArchivePlanItem]:
         root = self._root(cfg)
         if root is None:
             return []
@@ -1322,15 +1381,17 @@ class KimiArchiver(AgentArchiver):
         for state_file in sorted(sessions_root.glob("*/*/state.json")):
             if not state_file.is_file():
                 continue
+            session_dir = state_file.parent
             try:
                 data = orjson.loads(state_file.read_bytes().removeprefix(b"\xef\xbb\xbf"))
             except (OSError, orjson.JSONDecodeError):
                 continue
             if not isinstance(data, dict):
                 continue
-            session_dir = state_file.parent
             wd_key = session_dir.parent.name
             sid = str(data.get("id") or session_dir.name)
+            if session_ids is not None and sid not in session_ids and session_dir.name not in session_ids:
+                continue
             title = str(data.get("title") or "")
             cwd = str(data.get("cwd") or data.get("workDir") or "")
             first_ts = parse_iso_ms(data.get("createdAt"))
@@ -2182,7 +2243,24 @@ class DshArchiver(AgentArchiver):
     def _bare_uuid(self, session_id: str) -> str:
         return session_id.removeprefix("session-")
 
+    def discover_trees_for(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        session_ids: set[str] | None = None,
+    ) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=session_ids)
+
     def discover_trees(self, cfg: Config, options: ArchiveOptions) -> list[ArchivePlanItem]:
+        return self._discover_trees_impl(cfg, options, session_ids=None)
+
+    def _discover_trees_impl(
+        self,
+        cfg: Config,
+        options: ArchiveOptions,
+        *,
+        session_ids: set[str] | None,
+    ) -> list[ArchivePlanItem]:
         root = self._root(cfg)
         if root is None:
             return []
@@ -2288,6 +2366,16 @@ class DshArchiver(AgentArchiver):
                 for ch in sorted(children.get(cur, [])):
                     if ch not in seen_local:
                         queue.append(ch)
+
+            if session_ids is not None:
+                matched_any = any(
+                    k in session_ids
+                    or nodes[k]["hdr_id"] in session_ids
+                    or nodes[k]["bare_id"] in session_ids
+                    for k in order
+                )
+                if not matched_any:
+                    return
 
             rinfo = nodes[root_key]
             orphan_sub = bool(rinfo["is_sub"] and rinfo["parent_raw"])

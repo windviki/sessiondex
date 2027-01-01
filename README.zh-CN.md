@@ -211,12 +211,18 @@ sessiondex archive receive --manifest batch.manifest.json --source ~/Downloads/s
 # 回执传回云端后安全释放空间：核对回执 -> 删 .sdx -> 保留 ledger 搬迁存根 -> 压实 index.sqlite
 sessiondex archive purge-cloud --receipt batch.receipt.json --compact-index
 
-# 4. 多挂载点冷盘管理、归档检索、独立缓存清理与按需原生还原
+# 4. 多挂载点冷盘管理、归档检索、审计台账、独立缓存清理与按需原生还原
 sessiondex archive mounts add cold_hdd /Volumes/ColdDrive/sessiondex-archive --removable
 sessiondex archive mounts list
 sessiondex search "ch011" --storage archived
 sessiondex archive restore zcode <session_id>
+sessiondex archive ledger --limit 30             # 查看归档/删源/删除/还原审计台账
 sessiondex archive clean-caches --apply          # 显式清理 `plan` 提示的非会话大缓存
+
+# 5. 永久删除会话（不可逆；醒目红色风险警告 + 影响范围预览）
+sessiondex delete <id或前缀> --dry-run            # 先只读预览影响范围（活会话树 + .sdx 归档）
+sessiondex delete claude <id或前缀>               # 显式红色高危确认提示
+sessiondex delete --agent claude --older-than 60d --scope live --yes
 ```
 
 安全默认策略（`config.toml` `[archive]` 段）：`include_antigravity_db = false`、
@@ -230,24 +236,30 @@ sessiondex archive clean-caches --apply          # 显式清理 `plan` 提示的
 - **Web 检索页** —— `sessiondex web` / `sessiondex serve` 在 `http://127.0.0.1:8765/`
   托管内置单页应用（可在 `config.toml` 设置 `[web] enabled = false`、环境变量
   `SESSIONDEX_WEB=0` 或 `--no-web` 关闭）。覆盖全部 8 个 agent，支持项目分组、
-  `All`/`Live`/`Archived` 存储层级筛选、`ARCHIVED`/`OFFLINE` 徽标、活会话页一键
-  **Archive** 快捷归档（含会话树预览、活跃锁检测与可选“验签后删源”二次确认弹窗）、
+  `All`/`Live`/`Archived` 存储层级筛选、`ARCHIVED`/`OFFLINE` 徽标、完整会话生命周期管理
+  （一键 **Archive** 快捷归档与可选验签删源、醒目红色 **Delete** 永久删除弹窗含影响范围/
+  双副本范围选择/强制勾选确认与“改为归档”防误删入口、归档会话一键 **Verify** 验签与
+  **Restore** 还原、搜索列表与侧栏多选 **Batch 批量归档/删除**，以及顶栏 **Storage** 存储维护中心
+  用于 FTS5 索引压实、非会话缓存清理、归档去重与审计台账查看）、
   归档产物与媒体预览抽屉、离线挂载（503）与搬迁存根（410）友好提示、多条件检索、
   命中跳转高亮、轮次大纲、Edit Diff、会话/子 agent 级 Token/缓存命中/Fresh/大额缓存失效/
   原生费用统计、活跃热力图与高频词云、可视化设置弹窗（`,`，含实时 Archive Mounts 在线状态表）、一键导出。
 - **CLI** —— `scan`（支持 `--prune`、`--archive-only` 与单 agent `--full --agent X`）/ `search` /
   `sessions`（支持 `--storage` 与 `--order tokens|misses|cost`）/ `stats`（会话级与子 agent 级 Token/缓存/失效/费用明细）/
-  `models` / `show` / `export`（Markdown/Text/Outline/HTML/JSON 均含元信息统计）/ `status` / `agents` / `tools` /
-  `archive`（`status`/`plan`/`run`/`verify`/`purge-source`/`pack-transfer`/`export-batch`/`receive`/`purge-cloud`/`dedup`/`restore`/`mounts`/`clean-caches`）/
+  `models` / `show` / `export`（Markdown/Text/Outline/HTML/JSON 均含元信息统计）/
+  `delete`（醒目红色高危确认、`--dry-run`、`--scope all|live|archive`、`--older-than`、`--yes`、`--compact-index`）/
+  `status` / `agents` / `tools` /
+  `archive`（`status`/`plan`/`run`/`verify`/`purge-source`/`pack-transfer`/`export-batch`/`receive`/`purge-cloud`/`dedup`/`restore`/`mounts`/`clean-caches`/`ledger`）/
   `serve`（支持 `--detach`、`--web/--no-web`）/ `web` / `stop` /
   `service`（`status`/`ensure`/`start`/`stop`/`restart`/`install`/`uninstall`/`enable`/`disable`/`sync`）/
   `config`（`--list`、`--show-origin`、`<key>`、`<key> <value>`、`--unset`、`--init`、`--raw`、`--path`、`--json`）/ `mcp`
-  （列表/检索命令均支持 `--json`；`show`/`export`/`stats` 支持会话 ID 前缀自动解析与 `auto` 跨 agent 解析）。
+  （列表/检索命令均支持 `--json`；`show`/`export`/`stats`/`delete` 支持会话 ID 前缀自动解析与 `auto` 跨 agent 解析）。
 - **REST API** —— FastAPI，默认 `127.0.0.1:8765`（绑定地址与 token 可配），
   `/docs` 有交互式文档。端点含 `/api/archives`、`/api/workspaces`、`/api/insights`、
   `/api/config`（`GET`/`PUT`）、`/api/service/sync`、
-  `/api/sessions/{agent}/{id}/stats`、`/api/sessions/{agent}/{id}/outline`、
-  `/api/sessions/{agent}/{id}/export`、`/api/sessions/{agent}/{id}/artifacts` 等
+  `/api/sessions/{agent}/{id}/{stats,outline,export,artifacts,archive-plan,archive,delete-plan,delete,verify,restore-plan,restore}`
+  （及 `DELETE /api/sessions/{agent}/{id}`）、`/api/sessions/batch/{archive-plan,archive,delete-plan,delete}`、
+  `/api/maintenance/{caches,caches/clean,dedup,ledger,compact-index}` 等
   （支持 `?storage=all|live|archived` 与 HTTP `503`/`410` 归档状态响应），详见 [docs/api.md](docs/api.md)。
 - **MCP server** —— stdio（`sessiondex mcp`，零常驻）或 streamable-HTTP
   （`serve` 时挂载在 `/mcp`）。8 个工具：`ensure_service`、`search_sessions`、`list_sessions`、

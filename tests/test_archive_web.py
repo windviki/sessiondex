@@ -320,6 +320,21 @@ def test_web_ui_served_over_http_contains_archive_views(web_client: TestClient):
     assert "openArchiveSessionModal" in html
     assert "/archive-plan" in html
     assert "arcPurgeChk" in html
+    assert "btnDeleteSession" in html
+    assert "openDeleteSessionModal" in html
+    assert "danger-solid" in html
+    assert "danger-alert" in html
+    assert "delAckChk" in html
+    assert "/delete-plan" in html
+    assert "btnVerifyArchive" in html
+    assert "btnRestoreSession" in html
+    assert "openRestoreSessionModal" in html
+    assert "btnStorage" in html
+    assert "openMaintenanceModal" in html
+    assert 'id="batchBar"' in html
+    assert "btnBatchDelete" in html
+    assert "/api/sessions/batch/delete" in html
+    assert "/api/maintenance/compact-index" in html
 
 
 def test_docs_reflect_schema_v6_archive_and_provider_fixes():

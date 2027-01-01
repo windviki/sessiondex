@@ -111,6 +111,7 @@ def _scan_provider(
     progress: ProgressFn,
     *,
     cache_miss_threshold: int | None = None,
+    prune: bool = False,
 ) -> dict:
     stat = {"sessions": 0, "sources_scanned": 0, "sources_skipped": 0,
             "messages": 0, "errors": 0}
@@ -264,6 +265,22 @@ def _scan_provider(
             continue
         idx.refresh_session_stats(row_id, cache_miss_threshold=cache_miss_threshold)
         idx.fill_session_title(row_id)
+
+    # For multi-session SQLite providers (zcode / opencode), a deleted or
+    # soft-deleted session leaves the shared .sqlite file present on disk, so
+    # file-existence pruning alone cannot drop it. When prune=True and the scan
+    # completed cleanly, drop live sessions no longer returned by discover().
+    if prune and provider.kind == "sqlite" and stat["errors"] == 0:
+        stale_live = [
+            str(r["session_id"])
+            for r in idx.conn.execute(
+                "SELECT session_id FROM sessions WHERE agent=? AND storage='live'",
+                (provider.name,),
+            ).fetchall()
+            if str(r["session_id"]) not in meta_by_sid
+        ]
+        if stale_live:
+            idx.delete_sessions(provider.name, stale_live, storage="live")
     return stat
 
 
@@ -552,7 +569,12 @@ def scan(
                 continue
             progress(f"[{name}] scanning")
             stats.agents[name] = _scan_provider(
-                provider, idx, full, progress, cache_miss_threshold=thr
+                provider,
+                idx,
+                full,
+                progress,
+                cache_miss_threshold=thr,
+                prune=prune,
             )
             idx.conn.commit()
 

@@ -1,4 +1,4 @@
-"""Command-line interface: scan / search / sessions / show / export / models / serve / web / stop / service / config / status / mcp."""
+"""Command-line interface: scan / search / sessions / show / export / delete / archive / models / serve / web / stop / service / config / status / mcp."""
 from __future__ import annotations
 
 import dataclasses
@@ -16,6 +16,7 @@ from typing import Any, Iterator, Optional
 import typer
 from rich.console import Console
 from rich.markup import escape as rich_escape
+from rich.panel import Panel
 from rich.table import Table
 
 from . import AGENTS, __version__, daemon, exporter, reader, search as search_mod, service
@@ -37,7 +38,9 @@ from .archive import (
 from .archive.collectors import (
     ArchiveOptions,
     clean_caches,
+    delete_sessions,
     plan_archive,
+    plan_delete,
     purge_sources_for_batch,
     restore_session,
     run_archive,
@@ -2953,6 +2956,449 @@ def archive_clean_caches_cmd(
         )
     if not apply and res["cleaned_count"] > 0:
         console.print("[dim]dry-run only: pass --apply --yes to delete these caches[/dim]")
+
+
+@archive_app.command("ledger")
+def archive_ledger_cmd(
+    event: Optional[list[str]] = typer.Option(
+        None, "--event", "-e", help="filter event type(s), repeatable or csv (e.g. archived,session_deleted,restored)"
+    ),
+    agent: Optional[list[str]] = typer.Option(
+        None, "--agent", "-a", help="filter by agent(s), repeatable or csv"
+    ),
+    limit: int = typer.Option(50, "--limit", "-l", min=1, max=500, help="max recent events to show"),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """Inspect recent session lifecycle audit events across archive ledger files."""
+    cfg = load_config()
+    want_events = set(_split_csv(event) or [])
+    want_agents = {a.lower() for a in (_split_csv(agent) or [])}
+    events: list[dict[str, Any]] = []
+    by_event: dict[str, int] = {}
+
+    for root in cfg.all_archive_roots():
+        for ev in read_ledger(root):
+            ev_type = str(ev.get("event") or "unknown")
+            by_event[ev_type] = by_event.get(ev_type, 0) + 1
+            if want_events and ev_type not in want_events:
+                continue
+            ev_ag = str(ev.get("agent") or "").lower()
+            if want_agents and ev_ag not in want_agents:
+                continue
+            events.append({**ev, "mount_root": str(root)})
+
+    events.sort(key=lambda e: int(e.get("ts") or 0), reverse=True)
+    sliced = events[:limit]
+    payload = {"total": len(events), "by_event": by_event, "items": sliced}
+    if as_json:
+        _print_json(payload)
+        return
+
+    if not sliced:
+        console.print("[dim]no matching ledger events[/dim]")
+        return
+
+    table = Table(title=f"lifecycle ledger ({len(sliced)} of {len(events)} event(s))")
+    table.add_column("time", style="dim", no_wrap=True)
+    table.add_column("event", no_wrap=True)
+    table.add_column("agent", no_wrap=True)
+    table.add_column("root_session_id", style="cyan", max_width=32)
+    table.add_column("size", justify="right", no_wrap=True)
+    table.add_column("details", max_width=44, overflow="ellipsis")
+    for ev in sliced:
+        ev_type = str(ev.get("event") or "unknown")
+        if ev_type in ("session_deleted", "bundle_deleted"):
+            ev_disp = f"[bold red]{rich_escape(ev_type)}[/bold red]"
+        elif ev_type in ("source_purged", "moved_off_host", "dedup_removed"):
+            ev_disp = f"[yellow]{rich_escape(ev_type)}[/yellow]"
+        else:
+            ev_disp = f"[green]{rich_escape(ev_type)}[/green]"
+        sz = ev.get("bundle_bytes") or ev.get("bytes") or 0
+        detail_parts = []
+        if ev.get("scope"):
+            detail_parts.append(f"scope={ev['scope']}")
+        if ev.get("dest_label"):
+            detail_parts.append(f"dest={ev['dest_label']}")
+        if ev.get("relpath"):
+            detail_parts.append(str(ev["relpath"]))
+        if ev.get("reason"):
+            detail_parts.append(str(ev["reason"]))
+        table.add_row(
+            _fmt_ts_ms(ev.get("ts")),
+            ev_disp,
+            rich_escape(str(ev.get("agent") or "-")),
+            rich_escape(str(ev.get("root_session_id") or ev.get("batch_id") or "-")[-32:]),
+            _fmt_bytes(sz) if sz else "-",
+            rich_escape(" · ".join(detail_parts) or "-"),
+        )
+    console.print(table)
+
+
+# -- `sessiondex delete`: permanent session deletion (with prominent red warning) --
+
+
+def _render_delete_danger_warning(
+    *,
+    tree_count: int,
+    session_count: int,
+    live_bytes: int,
+    archive_bytes: int,
+    scope: str,
+) -> None:
+    total_b = live_bytes + archive_bytes
+    scope_desc = {
+        "all": "Live agent storage AND .sdx archive bundles",
+        "live": "Live agent storage ONLY (.sdx archives kept intact)",
+        "archive": ".sdx archive bundles ONLY (live agent storage kept intact)",
+    }.get(scope, scope)
+    lines = [
+        "[bold red]WARNING: This action PERMANENTLY deletes session data from disk and CANNOT be undone![/bold red]",
+        "",
+        f"  Scope:        [bold]{rich_escape(scope_desc)}[/bold]",
+        f"  Targets:      [bold red]{tree_count} session tree(s)[/bold red] ({session_count} total session(s) incl. subagents)",
+        f"  Reclaiming:   [bold red]{_fmt_bytes(total_b)}[/bold red]  "
+        f"(live={_fmt_bytes(live_bytes)}, archive={_fmt_bytes(archive_bytes)})",
+        "",
+        "[dim]Tip: To free space safely while keeping a searchable lossless backup, use "
+        "`sessiondex archive run --purge-source` instead.[/dim]",
+    ]
+    err.print(
+        Panel(
+            "\n".join(lines),
+            title="[bold red]PERMANENT DELETION — IRREVERSIBLE[/bold red]",
+            border_style="bold red",
+            expand=False,
+        )
+    )
+
+
+@app.command("delete")
+def delete_cmd(
+    target: Optional[str] = typer.Argument(
+        None,
+        help="session_id, agent/session_id, or agent name (paired with second argument)",
+    ),
+    session_id_arg: Optional[str] = typer.Argument(
+        None,
+        help="session_id when invoked as `sessiondex delete <agent> <session_id>`",
+    ),
+    agent: Optional[list[str]] = typer.Option(
+        None, "--agent", "-a", help="limit to agent(s), repeatable or comma-separated"
+    ),
+    session: Optional[list[str]] = typer.Option(
+        None, "--session", "-s", help="specific session id(s) or prefixes, repeatable or csv"
+    ),
+    older_than: Optional[str] = typer.Option(
+        None, "--older-than", help="only sessions older than duration (e.g. 30d, 12h, 2w)"
+    ),
+    before: Optional[str] = typer.Option(
+        None, "--before", help="only sessions before date (YYYY-MM-DD, -30d, ISO datetime)"
+    ),
+    cwd: Optional[str] = typer.Option(None, "--cwd", help="working directory glob"),
+    scope: str = typer.Option(
+        "all",
+        "--scope",
+        "--storage",
+        help="what storage copies to delete: all (default) | live | archive",
+    ),
+    native_archived: bool = typer.Option(
+        False, "--native-archived", help="only sessions marked archived natively by their agent"
+    ),
+    min_size: Optional[str] = typer.Option(
+        None, "--min-size", help="minimum estimated size to match (e.g. 1M, 500K)"
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", "-n", help="preview blast radius without deleting anything"
+    ),
+    active_grace: int = typer.Option(
+        300, "--active-grace", help="active-session mtime grace window in seconds"
+    ),
+    force_online_sqlite: bool = typer.Option(
+        False,
+        "--force-online-sqlite",
+        help="allow SQLite delete with passive WAL checkpoint when live writer holds FD",
+    ),
+    compact_index: bool = typer.Option(
+        False,
+        "--compact-index",
+        help="rebuild and VACUUM index.sqlite after deleting to reclaim orphan FTS5 space",
+    ),
+    no_scan: bool = typer.Option(
+        False, "--no-scan", help="skip updating index.sqlite after deletion"
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="confirm permanent deletion without interactive prompt"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+) -> None:
+    """PERMANENTLY delete session(s) from live agent storage and/or `.sdx` archives (irreversible).
+
+    Examples:
+      sessiondex delete 169dea0b --dry-run
+      sessiondex delete claude 169dea0b
+      sessiondex delete claude/169dea0b --scope live --yes
+      sessiondex delete --agent claude --older-than 60d --dry-run
+    """
+    cfg = load_config()
+    agents_list = _split_csv(agent) or []
+    sessions_list = _split_csv(session) or []
+
+    # Parse positional target(s)
+    if target is not None:
+        if session_id_arg is not None:
+            if target.strip().lower() not in ("auto", "*"):
+                agents_list.append(target.strip().lower())
+            sessions_list.append(session_id_arg.strip())
+        else:
+            raw_t = target.strip()
+            if "/" in raw_t:
+                first, rest = raw_t.split("/", 1)
+                if first.strip().lower() in AGENTS and rest.strip():
+                    agents_list.append(first.strip().lower())
+                    sessions_list.append(rest.strip())
+                else:
+                    sessions_list.append(raw_t)
+            else:
+                sessions_list.append(raw_t)
+
+    has_selector = bool(
+        agents_list
+        or sessions_list
+        or older_than
+        or before
+        or cwd
+        or native_archived
+        or min_size
+    )
+    if not has_selector:
+        err.print(
+            "[bold red]refusing bare `sessiondex delete` without target or filters[/bold red]\n"
+            "Specify a session ID (`sessiondex delete <id>`) or filter flags "
+            "(`--agent`, `--older-than`, `--before`, `--cwd`, `--session`). "
+            "Use `--dry-run` first to preview."
+        )
+        raise typer.Exit(2)
+
+    idx: Index | None = None
+    try:
+        older_days = _parse_duration_days(older_than) if older_than else None
+        before_ts = search_mod.parse_date(before, end=True) if before else None
+        min_bytes = _parse_size_bytes(min_size) if min_size else 0
+        opts = _build_archive_options(
+            cfg,
+            active_grace_seconds=active_grace,
+            force_online_sqlite=force_online_sqlite,
+        )
+        eff_agents, eff_sessions = _resolve_archive_session_filters(
+            cfg, agents_list or None, sessions_list or None
+        )
+        if cfg.index_path.exists():
+            idx = Index(cfg.index_path)
+
+        plan = plan_delete(
+            cfg,
+            agents=eff_agents,
+            older_than_days=older_days,
+            before_ts=before_ts,
+            cwd_glob=cwd,
+            session_ids=eff_sessions,
+            native_archived_only=native_archived,
+            min_bytes=min_bytes,
+            scope=scope,
+            idx=idx,
+            options=opts,
+        )
+    except (ValueError, KeyError, ArchiveError) as exc:
+        if idx is not None:
+            idx.close()
+        err.print(f"[bold red]{rich_escape(str(exc))}[/bold red]")
+        raise typer.Exit(2) from None
+
+    try:
+        if not plan.items:
+            if as_json:
+                _print_json(
+                    {
+                        "dry_run": bool(dry_run),
+                        "deleted_count": 0,
+                        **plan.to_dict(),
+                    }
+                )
+            else:
+                if plan.skipped_active:
+                    err.print(
+                        f"[bold yellow]blocked:[/bold yellow] {len(plan.skipped_active)} session tree(s) "
+                        "are currently active/locked:"
+                    )
+                    for it in plan.skipped_active:
+                        err.print(
+                            f"  [yellow]{rich_escape(it.agent)}/{rich_escape(it.root_session_id)}[/yellow]: "
+                            f"{rich_escape(it.active_reason)}"
+                        )
+                if plan.offline_blocked:
+                    for it in plan.offline_blocked:
+                        err.print(
+                            f"[bold red]archive mount offline:[/bold red] "
+                            f"{rich_escape(it.offline_mount_label or it.offline_mount_id)} "
+                            f"({rich_escape(it.offline_mount_path or '-')}) — mount the archive volume before deleting"
+                        )
+                if not plan.skipped_active and not plan.offline_blocked:
+                    if sessions_list and len(sessions_list) == 1:
+                        stub = reader.check_relocated_session(
+                            cfg,
+                            eff_agents[0] if eff_agents and len(eff_agents) == 1 else None,
+                            sessions_list[0],
+                        )
+                        if stub is not None:
+                            err.print(
+                                f"[yellow]relocated: {rich_escape(stub['message'])}[/yellow]"
+                            )
+                            raise typer.Exit(1)
+                    err.print("[yellow]no matching sessions found to delete[/yellow]")
+            if plan.skipped_active or plan.offline_blocked or sessions_list:
+                raise typer.Exit(1)
+            return
+
+        total_trees = len(plan.items)
+        total_sessions = sum(max(1, len(it.session_ids)) for it in plan.items)
+
+        if dry_run:
+            if as_json:
+                _print_json({"dry_run": True, **plan.to_dict()})
+                return
+            tbl = Table(
+                title=f"[bold red]DELETE PREVIEW (dry-run)[/bold red]: {total_trees} tree(s), "
+                f"{total_sessions} session(s), {_fmt_bytes(plan.total_bytes)}  [scope={plan.scope}]",
+                border_style="red",
+            )
+            tbl.add_column("agent")
+            tbl.add_column("root_session_id", style="cyan", max_width=32)
+            tbl.add_column("trees", justify="right")
+            tbl.add_column("live", justify="right", style="red")
+            tbl.add_column("archive", justify="right", style="red")
+            tbl.add_column("last activity", style="dim")
+            tbl.add_column("title", max_width=32, overflow="ellipsis")
+            for it in plan.items:
+                live_disp = _fmt_bytes(it.live_bytes) if it.has_live else ("stale-idx" if it.stale_index_only else "-")
+                arch_disp = _fmt_bytes(it.archive_bytes) if it.has_archive else "-"
+                tbl.add_row(
+                    rich_escape(it.agent),
+                    rich_escape(it.root_session_id[-32:]),
+                    str(max(1, len(it.session_ids))),
+                    live_disp,
+                    arch_disp,
+                    _fmt_ts_ms(it.last_ts or it.first_ts),
+                    rich_escape(it.title or "-"),
+                )
+            console.print(tbl)
+            if plan.skipped_active:
+                err.print(
+                    f"[yellow]skipped {len(plan.skipped_active)} active/locked tree(s)[/yellow]"
+                )
+            if plan.offline_blocked:
+                err.print(
+                    f"[red]blocked {len(plan.offline_blocked)} tree(s) on offline archive mount(s)[/red]"
+                )
+            console.print(
+                "[dim]dry-run only: nothing was deleted. Re-run without --dry-run (or add --yes) to permanently delete.[/dim]"
+            )
+            return
+
+        if not as_json:
+            tbl = Table(
+                title=f"[bold red]Sessions queued for PERMANENT DELETION[/bold red] [scope={plan.scope}]",
+                border_style="red",
+            )
+            tbl.add_column("agent")
+            tbl.add_column("root_session_id", style="cyan", max_width=32)
+            tbl.add_column("trees", justify="right")
+            tbl.add_column("live", justify="right", style="bold red")
+            tbl.add_column("archive", justify="right", style="bold red")
+            tbl.add_column("title", max_width=34, overflow="ellipsis")
+            for it in plan.items[:25]:
+                live_disp = _fmt_bytes(it.live_bytes) if it.has_live else ("stale-idx" if it.stale_index_only else "-")
+                arch_disp = _fmt_bytes(it.archive_bytes) if it.has_archive else "-"
+                tbl.add_row(
+                    rich_escape(it.agent),
+                    rich_escape(it.root_session_id[-32:]),
+                    str(max(1, len(it.session_ids))),
+                    live_disp,
+                    arch_disp,
+                    rich_escape(it.title or "-"),
+                )
+            if total_trees > 25:
+                tbl.add_row("...", f"+{total_trees - 25} more", "", "", "", "")
+            console.print(tbl)
+            _render_delete_danger_warning(
+                tree_count=total_trees,
+                session_count=total_sessions,
+                live_bytes=plan.total_live_bytes,
+                archive_bytes=plan.total_archive_bytes,
+                scope=plan.scope,
+            )
+
+        if not yes:
+            if sys.stdin is None or not sys.stdin.isatty():
+                err.print(
+                    "[bold red]refusing permanent deletion in non-interactive mode; "
+                    "re-run with --yes to confirm[/bold red]"
+                )
+                raise typer.Exit(2)
+            err.print(
+                f"[bold red]PERMANENTLY DELETE {total_trees} session tree(s) "
+                f"({total_sessions} session(s), {_fmt_bytes(plan.total_bytes)})?[/bold red]"
+            )
+            if not typer.confirm("Proceed with irreversible deletion?", default=False):
+                err.print("[yellow]aborted — nothing was deleted[/yellow]")
+                raise typer.Exit(1)
+
+        res = delete_sessions(
+            cfg,
+            plan,
+            options=opts,
+            idx=None if no_scan else idx,
+        )
+
+        compacted = False
+        if compact_index and not no_scan and int(res.get("deleted_count") or 0) > 0:
+            if idx is not None:
+                idx.close()
+                idx = None
+            scan_stats = scan_config(cfg, full=True)
+            res["scan"] = scan_stats.to_dict()
+            compacted = True
+        res["compacted_index"] = compacted
+
+        if as_json:
+            _print_json(res)
+            if int(res.get("deleted_count") or 0) == 0 and (res.get("errors") or res.get("skipped_active")):
+                raise typer.Exit(1)
+            return
+
+        console.print(
+            f"[bold red]deleted[/bold red] {res['deleted_count']} session tree(s)  "
+            f"reclaimed={_fmt_bytes(res['reclaimed_bytes'])} "
+            f"(live={_fmt_bytes(res['reclaimed_live_bytes'])}, archive={_fmt_bytes(res['reclaimed_archive_bytes'])})  "
+            f"skipped_active={len(res.get('skipped_active') or [])}  "
+            f"errors={len(res.get('errors') or [])}"
+        )
+        for sk in res.get("skipped_active") or []:
+            err.print(
+                f"[yellow]skipped (active)[/yellow] {rich_escape(str(sk.get('agent')))}/"
+                f"{rich_escape(str(sk.get('root_session_id')))}: {rich_escape(str(sk.get('reason')))}"
+            )
+        for e in res.get("errors") or []:
+            err.print(
+                f"[red]error[/red] {rich_escape(str(e.get('agent')))}/"
+                f"{rich_escape(str(e.get('root_session_id')))}: {rich_escape(str(e.get('error')))}"
+            )
+        if not compacted and int(res.get("deleted_count") or 0) > 0:
+            console.print(
+                "[dim]tip: run `sessiondex scan --full` (or pass `--compact-index`) to reclaim FTS5 orphan space in index.sqlite[/dim]"
+            )
+    finally:
+        if idx is not None:
+            idx.close()
 
 
 # -- `sessiondex config`: print + git-style single-key read/write/unset -------
