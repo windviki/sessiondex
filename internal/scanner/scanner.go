@@ -449,28 +449,45 @@ func scanProvider(
 		metaBySID[m.SessionID] = m
 	}
 
-	// Phase 1: Upsert non-archived sessions and collect changed sources to parse
-	// (deduplicating shared sources like SQLite DBs so each source scans ONCE).
+	// Phase 1: Upsert non-archived sessions (batched in one transaction) and
+	// collect changed sources to parse (deduplicating shared sources like SQLite
+	// DBs so each source scans ONCE).
 	srows := make([]int64, len(sessions))
 	isArchFlags := make([]bool, len(sessions))
+	failedSessions := make([]bool, len(sessions))
 	handledSources := make(map[string]struct{})
 	var work []sourceWorkItem
 
-	for i, meta := range sessions {
-		stat.Sessions++
-		if snap, ok := archivedSnapshot[meta.SessionID]; ok {
-			srows[i] = snap.id
-			isArchFlags[i] = true
-		} else {
-			srow, err := idx.UpsertSession(meta, false)
-			if err != nil {
-				progress(fmt.Sprintf("[%s] upsert session %s failed: %v", prov.Name(), meta.SessionID, err))
-				stat.Errors++
-				continue
+	if len(sessions) > 0 {
+		if err := idx.WithTx(ctx, func(tx *index.Tx) error {
+			for i, meta := range sessions {
+				stat.Sessions++
+				if snap, ok := archivedSnapshot[meta.SessionID]; ok {
+					srows[i] = snap.id
+					isArchFlags[i] = true
+				} else {
+					srow, uerr := tx.UpsertSession(meta, false)
+					if uerr != nil {
+						progress(fmt.Sprintf("[%s] upsert session %s failed: %v", prov.Name(), meta.SessionID, uerr))
+						stat.Errors++
+						failedSessions[i] = true
+						continue
+					}
+					srows[i] = srow
+				}
 			}
-			srows[i] = srow
+			return nil
+		}); err != nil {
+			progress(fmt.Sprintf("[%s] upsert sessions batch failed: %v", prov.Name(), err))
+			stat.Errors++
+			return stat
 		}
+	}
 
+	for i, meta := range sessions {
+		if failedSessions[i] {
+			continue
+		}
 		srcs := meta.Sources
 		if len(srcs) == 0 && meta.FilePath != "" {
 			srcs = []string{meta.FilePath}
@@ -521,50 +538,18 @@ func scanProvider(
 		}
 	}
 
-	// Phase 2: Parse changed sources concurrently (bounded worker pool).
-	results := make([]sourceParseResult, len(work))
-	workers := min(concurrency, len(work))
-	if workers <= 1 {
-		for idxW, item := range work {
-			if ctx.Err() != nil {
-				results[idxW] = sourceParseResult{item: item, err: ctx.Err()}
-				continue
-			}
-			results[idxW] = parseOneSource(prov, item)
-		}
-	} else {
-		jobs := make(chan int, len(work))
-		for idxW := range work {
-			jobs <- idxW
-		}
-		close(jobs)
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for idxW := range jobs {
-					if ctx.Err() != nil {
-						results[idxW] = sourceParseResult{item: work[idxW], err: ctx.Err()}
-						continue
-					}
-					results[idxW] = parseOneSource(prov, work[idxW])
-				}
-			}()
-		}
-		wg.Wait()
-	}
-
-	// Phase 3: Commit parsed records sequentially into SQLite in batched transactions.
+	// Phase 2 & 3: Stream-parse changed sources with a bounded worker pool and
+	// commit each parsed source sequentially into SQLite as it finishes so peak
+	// memory stays O(workers) rather than buffering the entire provider corpus.
 	touchedSessions := make([]bool, len(sessions))
 	boundRows := make(map[int64]struct{})
 
-	for _, res := range results {
+	commitResult := func(res sourceParseResult) {
 		item := res.item
 		if res.err != nil {
 			progress(fmt.Sprintf("[%s] scan %s failed: %v", prov.Name(), item.src, res.err))
 			stat.Errors++
-			continue
+			return
 		}
 
 		var bufferedForArchived map[string][]model.MessageRecord
@@ -648,7 +633,7 @@ func scanProvider(
 		if err != nil {
 			progress(fmt.Sprintf("[%s] commit %s failed: %v", prov.Name(), item.src, err))
 			stat.Errors++
-			continue
+			return
 		}
 		stat.Messages += txMsgs
 		for _, rid := range txBoundRows {
@@ -663,6 +648,52 @@ func scanProvider(
 		stat.SourcesScanned++
 		touchedSessions[item.sessionIdx] = true
 		sessions[item.sessionIdx] = mergeEnrichedMeta(sessions[item.sessionIdx], res.enrichedMeta)
+	}
+
+	workers := min(concurrency, len(work))
+	if workers <= 1 {
+		for _, item := range work {
+			if ctx.Err() != nil {
+				commitResult(sourceParseResult{item: item, err: ctx.Err()})
+				continue
+			}
+			commitResult(parseOneSource(prov, item))
+		}
+	} else {
+		buf := workers * 2
+		jobs := make(chan int, buf)
+		resultsCh := make(chan sourceParseResult, buf)
+		go func() {
+			defer close(jobs)
+			for idxW := range work {
+				select {
+				case jobs <- idxW:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idxW := range jobs {
+					if ctx.Err() != nil {
+						resultsCh <- sourceParseResult{item: work[idxW], err: ctx.Err()}
+						continue
+					}
+					resultsCh <- parseOneSource(prov, work[idxW])
+				}
+			}()
+		}
+		go func() {
+			wg.Wait()
+			close(resultsCh)
+		}()
+		for res := range resultsCh {
+			commitResult(res)
+		}
 	}
 
 	// Refresh session metadata/stats/titles in one batched transaction.

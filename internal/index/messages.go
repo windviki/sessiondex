@@ -241,6 +241,12 @@ func (idx *Index) GetMessage(msgID int64) (*MessageRow, error) {
 }
 
 func deleteMessagesForSrcExec(exec dbExecutor, src string) (int64, error) {
+	var exists int
+	if err := exec.QueryRow("SELECT 1 FROM messages WHERE src=? LIMIT 1", src).Scan(&exists); err == sql.ErrNoRows {
+		return 0, nil
+	} else if err != nil {
+		return 0, fmt.Errorf("check messages for src %q: %w", src, err)
+	}
 	if _, err := exec.Exec(
 		"DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE src=?)",
 		src,
@@ -294,6 +300,12 @@ func (t *Tx) DeleteMessagesForSrc(src string) (int64, error) {
 }
 
 func deleteMessagesForSessionExec(exec dbExecutor, sessionRowID int64) (int64, error) {
+	var exists int
+	if err := exec.QueryRow("SELECT 1 FROM messages WHERE session_rowid=? LIMIT 1", sessionRowID).Scan(&exists); err == sql.ErrNoRows {
+		return 0, nil
+	} else if err != nil {
+		return 0, fmt.Errorf("check messages for session %d: %w", sessionRowID, err)
+	}
 	if _, err := exec.Exec(
 		"DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE session_rowid=?)",
 		sessionRowID,

@@ -823,3 +823,34 @@ func TestThinIndexCapsSubagentBreakdownRebuildAndSources(t *testing.T) {
 		t.Fatal("FTS table should be empty after Rebuild")
 	}
 }
+
+func TestMessagesSrcIndexAndFastDelete(t *testing.T) {
+	idx, err := index.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer idx.Close()
+
+	rows, err := idx.ReadConn().Query("EXPLAIN QUERY PLAN SELECT id FROM messages WHERE src=?", "/tmp/a.jsonl")
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer rows.Close()
+	var plan strings.Builder
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan plan: %v", err)
+		}
+		plan.WriteString(detail)
+		plan.WriteByte('\n')
+	}
+	if !strings.Contains(plan.String(), "idx_messages_src") {
+		t.Fatalf("expected idx_messages_src in query plan, got:\n%s", plan.String())
+	}
+
+	if n, err := idx.DeleteMessagesForSrc("/tmp/nonexistent.jsonl"); err != nil || n != 0 {
+		t.Fatalf("DeleteMessagesForSrc nonexistent = (%d, %v), want (0, nil)", n, err)
+	}
+}

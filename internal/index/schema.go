@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS messages(
   reasoning TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_rowid);
+CREATE INDEX IF NOT EXISTS idx_messages_src ON messages(src);
 CREATE INDEX IF NOT EXISTS idx_messages_agent_ts ON messages(agent, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts_ms);
 CREATE INDEX IF NOT EXISTS idx_messages_model ON messages(model);
