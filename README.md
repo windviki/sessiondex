@@ -75,6 +75,14 @@ sessiondex is a single compiled Go binary (`CGO_ENABLED=1`, `-tags sqlite_fts5`)
 with SQLite 3.55.0 (FTS5 + `contentless_delete=1`) and the Web UI compiled in —
 no Python, no virtualenv, and no host SQLite version constraints.
 
+**npm / npx (macOS, Linux & Windows — prebuilt native binaries via platform `optionalDependencies`, zero postinstall scripts):**
+
+```bash
+npm install -g sessiondex
+# or run on demand without global install:
+npx sessiondex version
+```
+
 **macOS / Linux (one-liner, installs to `~/.local/bin/sessiondex`):**
 
 ```bash
@@ -130,10 +138,12 @@ sessiondex serve -d   # or run detached in the background (`sessiondex stop` to 
 ### Local Web UI, git-style `config`, and cross-platform autostart service
 
 `sessiondex web` / `sessiondex serve` hosts a zero-build, offline-ready
-single-page Web UI (`//go:embed`) at `http://127.0.0.1:8765/` (also compatible
-with code-server `/proxy/<port>/`) for fast human search, workspace/project
-browsing, turn-outline navigation, diff-highlighted tool inspection, activity
-heatmaps, keyword clouds, in-app Settings (`,`), and one-click session export
+single-page Web UI (`//go:embed`) at `http://127.0.0.1:8765/` (compatible
+with code-server `/proxy/<port>/` and responsive across desktop and mobile
+portrait viewports) for fast human search, workspace/project browsing,
+turn-outline navigation (slide-over drawers on mobile), diff-highlighted tool
+inspection, activity heatmaps, ranking bar charts, keyword clouds, in-app
+Settings (`,`, bottom-sheet modals on mobile), and one-click session export
 across all 8 agents.
 
 Configuration lives in a TOML file

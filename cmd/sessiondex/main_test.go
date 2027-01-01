@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -25,7 +26,11 @@ import (
 
 func buildTestBinary(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "sessiondex")
+	name := "sessiondex"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	bin := filepath.Join(t.TempDir(), name)
 	build := exec.Command("go", "build", "-tags", "sqlite_fts5", "-o", bin, ".")
 	build.Env = append(os.Environ(), "GOTOOLCHAIN=local", "CGO_ENABLED=1")
 	if out, err := build.CombinedOutput(); err != nil {
@@ -167,7 +172,11 @@ func TestMainBinaryServeHTTPWebAndMCP(t *testing.T) {
 	}
 	defer func() {
 		if serveCmd.Process != nil {
-			_ = serveCmd.Process.Signal(syscall.SIGTERM)
+			if runtime.GOOS == "windows" {
+				_ = serveCmd.Process.Kill()
+			} else {
+				_ = serveCmd.Process.Signal(syscall.SIGTERM)
+			}
 			done := make(chan error, 1)
 			go func() { done <- serveCmd.Wait() }()
 			select {

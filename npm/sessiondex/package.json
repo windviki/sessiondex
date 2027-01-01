@@ -1,0 +1,64 @@
+{
+  "name": "sessiondex",
+  "version": "1.0.0",
+  "description": "Local full-text index, search, Web UI, MCP server & lossless archive over AI coding-agent session histories (Claude Code, ZCode, Kimi Code, dsh, Qoder, OpenCode, Antigravity, Copilot)",
+  "license": "MIT",
+  "author": "windviki",
+  "homepage": "https://github.com/windviki/sessiondex#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/windviki/sessiondex.git",
+    "directory": "npm/sessiondex"
+  },
+  "bugs": {
+    "url": "https://github.com/windviki/sessiondex/issues"
+  },
+  "keywords": [
+    "sessiondex",
+    "ai-agents",
+    "mcp",
+    "full-text-search",
+    "claude-code",
+    "opencode",
+    "zcode",
+    "kimi",
+    "copilot",
+    "antigravity",
+    "session-history",
+    "sqlite",
+    "fts5"
+  ],
+  "bin": {
+    "sessiondex": "bin/sessiondex.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "optionalDependencies": {
+    "@windviki/sessiondex-darwin-arm64": "1.0.0",
+    "@windviki/sessiondex-darwin-x64": "1.0.0",
+    "@windviki/sessiondex-linux-arm64": "1.0.0",
+    "@windviki/sessiondex-linux-x64": "1.0.0",
+    "@windviki/sessiondex-win32-arm64": "1.0.0",
+    "@windviki/sessiondex-win32-x64": "1.0.0"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  }
+}

@@ -7,7 +7,17 @@ zero `pythonw.exe` workarounds.
 
 ## Install
 
-### Option 1: PowerShell one-liner (recommended)
+### Option 1: npm / npx (cross-platform prebuilt native binary)
+
+```powershell
+npm install -g sessiondex
+```
+
+Installs the matching `win32/x64` or `win32/arm64` native Go binary via
+platform `optionalDependencies` (no `postinstall` script, works with npm
+mirrors).
+
+### Option 2: PowerShell one-liner
 
 Detects `amd64` or `arm64`, downloads the release archive from GitHub Releases,
 verifies its SHA-256 checksum, installs to
@@ -23,14 +33,14 @@ and run `scripts/install.ps1` with `-Version v1.0.0`, `-InstallDir <path>`, or
 `-NoModifyPath` (or set `SESSIONDEX_VERSION`, `SESSIONDEX_INSTALL_DIR`,
 `SESSIONDEX_NO_MODIFY_PATH=1`).
 
-### Option 2: Scoop
+### Option 3: Scoop
 
 ```powershell
 scoop bucket add windviki https://github.com/windviki/scoop-bucket
 scoop install sessiondex
 ```
 
-### Option 3: GitHub Releases archive or build from source
+### Option 4: GitHub Releases archive or build from source
 
 Prebuilt `sessiondex_<version>_windows_{amd64,arm64}.zip` archives (including
 `integrations/skills/` and `integrations/antigravity/plugin/`) are available on

@@ -7,7 +7,17 @@ and no system SQLite compatibility workarounds.
 
 ## Install
 
-### Option 1: One-liner installer (recommended)
+### Option 1: npm / npx (cross-platform prebuilt native binary)
+
+```bash
+npm install -g sessiondex
+```
+
+Installs the matching `darwin/arm64` or `darwin/x64` native Go binary via
+platform `optionalDependencies` (no `postinstall` script, works offline and
+with npm mirrors).
+
+### Option 2: One-liner installer
 
 Downloads the matching `darwin/arm64` or `darwin/amd64` archive from GitHub
 Releases (automatically detecting Apple Silicon even under Rosetta), verifies
@@ -24,7 +34,7 @@ If `~/.local/bin` is not already on your `PATH`, add it to `~/.zshrc`:
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-### Option 2: Homebrew Cask
+### Option 3: Homebrew Cask
 
 ```bash
 brew install --cask windviki/tap/sessiondex
@@ -33,7 +43,7 @@ brew install --cask windviki/tap/sessiondex
 The cask installs `sessiondex` onto your Homebrew `PATH` and automatically
 clears `com.apple.quarantine`.
 
-### Option 3: GitHub Releases archive or build from source
+### Option 4: GitHub Releases archive or build from source
 
 Prebuilt `sessiondex_<version>_darwin_{arm64,amd64}.tar.gz` archives (which
 also bundle `integrations/skills/` and `integrations/antigravity/plugin/`) are

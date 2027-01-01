@@ -215,6 +215,33 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Set up Node.js for npm publish (optional)
+        if: ${{ !contains(github.ref_name, '-') && env.HAS_NPM_TOKEN == 'true' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+        env:
+          HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
+
+      - name: Publish npm packages (optional)
+        if: ${{ !contains(github.ref_name, '-') }}
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "NPM_TOKEN is not configured; skipping npm publish."
+            exit 0
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          node scripts/build-npm-packages.mjs \
+            --version "${version}" \
+            --release-dir dist/release \
+            --out-dir dist/npm \
+            --publish
+
       - name: Update Homebrew Cask tap (optional)
         if: ${{ !contains(github.ref_name, '-') }}
         shell: bash

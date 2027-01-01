@@ -475,7 +475,7 @@ func TestArchiveConfigMountsAndResolvedMounts(t *testing.T) {
 		cfg0.ArchiveIndexToolOutputCap != 0 || cfg0.ArchiveStoreExcerptCap != 0 {
 		t.Fatalf("unexpected archive defaults: %+v", cfg0)
 	}
-	if got, want := cfg0.EffectiveArchiveDir(), filepath.Join(home, ".local", "share", "sessiondex", "archive"); got != want {
+	if got, want := cfg0.EffectiveArchiveDir(), DefaultArchiveDir(home, runtime.GOOS); got != want {
 		t.Fatalf("effective archive dir=%q, want %q", got, want)
 	}
 	if len(cfg0.ArchiveMounts) != 0 {

@@ -71,6 +71,14 @@ sessiondex 为单个原生编译的 Go 二进制文件（`CGO_ENABLED=1`、`-tag
 内置 SQLite **3.55.0**（FTS5 + `contentless_delete=1`）与单页 Web UI —— 无需
 Python、无需虚拟环境，也不受宿主机 SQLite 版本限制。
 
+**npm / npx（macOS / Linux / Windows 全平台，通过平台 `optionalDependencies` 直装原生二进制，零 postinstall 脚本、天然兼容国内 npm 镜像）：**
+
+```bash
+npm install -g sessiondex
+# 或免全局安装直接运行：
+npx sessiondex version
+```
+
 **macOS / Linux（一键安装脚本，默认安装至 `~/.local/bin/sessiondex`）：**
 
 ```bash
@@ -125,10 +133,11 @@ sessiondex serve -d   # 或后台常驻运行（用 `sessiondex stop` 停止）
 
 `sessiondex web` / `sessiondex serve` 内置一个通过 `//go:embed` 编译进二进制、零外部
 依赖、可离线运行的单文件 Web 页面（默认监听 `http://127.0.0.1:8765/`，兼容 code-server
-`/proxy/<port>/` 相对路径），用于快速人工检索与浏览全部 8 个 agent 的会话：支持按项目
-目录分组、多维度组合检索、命中消息精准跳转高亮、右侧轮次大纲导航、Edit 工具红绿 Diff
-渲染、原文 Raw JSON 查看、90 天活跃热力图与高频词云、**右上角设置入口（快捷键 `,`）**
-以及一键导出多种格式。
+`/proxy/<port>/` 相对路径，并针对桌面端与手机竖屏做了完整响应式适配），用于快速人工检索
+与浏览全部 8 个 agent 的会话：支持按项目目录分组、多维度组合检索、命中消息精准跳转高亮、
+右侧轮次大纲导航（手机端侧滑抽屉）、Edit 工具红绿 Diff 渲染、原文 Raw JSON 查看、90 天
+活跃热力图、彩色榜单进度条与高频词云、**右上角设置入口（快捷键 `,`）**、移动端底部弹窗
+（Bottom Sheet）以及一键导出多种格式。
 
 配置文件默认为 `~/.config/sessiondex/config.toml`（macOS/Linux）或 `%APPDATA%\sessiondex\config.toml`
 （Windows），支持 `SESSIONDEX_CONFIG` / `-f` 覆盖，提供完整打印与**类 `git config` 的单项读写接口**（也可直接在 Web 页面设置中修改）：

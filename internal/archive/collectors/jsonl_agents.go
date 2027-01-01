@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -2629,11 +2630,25 @@ func (a *KimiArchiver) RestoreBundle(
 			return nil, err
 		}
 		// Rewrite absolute source_root paths inside state.json when restoring to a different root.
+		// Handle both raw paths and JSON-escaped paths (required on Windows where "\" becomes "\\").
 		if strings.HasSuffix(ef.Relpath, "/state.json") && sourceRoot != "" && dest != sourceRoot {
 			if rawTxt, rerr := os.ReadFile(dst); rerr == nil {
 				txt := string(rawTxt)
-				if strings.Contains(txt, sourceRoot) {
-					_ = os.WriteFile(dst, []byte(strings.ReplaceAll(txt, sourceRoot, dest)), 0o644)
+				updated := txt
+				if strings.Contains(updated, sourceRoot) {
+					updated = strings.ReplaceAll(updated, sourceRoot, dest)
+				}
+				if srcEnc, err1 := json.Marshal(sourceRoot); err1 == nil {
+					if dstEnc, err2 := json.Marshal(dest); err2 == nil {
+						srcInner := string(srcEnc[1 : len(srcEnc)-1])
+						dstInner := string(dstEnc[1 : len(dstEnc)-1])
+						if srcInner != sourceRoot && strings.Contains(updated, srcInner) {
+							updated = strings.ReplaceAll(updated, srcInner, dstInner)
+						}
+					}
+				}
+				if updated != txt {
+					_ = os.WriteFile(dst, []byte(updated), 0o644)
 				}
 			}
 		}
@@ -3880,7 +3895,9 @@ func (a *DshArchiver) PurgeTrees(items []ArchivePlanItem, _ ArchiveOptions) (*Pu
 			continue
 		}
 
-		// Atomic two-step deletion: rename to <name>~deleting-<12hex> while holding flock -> unlock -> SafeRmtree.
+		// Atomic two-step deletion: rename to <name>~deleting-<12hex> -> SafeRmtree.
+		// On Unix we keep flock held across Rename; on Windows NTFS forbids renaming a
+		// directory while any file handle inside it is open, so release the handle first.
 		var deletingDirs []string
 		var renameErr error
 		for j, dl := range lockHandles {
@@ -3888,9 +3905,15 @@ func (a *DshArchiver) PurgeTrees(items []ArchivePlanItem, _ ArchiveOptions) (*Pu
 				filepath.Dir(dl.dir),
 				fmt.Sprintf("%s~deleting-%s", filepath.Base(dl.dir), randomHex(6)),
 			)
+			if runtime.GOOS == "windows" {
+				_ = ReleaseFileLock(dl.lk)
+				lockHandles[j].lk = nil
+			}
 			rerr := os.Rename(dl.dir, delDir)
-			_ = ReleaseFileLock(dl.lk)
-			lockHandles[j].lk = nil
+			if lockHandles[j].lk != nil {
+				_ = ReleaseFileLock(dl.lk)
+				lockHandles[j].lk = nil
+			}
 			if rerr != nil {
 				renameErr = rerr
 				break

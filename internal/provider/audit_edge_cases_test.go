@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -34,8 +35,12 @@ func TestAuditRegressionFixes(t *testing.T) {
 		_, _ = db.Exec(`INSERT INTO part VALUES('p1','m1','{"type":"text","text":"snap ok"}')`)
 		db.Close()
 
-		// Cache dir itself contains ?, #, %, spaces, and CJK characters.
-		cacheDir := filepath.Join(tmp, "cache #100% ?中文")
+		// Cache dir itself contains #, %, spaces, and CJK characters (plus ? on non-Windows, where NTFS forbids ?).
+		cacheName := "cache #100% ?中文"
+		if runtime.GOOS == "windows" {
+			cacheName = "cache #100% 中文"
+		}
+		cacheDir := filepath.Join(tmp, cacheName)
 		snap, err := OpenSnapshot(dbPath, cacheDir)
 		if err != nil {
 			t.Fatalf("OpenSnapshot with special-char cacheDir failed: %v", err)
