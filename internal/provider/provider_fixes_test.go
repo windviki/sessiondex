@@ -599,6 +599,43 @@ func TestQoderCrossWorktreeSubagentsAndCreditsSafety(t *testing.T) {
 	}
 }
 
+// Python parity: tests/test_provider_fixes.py::test_claude_style_orphan_subagent_in_worktree
+func TestClaudeStyleOrphanSubagentInWorktree(t *testing.T) {
+	tmp := t.TempDir()
+	orphanSID := "orphan-uuid-1234"
+	orphanSub := filepath.Join(tmp, "projects", "-work-wt", orphanSID, "subagents", "agent-orphan.jsonl")
+	writeJSONL(t, orphanSub, []map[string]any{
+		{
+			"type": "assistant", "sessionId": orphanSID, "isSidechain": true, "agentId": "orphan-1",
+			"cwd": "/work/wt", "timestamp": "2026-12-10T11:00:00Z",
+			"message": map[string]any{
+				"id": "om1", "role": "assistant",
+				"content": []any{map[string]any{"type": "text", "text": "ORPHAN_SUBAGENT_TEXT"}},
+				"usage":   map[string]any{"input_tokens": 500, "output_tokens": 50},
+			},
+		},
+	})
+
+	qp := NewQoderProvider(tmp)
+	metas, err := qp.Discover()
+	if err != nil || len(metas) != 1 {
+		t.Fatalf("discover orphan: %+v %v", metas, err)
+	}
+	if metas[0].SessionID != orphanSID || !metas[0].Subagent {
+		t.Fatalf("expected orphan subagent session %q, got %+v", orphanSID, metas[0])
+	}
+	if got := qp.SessionOf(orphanSub); got.ParentSessionID != orphanSID || !got.Subagent {
+		t.Fatalf("SessionOf orphan = %+v", got)
+	}
+	out, _ := scanCollect(t, qp, orphanSub, &metas[0], nil)
+	if len(out) != 1 || out[0].Text != "ORPHAN_SUBAGENT_TEXT" || !out[0].Subagent || out[0].SubagentID != "orphan-1" {
+		t.Fatalf("unexpected orphan scan output: %+v", out)
+	}
+	if out[0].Usage == nil || out[0].Usage.InputTokens != 500 || out[0].Usage.OutputTokens != 50 {
+		t.Fatalf("unexpected orphan usage: %+v", out[0].Usage)
+	}
+}
+
 // =============================================================================
 // 5. SQLite VACUUM self-heal, ZCode time_deleted & sequence, ResolveStepOutputFile
 // =============================================================================

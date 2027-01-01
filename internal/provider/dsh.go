@@ -306,7 +306,7 @@ func parseDshLines(
 				modelName = currentModel
 			}
 			rawU := data["usage"]
-			if rawU == nil {
+			if !isTruthy(rawU) {
 				rawU = msg["usage"]
 			}
 			if rawU != nil {

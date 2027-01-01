@@ -22,6 +22,10 @@ import (
 // for POSIX paths, Windows drive paths, UNC paths, and extended-length \\?\
 // Windows paths (matching src/sessiondex/provider/sqlite_provider.py:sqlite_readonly_uri).
 func SQLiteReadonlyURI(dbPath string) string {
+	return sqliteFileURI(dbPath, true)
+}
+
+func sqliteFileURI(dbPath string, readonly bool) string {
 	raw := dbPath
 
 	// Handle Windows extended-length prefixes before normalizing separators.
@@ -38,17 +42,22 @@ func SQLiteReadonlyURI(dbPath string) string {
 	// Detect Windows drive-letter paths (e.g. C:\... or C:/...).
 	isWinDrive := !isUNC && len(raw) >= 2 && isASCIILetter(raw[0]) && raw[1] == ':'
 
+	suffix := ""
+	if readonly {
+		suffix = "?mode=ro"
+	}
+
 	if isUNC {
 		trimmed := strings.TrimLeft(raw, `\/`)
 		slashed := strings.ReplaceAll(trimmed, `\`, "/")
 		// SQLite rejects non-empty URI authorities (file://server/share/...);
 		// UNC paths must use an empty authority (file:////server/share/...).
-		return "file:////" + escapeURIPathSegments(slashed, false) + "?mode=ro"
+		return "file:////" + escapeURIPathSegments(slashed, false) + suffix
 	}
 
 	if isWinDrive {
 		slashed := strings.ReplaceAll(raw, `\`, "/")
-		return "file:///" + escapeURIPathSegments(slashed, true) + "?mode=ro"
+		return "file:///" + escapeURIPathSegments(slashed, true) + suffix
 	}
 
 	// Native POSIX path: resolve to absolute path if possible.
@@ -63,7 +72,7 @@ func SQLiteReadonlyURI(dbPath string) string {
 	if !strings.HasPrefix(slashed, "/") {
 		slashed = "/" + slashed
 	}
-	return "file://" + escapeURIPathSegments(slashed, false) + "?mode=ro"
+	return "file://" + escapeURIPathSegments(slashed, false) + suffix
 }
 
 func escapeURIPathSegments(slashed string, keepDriveColon bool) string {
@@ -193,7 +202,7 @@ func OpenSnapshot(dbPath string, cacheDir string) (*sql.DB, error) {
 		}
 	}
 
-	db, err := sql.Open("sqlite3", target)
+	db, err := sql.Open("sqlite3", sqliteFileURI(target, false))
 	if err != nil {
 		return nil, err
 	}
@@ -624,7 +633,7 @@ func (p *SQLiteProvider) loadMessage(
 				costVal = floatPtr(f)
 			}
 			uSrc := pdata["tokens"]
-			if uSrc == nil {
+			if !isTruthy(uSrc) {
 				uSrc = pdata["usage"]
 			}
 			if u := ParseUsageDict(uSrc, costVal, boolPtr(false)); u != nil {
@@ -687,7 +696,7 @@ func (p *SQLiteProvider) loadMessage(
 			costVal = floatPtr(f)
 		}
 		uSrc := data["tokens"]
-		if uSrc == nil {
+		if !isTruthy(uSrc) {
 			uSrc = data["usage"]
 		}
 		usage = ParseUsageDict(uSrc, costVal, boolPtr(false))
