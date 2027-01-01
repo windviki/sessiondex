@@ -21,10 +21,11 @@ func repoSrcPath(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// internal/archive -> ../../src/sessiondex
+	// internal/archive -> ../../src/sessiondex/archive/format.py
 	src := filepath.Clean(filepath.Join(wd, "..", "..", "src"))
-	if fi, err := os.Stat(filepath.Join(src, "sessiondex")); err != nil || !fi.IsDir() {
-		t.Skipf("python src/sessiondex directory not found at %s", src)
+	sentinel := filepath.Join(src, "sessiondex", "archive", "format.py")
+	if fi, err := os.Stat(sentinel); err != nil || fi.IsDir() {
+		t.Skipf("python reference package not found at %s", sentinel)
 	}
 	return src
 }
