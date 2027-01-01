@@ -1,9 +1,9 @@
 # Installing the search-sessions skill per agent
 
-The same skill file (`integrations/skills/search-sessions/SKILL.md`) works
-everywhere — it is a directory bundle with `name`/`description` frontmatter,
-the convention all eight agents understand. Install it into each agent's
-user-scope skill directory:
+The same skill file (`integrations/skills/search-sessions/SKILL.md`, also
+bundled inside every GitHub Releases archive) works everywhere — it is a
+directory bundle with `name`/`description` frontmatter, the convention all eight
+agents understand. Install it into each agent's user-scope skill directory:
 
 | agent | skill directory | note |
 |---|---|---|
@@ -51,23 +51,25 @@ foreach ($root in $roots) {
 
 **Make the CLI callable** (the skill shells out to `sessiondex …`):
 
-```bash
-ln -sf /path/to/sessiondex/.venv/bin/sessiondex ~/.local/bin/sessiondex
-```
+- **macOS / Linux**: The one-liner installer places the standalone binary at
+  `~/.local/bin/sessiondex` (Homebrew installs to your Homebrew `bin` directory).
+  If `~/.local/bin` is not on your `PATH`, add it to `~/.zshrc` or `~/.bashrc`:
+  ```bash
+  export PATH="$HOME/.local/bin:$PATH"
+  sessiondex version
+  ```
+- **Windows**: The PowerShell installer (`scripts/install.ps1`) places
+  `sessiondex.exe` at `%LOCALAPPDATA%\sessiondex\bin\sessiondex.exe` and adds
+  that directory to your User `PATH` automatically (Scoop installs a `sessiondex`
+  shim onto `PATH`). Open a new shell if needed and verify:
+  ```powershell
+  sessiondex version
+  ```
 
-(~/.local/bin is on PATH on most systems; otherwise point the symlink at
-any directory that is.)
-
-On Windows, add the venv launcher directory in the PowerShell session used to
-start the agent:
-
-```powershell
-$env:Path = "$PWD\.venv\Scripts;$env:Path"
-sessiondex version
-```
-
-MCP configurations can instead use the absolute
-`.venv\Scripts\sessiondex.exe` path shown in [mcp.md](mcp.md).
+MCP configurations can use `sessiondex` when on `PATH` or the absolute binary
+path (`~/.local/bin/sessiondex` or `%LOCALAPPDATA%/sessiondex/bin/sessiondex.exe`)
+as shown in [mcp.md](mcp.md). See [docs/macos.md](../docs/macos.md) and
+[docs/windows.md](../docs/windows.md) for full installation options.
 
 ## What the skill gives each agent
 
